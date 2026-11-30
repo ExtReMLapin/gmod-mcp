@@ -14,6 +14,22 @@
   (`stopped: "wait_elapsed"`) and the answer of `lua_job {async: true}` carry a one-line `next`: `lua_job_status {id, wait_s: 15 or
   more}` waits in the background and comes back by itself. The 3600 s cap of `wait_s` stays: a long wait runs as a task and costs
   the agent no turn.
+- **Changed default: `tests_run` answers compactly** (issue #37; it was 17 % of all tool-result text in a measured session, and
+  almost all of it green cases). The default answer is `totals`, `ok`, `files_ok` (how many files were fully green) and, in
+  `files`, only the files with a fail, an error, a skip or a setup / afterAll error, each with its own `totals` and only its
+  non-green cases with their messages. A green run is `{files: [], files_ok: 68, ok: true}`. The old answer (every file, every
+  case) is `detail: "all"`; `only_failures: false` still gives it and `only_failures: true` is the new default. `fields` and
+  `output` combine as before. Skipped cases are now listed by the compact answer (`only_failures` used to list fail and error only).
+- **`fields` no longer turns a result into `{}`** (issue #36). When none of the requested keys is a key of any returned table, the
+  values come back whole and `fields_note` names the keys the table had (at most 20) and the keys asked for; when some keys match,
+  `fields_note` names the requested keys that were missing. A `lua_job` result is delivered only once, so a wrong key used to lose a
+  multi-minute run. Same code for `lua_exec`, `lua_exec_file` and `lua_job` / `lua_job_status`.
+
+### Features
+
+- **`tests_run {path: [...], exclude: [...]}`** (issue #36): `path` may be an array of files and globs (each file runs once, in
+  order), and `exclude` an array of globs to leave out (`cl_slow*.lua` matches a file name, `old/**` the end of a path); the answer
+  says how many files it removed (`excluded`). A path of the array that matches nothing is named in the `not_found` error.
 
 ## 0.3.8
 

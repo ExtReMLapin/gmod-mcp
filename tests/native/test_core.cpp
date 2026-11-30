@@ -382,7 +382,7 @@ static void test_fields_note() {
     // A table was projected: no note. A mix: projected, no note.
     json tbl = run(json::array({json{{"pass", true}, {"fails", 0}, {"big", "x"}}}));
     CHECK(!tbl["result"].contains("fields_note") && tbl["result"]["values"][0].size() == 2);
-    CHECK(!run(json::array({"s", json{{"pass", true}}}))["result"].contains("fields_note"));
+    CHECK(!run(json::array({"s", json{{"pass", true}, {"fails", 0}}}))["result"].contains("fields_note"));
     // No `fields`: nothing added.
     json plain = tools::project_values(tools::ok(json{{"values", json::array({"s"})}, {"n", 1}}), json::object());
     CHECK(!plain["result"].contains("fields_note") && !plain["result"].contains("projected"));
@@ -455,7 +455,7 @@ static void test_frictions_small() {
         return t ? call_shape::of(tool, t->input_schema) : std::string("<no tool>");
     };
     // Optional arguments: realm, code, path, name, timeout_s first when present, then alphabetical; at most 8, then `...`.
-    CHECK(shape("tests_run") == "tests_run(path, realm?, timeout_s?, budget?, case?, fields?, frames_between_files?, only_failures?, output?)");
+    CHECK(shape("tests_run") == "tests_run(path, realm?, timeout_s?, budget?, case?, detail?, exclude?, fields?, frames_between_files?, ...)");
     CHECK(shape("wiki_page") == "wiki_page(name, format?, refresh?)");
     CHECK(shape("hook_list") == "hook_list(realm?, name?, added_by?, event?)");
     CHECK(shape("status").rfind("status(", 0) == 0 && shape("status").find("instance") == std::string::npos);
@@ -4085,6 +4085,46 @@ int main(int argc, char **argv) {
         err.clear();
         found = tools::resolve_test_files("pbatests/*.nothing", err);
         CHECK(found.empty() && err.find("no file matches") != std::string::npos);
+        // Issue #36: `path` as an array of paths and globs, and `exclude`.
+        {
+            size_t ex = 99;
+            std::string e2;
+            found = tools::resolve_test_paths(json::array({"pbatests/a_spec.lua", "pbatests/sub/*.lua"}), json(), ex, e2);
+            CHECK(found.size() == 2 && ex == 0 && same(found[0], root / "addons/pba/lua/pbatests/a_spec.lua") && same(found[1], root / "addons/pba/lua/pbatests/sub/c_spec.lua"));
+            found = tools::resolve_test_paths(json::array({"pbatests/*_spec.lua", "pbatests/a_spec.lua"}), json(), ex, e2);
+            CHECK(found.size() == 2);  // a file named twice runs once
+            found = tools::resolve_test_paths(json("pbatests/*_spec.lua"), json(), ex, e2);  // a string still works
+            CHECK(found.size() == 2);
+            found = tools::resolve_test_paths(json("pbatests/**/*_spec.lua"), json::array({"b_*.lua"}), ex, e2);  // a name pattern
+            CHECK(found.size() == 2 && ex == 1);
+            found = tools::resolve_test_paths(json("pbatests/**/*_spec.lua"), json::array({"sub/*.lua", "a_spec.lua"}), ex, e2);  // a folder, a file
+            CHECK(found.size() == 1 && ex == 2 && same(found[0], root / "addons/pba/lua/pbatests/b_spec.lua"));
+            found = tools::resolve_test_paths(json("pbatests/**/*_spec.lua"), json::array({"**/sub/**"}), ex, e2);
+            CHECK(found.size() == 2 && ex == 1);
+            found = tools::resolve_test_paths(json("pbatests/**/*_spec.lua"), json::array({"nothing_like_this*.lua"}), ex, e2);
+            CHECK(found.size() == 3 && ex == 0);
+            e2.clear();
+            found = tools::resolve_test_paths(json("pbatests/*_spec.lua"), json::array({"*.lua"}), ex, e2);
+            CHECK(found.empty() && e2.find("excluded") != std::string::npos);
+            e2.clear();
+            found = tools::resolve_test_paths(json::array({"pbatests/a_spec.lua", "nope/missing.lua"}), json(), ex, e2);
+            CHECK(found.empty() && e2.find("nope/missing.lua") != std::string::npos);  // the array names the path that failed
+            e2.clear();
+            found = tools::resolve_test_paths(json::array(), json(), ex, e2);
+            CHECK(found.empty() && !e2.empty());
+            // Through the tool: the schema takes an array and `exclude`; the missing path is named.
+            json na = mcp::call_tool("tests_run", json{{"path", json::array({"nope/missing.lua", "t.lua"})}, {"exclude", json::array({"x*.lua"})}});
+            CHECK(na.value("isError", false) && na["structuredContent"]["error"]["code"] == "not_found" &&
+                  na["structuredContent"]["error"]["message"].get<std::string>().find("nope/missing.lua") != std::string::npos);
+            json bp = mcp::call_tool("tests_run", json{{"path", 5}});
+            CHECK(bp.value("isError", false) && bp["structuredContent"]["error"]["code"] == "invalid_params");
+            json be = mcp::call_tool("tests_run", json{{"path", "t.lua"}, {"exclude", "x*.lua"}});  // exclude is an array
+            CHECK(be.value("isError", false) && be["structuredContent"]["error"]["code"] == "invalid_params");
+            json bd = mcp::call_tool("tests_run", json{{"path", "t.lua"}, {"detail", "everything"}});
+            CHECK(bd.value("isError", false) && bd["structuredContent"]["error"]["code"] == "invalid_params");
+            json okd = mcp::call_tool("tests_run", json{{"path", "t.lua"}, {"realm", "both"}, {"detail", "all"}});
+            CHECK(!okd["structuredContent"]["error"]["code"].is_null() && okd["structuredContent"]["error"]["code"] != "invalid_params");
+        }
         // The same through the tool: not_found, with the hint (no game involved).
         json nf = mcp::call_tool("tests_run", json{{"path", "nope/missing.lua"}});
         CHECK(nf.value("isError", false) && nf["structuredContent"]["error"]["code"] == "not_found" &&
@@ -4102,6 +4142,12 @@ int main(int argc, char **argv) {
         json m = tools::merge_test_runs({r1, r2, r3});
         CHECK(m["files"].size() == 4 && m["totals"] == (json{{"pass", 7}, {"fail", 1}, {"error", 1}, {"skip", 3}}) && m["ok"] == false);
         CHECK(tools::merge_test_runs({r3, r3})["ok"] == true && tools::merge_test_runs({})["totals"]["pass"] == 0);
+        // Issue #37: the count of green files (compact answer) is added up too, and absent when no run has it.
+        json c1{{"files", json::array()}, {"files_ok", 3}, {"totals", {{"pass", 3}, {"fail", 0}, {"error", 0}, {"skip", 0}}}, {"ok", true}};
+        json c2{{"files", {json{{"file", "x"}}}}, {"files_ok", 2}, {"totals", {{"pass", 2}, {"fail", 1}, {"error", 0}, {"skip", 0}}}, {"ok", false}};
+        json cm = tools::merge_test_runs({c1, c2});
+        CHECK(cm["files_ok"] == 5 && cm["files"].size() == 1 && cm["totals"]["pass"] == 5);
+        CHECK(!m.contains("files_ok"));
         // `fields` keeps the verdict of a big result.
         json big{{"ok", true}, {"result", {{"files", json::array({1, 2, 3})}, {"totals", {{"pass", 3}}}, {"ok", true}}}};
         json pk = tools::project_keys(big, json{{"fields", {"totals", "ok"}}});
@@ -4209,6 +4255,45 @@ int main(int argc, char **argv) {
     CHECK(tools::project_values(r, json::object()) == r);  // no fields: untouched
     json e{{"ok", false}, {"error", {{"code", "lua_error"}}}};
     CHECK(tools::project_values(e, json{{"fields", {"pass"}}}) == e);  // errors untouched
+
+    // Issue #36: `fields` that match no key of any returned table must not turn the result into {} (a lua_job result is delivered only
+    // once). The values come back whole and `fields_note` names the keys the table had; when some keys matched, the missing ones are named.
+    {
+        json args{{"fields", {"pass", "fails"}}};
+        auto shaped = [&](json values) {  // the shape of a lua_exec / lua_exec_file / lua_job answer
+            return json{{"ok", true}, {"result", {{"values", std::move(values)}, {"n", 1}, {"reports", json::array()}, {"output", ""}}}};
+        };
+        json keys_wrong = shaped(json::array({json{{"total", 5}, {"failed", 2}, {"big", "x"}}}));
+        json w = tools::project_values(keys_wrong, args);
+        CHECK(w["result"]["values"][0] == keys_wrong["result"]["values"][0]);  // whole, not {}
+        std::string note = w["result"].value("fields_note", "");
+        CHECK(note.find("total") != std::string::npos && note.find("failed") != std::string::npos && note.find("big") != std::string::npos);
+        CHECK(note.find("pass") != std::string::npos);  // says what was asked for
+        // Many keys: at most 20 are named.
+        json many = json::object();
+        for (int i = 0; i < 30; ++i) many["key_" + std::string(i < 10 ? "0" : "") + std::to_string(i)] = i;
+        json wm = tools::project_values(shaped(json::array({many})), args);
+        std::string nm = wm["result"].value("fields_note", "");
+        CHECK(wm["result"]["values"][0].size() == 30 && nm.find("key_19") != std::string::npos && nm.find("key_20") == std::string::npos && nm.find("30") != std::string::npos);
+        // Several tables, none matches: all whole. One matches: the others are projected as before.
+        json two = tools::project_values(shaped(json::array({json{{"a", 1}}, json{{"b", 2}}})), args);
+        CHECK(two["result"]["values"][0] == (json{{"a", 1}}) && two["result"]["values"][1] == (json{{"b", 2}}) && two["result"].contains("fields_note"));
+        json mix = tools::project_values(shaped(json::array({json{{"a", 1}}, json{{"pass", 2}, {"b", 3}}})), args);
+        CHECK(mix["result"]["values"][1] == (json{{"pass", 2}}));
+        // Some keys kept, some requested ones missing: projected, with a short note naming the missing keys.
+        json part = tools::project_values(shaped(json::array({json{{"pass", 3}, {"extra", 1}}})), args);
+        CHECK(part["result"]["values"][0] == (json{{"pass", 3}}));
+        std::string pn = part["result"].value("fields_note", "");
+        CHECK(pn.find("fails") != std::string::npos && pn.find("pass") == std::string::npos);
+        // Everything found: no note.
+        CHECK(!tools::project_values(shaped(json::array({json{{"pass", 3}, {"fails", 0}, {"x", 1}}})), args)["result"].contains("fields_note"));
+        // A key present with a nil-like null value counts as found.
+        CHECK(!tools::project_values(shaped(json::array({json{{"pass", nullptr}, {"fails", 0}}})), args)["result"].contains("fields_note"));
+        // The other tables of a mix keep their note-free path (a string next to a table with the key).
+        CHECK(!tools::project_values(shaped(json::array({"s", json{{"pass", 1}, {"fails", 2}}})), args)["result"].contains("fields_note"));
+        // The reports and the output of a job are not touched.
+        CHECK(w["result"]["reports"].is_array() && w["result"].contains("output"));
+    }
 
     fs::remove_all(root.parent_path(), ec);
     {

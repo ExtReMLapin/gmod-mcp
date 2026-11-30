@@ -939,8 +939,9 @@ do
 	local function run_tests(sources, extra)
 		local files = {}
 		for i, src in ipairs(sources) do files[i] = { name = "t" .. i .. ".lua", chunkname = "@t" .. i .. ".lua", source = src } end
-		local args = { files = files }
+		local args = { files = files, detail = "all" }  -- Issue #37: the default answer is compact; these checks read every case
 		for k, v in pairs(extra or {}) do args[k] = v end
+		if args.only_failures ~= nil and (extra or {}).detail == nil then args.detail = nil end
 		local res = call("tests_run", args)
 		if not res.ok then print("tests_run error", res.error and res.error.message) end
 		return res.ok and res.result or res
@@ -1012,7 +1013,50 @@ do
 	check(#res.files[1].cases == 1 and res.files[1].cases[1].name == "alpha three" and res.totals.pass == 2 and res.totals.error == 1
 		and res.files[1].totals.pass == 2 and res.files[1].totals.error == 1, "tests_run: only_failures lists the failing cases only; totals stay whole")
 	res = run_tests({ filtered })
-	check(#res.files[1].cases == 3 and res.files[1].totals and res.files[1].totals.pass == 2, "tests_run: by default every case is listed, and each file has its counts")
+	check(#res.files[1].cases == 3 and res.files[1].totals and res.files[1].totals.pass == 2, "tests_run: detail all lists every case, and each file has its counts")
+
+	-- Issue #37: the DEFAULT answer is compact: totals, ok, only the files with something to read and only their non-green cases,
+	-- and files_ok (the count of the fully green files) so that a green run is still visibly green.
+	local green = "return { groupName = 'green', cases = { { name = 'a', func = function() end }, { name = 'b', func = function() end } } }"
+	local mixed = "return { groupName = 'mixed', cases = {\n" ..
+		"{ name = 'fine', func = function() end },\n" ..
+		"{ name = 'broken', func = function() expect(1).to.equal(2) end },\n" ..
+		"{ name = 'later', func = function() expect.skip('not now') end } } }"
+	local after_bad = "return { groupName = 'afterbad', afterAll = function() error('cleanup failed') end, cases = { { name = 'p', func = function() end } } }"
+	local setup_bad = "return { groupName = 'setupbad', beforeAll = function() error('no setup') end, cases = { { name = 'q', func = function() end } } }"
+	local function default_run(sources, extra)
+		local files = {}
+		for i, src in ipairs(sources) do files[i] = { name = "d" .. i .. ".lua", chunkname = "@d" .. i .. ".lua", source = src } end
+		local args = { files = files }
+		for k, v in pairs(extra or {}) do args[k] = v end
+		local r = call("tests_run", args)
+		return r.ok and r.result or r
+	end
+	res = default_run({ green, mixed, green })
+	check(#res.files == 1 and res.files[1].group == "mixed" and res.files_ok == 2 and res.ok == false,
+		"tests_run default: only the file with a problem is listed, files_ok counts the green ones")
+	check(res.totals.pass == 5 and res.totals.fail == 1 and res.totals.skip == 1 and res.files[1].totals.pass == 1 and res.files[1].totals.fail == 1,
+		"tests_run default: totals (global and per file) still count every case")
+	check(#res.files[1].cases == 2 and res.files[1].cases[1].name == "broken" and res.files[1].cases[1].message and res.files[1].cases[2].name == "later"
+		and res.files[1].cases[2].status == "skip" and res.files[1].cases[2].message == "not now",
+		"tests_run default: a file lists only its fail/error/skip cases, with their messages")
+	res = default_run({ green, green })
+	check(#res.files == 0 and res.files_ok == 2 and res.ok == true and res.totals.pass == 4 and J.encode(res.files) == "[]",
+		"tests_run default: an all-green run lists no file (an empty array), files_ok says how many, ok is true")
+	res = default_run({ after_bad, setup_bad, green })
+	check(#res.files == 2 and res.files_ok == 1 and res.files[1].afterAll_error and res.files[2].setup_error,
+		"tests_run default: a file with an afterAll or setup error is listed even if its cases passed")
+	res = default_run({ "return { groupName = ", green })
+	check(#res.files == 1 and res.files[1].error and res.files_ok == 1, "tests_run default: a file that does not load is listed")
+	-- The old answer stays one argument away: detail "all", or only_failures = false (compatibility).
+	res = default_run({ green, mixed }, { detail = "all" })
+	check(#res.files == 2 and #res.files[1].cases == 2 and #res.files[2].cases == 3 and res.files_ok == nil, "tests_run detail all: every file, every case")
+	res = default_run({ green, mixed }, { only_failures = false })
+	check(#res.files == 2 and #res.files[1].cases == 2 and #res.files[2].cases == 3, "tests_run only_failures = false: the full answer (compatibility)")
+	res = default_run({ green, mixed }, { only_failures = true })
+	check(#res.files == 1 and res.files_ok == 1, "tests_run only_failures = true: the compact answer")
+	res = default_run({ green, mixed }, { detail = "compact", only_failures = false })
+	check(#res.files == 1 and res.files_ok == 1, "tests_run: detail wins over only_failures")
 
 	-- Issue #21: what a case prints comes back as `output`: failing cases by default, all with output = "all", none with "none".
 	local printing = "return { groupName = 'g', cases = {\n" ..

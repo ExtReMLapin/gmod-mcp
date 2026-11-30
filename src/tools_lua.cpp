@@ -112,19 +112,112 @@ std::vector<std::string> resolve_test_files(const std::string &pattern, std::str
     return out;
 }
 
+// Issue #36: a glob of `exclude` as a regex. No `/` in the glob: it must match the whole file name; with a `/`: the end of the path,
+// from a folder boundary. `*` and `?` stay inside one name, `**` crosses folders (`**/` may also match nothing).
+static std::regex exclude_regex(std::string g, bool &whole_name) {
+    std::replace(g.begin(), g.end(), '\\', '/');
+    whole_name = g.find('/') == std::string::npos;
+    std::string rx = whole_name ? "^" : "(^|/)";
+    for (size_t i = 0; i < g.size(); ++i) {
+        char c = g[i];
+        if (c == '*' && i + 1 < g.size() && g[i + 1] == '*') {
+            bool slash = i + 2 < g.size() && g[i + 2] == '/';
+            rx += slash ? "(.*/)?" : ".*";
+            i += slash ? 2 : 1;
+        } else if (c == '*') {
+            rx += "[^/]*";
+        } else if (c == '?') {
+            rx += "[^/]";
+        } else if (std::string(".+^$()[]{}|\\").find(c) != std::string::npos) {
+            rx += std::string("\\") + c;
+        } else {
+            rx += c;
+        }
+    }
+    return std::regex(rx + "$", std::regex::icase);
+}
+
+std::vector<std::string> resolve_test_paths(const json &path, const json &exclude, size_t &excluded, std::string &err) {
+    namespace fs = std::filesystem;
+    excluded = 0;
+    std::vector<std::string> patterns;
+    if (path.is_string()) patterns.push_back(path.get<std::string>());
+    else if (path.is_array())
+        for (const auto &p : path) {
+            if (!p.is_string() || p.get<std::string>().empty()) {
+                err = "path: every entry must be a non-empty string";
+                return {};
+            }
+            patterns.push_back(p.get<std::string>());
+        }
+    if (patterns.empty() || (path.is_string() && patterns[0].empty())) {
+        err = "path: give a file, a glob, or a non-empty array of them";
+        return {};
+    }
+    std::vector<std::string> files, keys;
+    for (const auto &pat : patterns) {
+        std::string e;
+        auto found = resolve_test_files(pat, e);
+        if (found.empty()) {
+            err = path.is_array() ? "path \"" + pat + "\": " + e : e;
+            return {};
+        }
+        for (auto &f : found) {
+            std::string key = fs::u8path(f).lexically_normal().generic_u8string();
+            std::transform(key.begin(), key.end(), key.begin(), [](unsigned char c) { return (char)std::tolower(c); });
+            if (std::find(keys.begin(), keys.end(), key) != keys.end()) continue;
+            keys.push_back(key);
+            files.push_back(std::move(f));
+        }
+    }
+    std::vector<std::pair<std::regex, bool>> rxs;
+    if (exclude.is_array())
+        for (const auto &g : exclude)
+            if (g.is_string() && !g.get<std::string>().empty()) {
+                bool whole = false;
+                std::regex re = exclude_regex(g.get<std::string>(), whole);
+                rxs.emplace_back(std::move(re), whole);
+            }
+    if (rxs.empty()) return files;
+    std::vector<std::string> kept;
+    for (auto &f : files) {
+        std::string full = fs::u8path(f).generic_u8string();
+        std::string name = fs::u8path(f).filename().u8string();
+        bool drop = false;
+        for (const auto &r : rxs)
+            if (std::regex_search(r.second ? name : full, r.first)) drop = true;
+        if (drop) ++excluded;
+        else kept.push_back(std::move(f));
+    }
+    if (kept.empty()) {
+        err = "`exclude` removed every file `path` matched (" + std::to_string(excluded) + " excluded)";
+        return {};
+    }
+    return kept;
+}
+
+
 // Adds up several tests_run results of the runtime ({files, totals, ok}) into one.
 json merge_test_runs(const std::vector<json> &runs) {
     json files = json::array();
     json totals{{"pass", 0}, {"fail", 0}, {"error", 0}, {"skip", 0}};
     bool all_ok = true;
+    int files_ok = 0;
+    bool has_files_ok = false;
     for (const auto &r : runs) {
+        if (r.contains("files_ok") && r["files_ok"].is_number_integer()) {
+            has_files_ok = true;
+            files_ok += r["files_ok"].get<int>();
+        }
         if (r.contains("files") && r["files"].is_array())
             for (const auto &f : r["files"]) files.push_back(f);
         if (r.contains("totals") && r["totals"].is_object())
             for (const char *k : {"pass", "fail", "error", "skip"}) totals[k] = totals[k].get<int>() + r["totals"].value(k, 0);
         all_ok = all_ok && r.value("ok", false);
     }
-    return json{{"files", files}, {"totals", totals}, {"ok", all_ok}};
+    json merged{{"files", files}, {"totals", totals}, {"ok", all_ok}};
+    if (has_files_ok) merged["files_ok"] = files_ok;
+    return merged;
 }
 
 static void wait_one_frame() {
@@ -161,18 +254,21 @@ static json run_tests_in(int realm, const json &files, const json &extra, double
 static void warn_if_no_case_ran(json &res, const json &args) {
     if (!args.contains("case") || !res.value("ok", false) || !res.contains("result") || !res["result"].is_object()) return;
     json &r = res["result"];
-    if (!r.contains("files") || !r["files"].is_array() || r["files"].empty()) return;
-    for (const auto &f : r["files"]) {
-        if (f.contains("error") || !f.contains("totals") || !f["totals"].is_object()) return;
-        for (const char *k : {"pass", "fail", "error", "skip"})
-            if (f["totals"].value(k, 0) > 0) return;
-    }
+    if (!r.contains("totals") || !r["totals"].is_object()) return;
+    for (const char *k : {"pass", "fail", "error", "skip"})
+        if (r["totals"].value(k, 0) > 0) return;
     r["warning"] = "no case name contains \"" + args["case"].get<std::string>() + "\" (case-insensitive): nothing ran, which is not a failure.";
+}
+
+// Issue #36: how many files `exclude` removed, so that a glob that took out too much is visible.
+static void note_excluded(json &res, size_t excluded) {
+    if (excluded > 0 && res.value("ok", false) && res.contains("result") && res["result"].is_object()) res["result"]["excluded"] = excluded;
 }
 
 static json tests_run_tool(const json &args) {
     std::string err;
-    auto files = resolve_test_files(args["path"], err);
+    size_t excluded = 0;
+    auto files = resolve_test_paths(args["path"], args.value("exclude", json()), excluded, err);
     if (files.empty()) return agent::err("not_found", err);
     json arr = json::array();
     for (const auto &f : files) {
@@ -182,7 +278,7 @@ static json tests_run_tool(const json &args) {
     }
     double budget = args.value("budget", 10.0);
     json extra{{"budget", budget}};
-    for (const char *k : {"case", "only_failures", "output"})
+    for (const char *k : {"case", "only_failures", "detail", "output"})
         if (args.contains(k)) extra[k] = args[k];
     double timeout_s = args.value("timeout_s", 0.0);
     int frames = args.value("frames_between_files", 0);
@@ -192,6 +288,7 @@ static json tests_run_tool(const json &args) {
         if (r < 0) return agent::err("invalid_params", "realm: unknown realm");
         json res = run_tests_in(r, arr, extra, budget, timeout_s, frames);
         warn_if_no_case_ran(res, args);
+        note_excluded(res, excluded);
         return project_keys(std::move(res), args);
     }
     // realm "both": the server, then the client; every file is listed with its realm. A realm that cannot run (no client on a
@@ -219,6 +316,7 @@ static json tests_run_tool(const json &args) {
     merged["realms"] = realm_info;
     json res = ok(merged);
     warn_if_no_case_ran(res, args);
+    note_excluded(res, excluded);
     return project_keys(std::move(res), args);
 }
 
@@ -284,18 +382,17 @@ void register_lua_tools() {
                         "beforeAll, beforeEach, afterEach, afterAll, cases = {{name, func, skip?, when?, timeout?, timing?}}}; inside, "
                         "expect(x).to.equal(y) / .notTo / .beTrue / .beNil / .exist / .beA(type) / .beValid / .beGreaterThan / "
                         ".beLessThan / .beBetween / .aboutEqual(x, tol) / .haveLength / .contain / .err / .errWith(msg) / .succeed. "
-                        "A failed expect() raises a string \"file:line: expected ...\" (so assert(ok, err) keeps it). Skip a case with "
-                        "skip = \"reason\", when = false, or expect.skip(reason) inside it (status skip, with the reason). "
+                        "Skip a case with skip = \"reason\", when = false, or expect.skip(reason) inside it (status skip, with the reason). "
                         "`state` (first argument of every step) is ONE table per file, shared by beforeAll, beforeEach, the cases, "
                         "afterEach and afterAll, and NOT reset between cases: reset what you need in beforeEach. "
-                        "`path`: a file or a pattern in the file name (*.lua, or **/*.lua for subfolders); absolute, or relative to "
-                        "lua/mcpagent_tmp/, then the mounted folder (lua_mount) and the game folder (so `addons/<addon>/tests/x.lua` works). There is no "
-                        "`filter` argument: which files = `path`, which cases = `case`. Result: {files: [{file, group, "
-                        "cases: [{name, status: pass|fail|error|skip, message?, line? (of the failing assertion), traceback?, output?, "
-                        "duration_ms}], totals {pass, fail, error, skip}, error?, setup_error?, filtered?, realm? (with realm both)}], totals, ok, "
-                        "realms? (with realm both: what each realm did, or why it could not run)}. "
-                        "Big runs: `only_failures` lists only the fail/error cases (each file keeps its totals); `fields: [\"totals\", \"ok\"]` "
-                        "returns just the verdict. A result too big for your client may be saved to a file: read the path it gives. "
+                        "`path`: a file, a pattern in the file name (*.lua, **/*.lua for subfolders) or an array of them, absolute, or relative to "
+                        "lua/mcpagent_tmp/, then the mounted folder (lua_mount) and the game folder (so `addons/<addon>/tests/x.lua` works); "
+                        "`exclude`: an array of globs to leave out (`cl_slow*.lua`, `old/**`). There is no `filter`: files = `path`, cases = `case`. "
+                        "Result, compact by default: {files: [only the files with a fail, error or skip: {file, group, "
+                        "cases: [their non-green cases: {name, status: fail|error|skip, message?, line? (of the failing assertion), traceback?, output?, "
+                        "duration_ms}], totals {pass, fail, error, skip}, error?, setup_error?, filtered?, realm?}], files_ok (green files, not listed), "
+                        "totals, ok, excluded?, realms? (realm both: what each realm did)}. `detail: \"all\"` lists every file and every case. "
+                        "`fields: [\"totals\", \"ok\"]` returns just the verdict; a result too big for your client may be saved to a file: read its path. "
                         "`case` runs only the cases whose name contains it. What a failing case prints (print, MsgN) comes back as "
                         "`output` (cut at 4 KB; `output`: all or none). "
                         "The run is one call on the main thread (the game is frozen meanwhile; for multi-frame tests use lua_job), so "
@@ -303,21 +400,22 @@ void register_lua_tools() {
                         "valid for the next file. frames_between_files (default 0) waits that many frames between files. Calls sent "
                         "together are queued and run one after the other; Lua globals, entities and convars persist between calls. "
                         "`realm: \"both\"` runs the files in the server, then the client (each file says its realm; for sh_ files). "
-                        "The `budget` (default 10 s per step) installs a count hook, which makes LuaJIT interpret: code under it, "
-                        "and helpers it calls, run several times slower (up to 40x measured) and are not compiled. Never time "
-                        "anything under a budget: give that case `timing = true` (or timeout = 0), or pass budget 0 for the whole "
-                        "run (no time limit then: a loop freezes the game until timeout_s). "
+                        "The `budget` (default 10 s per step) makes LuaJIT interpret (up to 40x slower): never time anything under it; give that "
+                        "case `timing = true` (or timeout = 0), or pass budget 0 for the whole run (no time limit: a loop freezes the game until timeout_s). "
                         "Full format: resource mcpagent://tests-format. Examples: {\"realm\": \"server\", \"path\": \"tests/*.lua\", "
-                        "\"only_failures\": true}; one case of one file: {\"path\": \"addons/myaddon/tests/sh_x.lua\", \"realm\": \"both\", "
+                        "\"exclude\": [\"sh_slow*.lua\"]}; one case of one file: {\"path\": \"addons/myaddon/tests/sh_x.lua\", \"realm\": \"both\", "
                         "\"case\": \"saves the value\"}.",
                         json{{"properties",
                               {{"realm", json{{"type", "string"}, {"enum", json::array({"client", "server", "both"})},
                                               {"description", "Default server. both: server then client (shared files)."}}},
-                               {"path", {{"type", "string"}, {"minLength", 1}, {"description", "A file or a glob on the file name (tests/*.lua, tests/**/*.lua), absolute or relative to lua/mcpagent_tmp/ (then the mounted folder, the game folder: addons/<addon>/tests/x.lua). Cases are picked with `case`."}}},
+                               {"path", {{"type", json::array({"string", "array"})}, {"minLength", 1}, {"items", {{"type", "string"}, {"minLength", 1}}}, {"minItems", 1}, {"maxItems", 100},
+                                        {"description", "A file, a glob on the file name (tests/*.lua, tests/**/*.lua), or an array of them; absolute or relative to lua/mcpagent_tmp/ (then the mounted folder, the game folder: addons/<addon>/tests/x.lua)."}}},
+                               {"exclude", {{"type", "array"}, {"items", {{"type", "string"}, {"minLength", 1}}}, {"maxItems", 100}, {"description", "Globs of files to leave out: one without `/` matches the file name (`cl_slow*.lua`), one with `/` the end of the path (`old/**`)."}}},
                                {"budget", {{"type", "number"}, {"minimum", 0}, {"maximum", 120}, {"description", "Time limit per step (load, beforeAll, each case...) in seconds (default 10). 0 = none and no hook (for timing runs)."}}},
                                {"timeout_s", {{"type", "number"}, {"minimum", 1}, {"maximum", 3600}, {"description", "How long to wait for the game per call (default: budget x (20 per file + 5), 60 s without budget)."}}},
                                {"case", {{"type", "string"}, {"minLength", 1}, {"description", "Run only the cases whose name contains this text (case-insensitive); the files are picked by `path`."}}},
-                               {"only_failures", {{"type", "boolean"}, {"description", "List only the fail and error cases (totals still count all)."}}},
+                               {"detail", {{"type", "string"}, {"enum", json::array({"compact", "all"})}, {"description", "compact (default): only the files and cases that are not green. all: every file and case."}}},
+                               {"only_failures", {{"type", "boolean"}, {"description", "Old name: false = detail all, true = compact."}}},
                                {"output", {{"type", "string"}, {"enum", json::array({"failures", "all", "none"})}, {"description", "Captured print/MsgN of a case: failing cases only (default), all cases, or none."}}},
                                {"frames_between_files", {{"type", "integer"}, {"minimum", 0}, {"maximum", 60}, {"description", "Wait this many frames between files (default 0): lets entity removals take effect."}}},
                                {"fields", {{"type", "array"}, {"items", {{"type", "string"}}}, {"maxItems", 10}, {"description", "Keep only these top-level keys of the result (e.g. [\"totals\", \"ok\"])."}}}}},

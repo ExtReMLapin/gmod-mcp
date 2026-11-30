@@ -57,7 +57,12 @@ bool resolve_lua_file(const std::string &path, std::string &abs, std::string &ch
 bool resolve_lua_path(const std::string &path, bool allow_dir, std::string &abs, std::string &err, bool use_mount = true);
 // tests_run: the files a path or pattern names (found like lua_exec_file finds a file); err (with a hint) when there are none.
 std::vector<std::string> resolve_test_files(const std::string &pattern, std::string &err);
-// tests_run: adds up several runtime results ({files, totals, ok}).
+// Issue #36: `path` of tests_run is a pattern or an array of them; `exclude` is an array of globs (a glob with no `/` matches the
+// file name, one with a `/` the end of the path; `*` stays inside one folder name, `**` crosses folders). Files in the order of
+// `path`, each once; `excluded` counts the files `exclude` removed. err names the path that matched nothing, or says that
+// everything was excluded.
+std::vector<std::string> resolve_test_paths(const json &path, const json &exclude, size_t &excluded, std::string &err);
+// tests_run: adds up several runtime results ({files, files_ok?, totals, ok}).
 json merge_test_runs(const std::vector<json> &runs);
 // Issue #11: is this relative path (folder segments + file name) a test file: a directory named tests, test, spec, specs or
 // __tests__, or a file named test_*.lua, *_test.lua, *_spec.lua? lua_check then knows the globals tests_run gives (expect).
