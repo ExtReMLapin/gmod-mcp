@@ -82,6 +82,10 @@ void set_request_hooks(RequestHooks hooks);
 // Direct tool call (used by the relay and internal tests); returns the MCP CallToolResult.
 json call_tool(const std::string &name, const json &args);
 
+// Fewer turns (map_load {then}): "" when `args` pass the input schema of tool `name` (what a direct call checks first), else the
+// text a direct call answers with in invalid_params ("unknown tool: <name>" for a name that is not registered).
+std::string check_args(const std::string &name, const json &args);
+
 // Validates a value against a JSON schema (json-schema-validator). Returns "" if OK, otherwise the error message.
 std::string validate(const json &schema, const json &value, const std::string &path = "");
 

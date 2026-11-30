@@ -264,6 +264,12 @@ static std::string validate_tool(const Tool &t, const json &value) {
     return "";
 }
 
+std::string check_args(const std::string &name, const json &args) {
+    const Tool *t = find_tool(name);
+    if (!t) return "unknown tool: " + name;
+    return validate_tool(*t, args.is_null() ? json::object() : args);
+}
+
 // --- Response building ---
 static json rpc_result(const json &id, json result) { return json{{"jsonrpc", "2.0"}, {"id", id}, {"result", std::move(result)}}; }
 

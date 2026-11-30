@@ -35,6 +35,8 @@ void register_instances();
 // else the engine's own `jpeg` command (src/enginejpeg.h); `a` is the tool's arguments ({source, format, quality, w, h}).
 // {ok, result, image} or an error (ui_click / ui_key use it for screenshot_after).
 json take_screenshot(const json &a);
+// The wait_frames tool's code ({n, timeout_s?}): used by screenshot / screenshot_from for their `wait_frames`.
+json wait_frames_tool(const json &args);
 // Test seam (native tests only): replaces what sends the `jpeg` command (the menu state's engine_cmd). The sender returns "" when
 // it sent it, else the reason with the error code in its argument. An empty function restores the real one.
 void set_engine_jpeg_sender_for_tests(std::function<std::string(std::string &code)> fn);

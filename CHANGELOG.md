@@ -56,6 +56,15 @@
   the cursor survives the realms a map load re-creates). No error: no field. An error that makes the call fail (`lua_error` of
   `lua_exec`) is the call's own error and carries no `new_errors`.
 
+- **`map_load {then: {tool, args}}` runs one follow-up in the same call** (fewer turns: the map load and the first command on the new
+  map used to take two turns, and the second re-read the whole conversation). `tool` is `tests_run`, `lua_job`, `lua_exec`,
+  `lua_exec_file` or `lua_reload`; the answer carries `then: {tool, ok: true, result}` or `then: {tool, ok: false, error: {code,
+  message}}`. It runs after the new realms exist (same point as `map_loaded`), so it reaches the new map's Lua state. A failing
+  follow-up does not fail the load. Its wait is cut to what is left of `timeout_s`, its progress and cancellation are the call's.
+  A bad `then` (a tool outside the list, `instance` inside `args`, arguments the tool refuses, with the same text as a direct call)
+  is `invalid_params` before anything is loaded. Through the bridge the load slot stays held until the follow-up ends.
+- **`screenshot {wait_frames: N}`** and `screenshot_from` (1..120): wait N frames before capturing, so `lua_exec` then
+  `screenshot {wait_frames: 2}` replaces three calls. (`ui_click` / `ui_key` already had `wait_frames` before `screenshot_after`.)
 - **`tests_run {path: [...], exclude: [...]}`** (issue #36): `path` may be an array of files and globs (each file runs once, in
   order), and `exclude` an array of globs to leave out (`cl_slow*.lua` matches a file name, `old/**` the end of a path); the answer
   says how many files it removed (`excluded`). A path of the array that matches nothing is named in the `not_found` error.
