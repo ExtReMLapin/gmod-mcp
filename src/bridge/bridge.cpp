@@ -2029,6 +2029,10 @@ json launch_tool(const json &args, const json &token) {
     // -mcp_test_client marks the game as one of ours: the module gives the archived convars below back to the user's
     // values before a clean quit (they would otherwise be saved into the config.cfg the user's own game shares).
     std::string opts = "-multirun -mcp -mcp_test_client -windowed -novid +engine_no_focus_sleep 0 +snd_mute_losefocus 0";
+    // A bridge on another base port (GMOD_MCP_PORT / --port) starts its clients on that port: without it they register on 27080,
+    // where this bridge cannot see them, and join whatever cluster runs there. Among the fixed options, so the caller's
+    // launch_args still come right after -dxlevel / -nosound.
+    if (g_port != 27080) opts += " -mcpport " + std::to_string(g_port);
     // Issue #10: the preset's frame cap, or the one requested. Narrower than 640 crashes the client.
     opts += " -w 640 -h 360 +fps_max " + std::to_string(fps_cap) + " +fps_max_nofocus " + std::to_string(fps_cap_nofocus);
     // The engine writes the video mode (HKCU\Software\Valve\Source\garrysmod\Settings: ScreenWidth, ScreenHeight,
@@ -2039,9 +2043,6 @@ json launch_tool(const json &args, const json &token) {
     // are archived into cfg/config.cfg, shared with the user's game, for little gain).
     opts += " -dxlevel 95";
     if (!sound) opts += " -nosound";
-    // A bridge on another base port (GMOD_MCP_PORT / --port) starts its clients on that port: without it they register on 27080,
-    // where this bridge cannot see them, and join whatever cluster runs there.
-    if (g_port != 27080) opts += " -mcpport " + std::to_string(g_port);
     // The folder was checked: no quote or line break can end the argument.
     if (!mount_root.empty()) opts += " -mcp_lua_mount \"" + mount_root + "\"" + (args.value("allow_shadow", false) ? " -mcp_lua_mount_allow_shadow" : "");
     // Issue #10: the extra tokens (validated: no space, quote or ';'), after ours so that a `+convar` of theirs wins; then the
