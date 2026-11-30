@@ -2936,6 +2936,31 @@ static void test_code_mode_docs() {
     for (const char *term : {"JSON string", "JSON.parse", "e.detail", "error.code"}) CHECK(line.find(term) != std::string::npos);
 }
 
+// Issue #38: Claude Code cuts MCP server instructions at 4096 characters. The module's text stays short, with the feedback offer near
+// the top (the bridge adds a prefix and a line to turn the offers off: it checks the sum, see case_feedback in test_bridge.py). Written
+// without running it.
+static void test_instructions_size() {
+    auto &cfg = agent::config();
+    const agent::Mode saved_mode = cfg.mode;
+    const std::string saved_tmp = cfg.tmp_dir, saved_id = cfg.instance_id;
+    cfg.tmp_dir = std::string(260, 'p');  // the longest Windows path
+    cfg.instance_id = std::string(30, 'i');
+    for (agent::Mode m : {agent::Mode::Client, agent::Mode::Dedicated}) {
+        cfg.mode = m;
+        std::string ins = resources::instructions();
+        CHECK(ins.size() <= 3300);
+        size_t at = ins.find("Feedback: while you work");
+        CHECK(at != std::string::npos && at < 300);  // the offer is what a cut would lose first
+        CHECK(ins.find("mcpagent://guide") != std::string::npos);
+    }
+    cfg.mode = saved_mode;
+    cfg.tmp_dir = saved_tmp;
+    cfg.instance_id = saved_id;
+    json g = resources::read("mcpagent://guide");
+    std::string guide = g.is_object() && g.contains("text") ? g["text"].get<std::string>() : "";
+    CHECK(guide.find("## Pitfalls the instructions used to list") != std::string::npos && guide.find("## Tool details") != std::string::npos);
+}
+
 // Issue #3: the guide documents where the hints of a result live (the model of some clients reads structuredContent on
 // success and only the text on an error), so the conventions are written down and cannot silently drift.
 static void test_guide_result_conventions() {
@@ -4507,6 +4532,7 @@ int main(int argc, char **argv) {
     test_installer_roundtrip();
     test_guide_result_conventions();
     test_code_mode_docs();
+    test_instructions_size();
     test_error_text_is_json();
     test_output_schemas();
     test_output_schemas_nonfinite();

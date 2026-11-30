@@ -4,6 +4,19 @@
 
 ### Changed
 
+- **Shorter tool descriptions and argument descriptions** (Refs #38): the text a client pays on every request. `instances_launch` goes from
+  13.4k to about 1.9k characters, `lua_job`, `lua_reload`, `lua_exec`, `tests_run`, `map_load`, `screenshot`, `instances_list`, `ui_click`, `ui_key`,
+  `lua_mount` and the others to about 1.1-1.4k or less, the `instance` argument (on 62 tools) to one short line, and the argument descriptions
+  to a few words each (type, unit, default, the one pitfall). Each description keeps what the tool does, when to use it, the arguments that
+  matter, the result fields read first, the error codes to react to and the one pitfall that wastes a turn; the rest (history, measured costs,
+  per-option explanations, long pitfalls) is in the guide, section "Tool details", and the description ends with "Details: guide, Tool details,
+  <tool>." when something moved. No argument, type, enum or default changed. Estimated total of descriptions plus input schemas: 143.7k to
+  about 88k characters (the schema structure itself, about 31k, is not text).
+- **The server instructions fit in 3,800 characters** (Refs #38): Claude Code cuts MCP server instructions at 4,096 characters and they were
+  6,069, so the feedback offer (at character 5,110) was never seen. The offer is now the second paragraph (about character 70), followed by the
+  pitfalls that waste turns and the pointers; the other pitfalls moved to the guide ("Pitfalls the instructions used to list"). The line that
+  tells how to turn the offers off is shorter. A test keeps the text under the limit in every variant.
+
 - **Changed default: `lua_job_status` returns only the reports added since your previous call of that job** (Issue #39). The game
   keeps one cursor per job. A running job's answer now carries `reports` (when there are new ones), `reports_from` (index of the
   first), `reports_total` and `reports_already_delivered`; the final result no longer repeats what earlier calls delivered (it

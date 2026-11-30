@@ -2907,10 +2907,15 @@ def case_feedback():
         on = instructions(None, live)
         check("FEEDBACK %s default: agents are asked to offer reports" % where, "Feedback: while you work" in on, on[-500:])
         check("FEEDBACK %s default: they are told how to turn it off" % where, "feedback_offers" in on and "plugin configure" in on, on[-500:])
+        # Issue #38 (written, not run): Claude Code cuts the server instructions at 4096 characters; every variant stays under 3,800
+        # and the offer starts early, so it is never what a cut loses.
+        check("FEEDBACK %s default: instructions <= 3800 characters, the offer starts in the first 400" % where,
+              len(on) <= 3800 and 0 <= on.find("Feedback: while you work") < 400, (len(on), on.find("Feedback: while you work")))
         for v in ("false", "0"):
             off = instructions(v, live)
             check("FEEDBACK %s option %s: no offer paragraph, a clear 'turned off'" % (where, v),
                   "Feedback: while you work" not in off and "turned off" in off, off[-500:])
+            check("FEEDBACK %s option %s: instructions <= 3800 characters" % (where, v), len(off) <= 3800, len(off))
         on2 = instructions("true", live)
         check("FEEDBACK %s option true: same as default" % where, "Feedback: while you work" in on2, on2[-300:])
 
