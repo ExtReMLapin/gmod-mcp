@@ -20,8 +20,8 @@ static const char *kJobProtocol =
     "(and as the task status when run as a task).\n"
     "- job:step(): call it inside long loops; it yields only when this frame's time slice (slice_ms, default 8 ms) is used up.\n"
     "- job:yield() / job:frames(n) / job:sleep(seconds) / job:wait(fn, timeout): resume on a later frame.\n"
-    "- job:report(value [, channel]): intermediate result, returned at the end and readable live with reports_read "
-    "(channel \"job:<id>\"). Each report is bounded: depth 8, 5000 entries per table, strings of 1 MiB (an item the "
+    "- job:report(value [, channel]): intermediate result, returned at the end (async: the new ones with each lua_job_status) "
+    "or live with reports_read (channel \"job:<id>\"). Each report is bounded: depth 8, 5000 entries per table, strings of 1 MiB (an item the "
     "serializer cannot take, over 20000 values, becomes a {__type=\"report_too_large\"} marker); a cut part is marked "
     "truncated and counted in reports_truncated. At most 1000 reports are kept (more are counted in reports_dropped), "
     "32 MiB of strings in all: put big data in the returned values or a file instead.\n"
@@ -46,14 +46,14 @@ static const char *kJobProtocol =
     "is still running. Errors: lua_syntax_error, lua_error (with traceback, reports and output so far), realm_reset (the "
     "map changed: the job died with its Lua state), cancelled, timeout.\n"
     "With timeout_s of 15 or more the call runs as a background task (when the client supports tasks): the result is then "
-    "delivered ONCE, by the task notification, and the job is forgotten. A later lua_job_status {id} does not give it again: "
-    "it answers not_found with details.delivered_at (\"result already delivered\") as long as the Lua state lives; the job "
+    "delivered ONCE, by the task notification, and the job is forgotten. A later lua_job_status {id} answers "
+    "not_found with details.delivered_at (\"result already delivered\") while the Lua state lives: the job "
     "did not get lost. To poll a long job yourself, start it with async: true.\n"
     "Globals the script assigns go to the realm's _G (they outlive the job and the next job sees them) unless "
     "fresh_env: true.\n"
-    "async: true starts the job and returns {job_id, state, realm, generation} at once: poll it with lua_job_status "
-    "(wait_s to wait), stop it with lua_job_cancel; two jobs can then run side by side, e.g. one per realm. A job started "
-    "while another runs in the same realm is reported in concurrent_jobs: their timings and state mix.\n"
+    "async: true starts the job and returns {job_id, state, realm, generation} at once: follow it with lua_job_status "
+    "(wait_s of 15 or more comes back by itself), stop it with lua_job_cancel. A job started while another runs in the "
+    "same realm is reported in concurrent_jobs: their timings and state mix.\n"
     "Returned values come back whole (no cut unless depth/limit/max_string; then the result says truncated).\n"
     "include() only resolves paths under lua/: when it loads nothing because the file is not there, the result has include_failed "
     "and a warning; lua_exec_file with an absolute path loads a file from anywhere.\n"
@@ -74,6 +74,24 @@ static const char *kJobProtocol =
 
 const char *job_protocol() { return kJobProtocol; }
 
+// Issue #43 (option D): a wait under 15 s is answered in the same turn even when the job is still running, so the agent polls and
+// pays a turn per answer; 15 s or more runs as a background task that comes back by itself.
+std::string job_wait_hint(const std::string &id) {
+    return "lua_job_status {id: \"" + id + "\", wait_s: 15 or more} waits in the background and comes back by itself: no polling.";
+}
+
+// Issue #39: what lua_job_status's incremental poll says about the reports it returned (absent for lua_job's own poll).
+static void add_report_window(json &out, const json &s, bool final_result) {
+    if (!s.contains("reports_from")) return;
+    out["reports_from"] = s["reports_from"];
+    out["reports_total"] = s.value("reports_total", 0);
+    int64_t before = s.value("reports_already_delivered", (int64_t)0);
+    if (before > 0) {
+        out["reports_already_delivered"] = before;
+        if (final_result) out["reports_note"] = "reports before reports_from were returned by earlier lua_job_status calls (or skipped with since)";
+    }
+}
+
 // Final result of a finished job (from job_poll), shared by lua_job and lua_job_status.
 static json job_result(const json &s, const json &args) {
     std::string state = s.value("state", "running");
@@ -91,6 +109,7 @@ static json job_result(const json &s, const json &args) {
             out["include_failed"] = s["include_failed"];
             out["warning"] = s.value("warning", "");
         }
+        add_report_window(out, s, true);
         if (s.value("reports_dropped", 0) > 0) out["reports_dropped"] = s["reports_dropped"];
         if (s.value("reports_truncated", 0) > 0) out["reports_truncated"] = s["reports_truncated"];
         if (s.contains("truncated")) {
@@ -101,9 +120,10 @@ static json job_result(const json &s, const json &args) {
     }
     if (state == "failed") {
         json e = s.value("error", json::object());
-        return agent::err(e.value("code", "lua_error"), e.value("message", "job failed"),
-                          json{{"job_id", id}, {"traceback", s.value("traceback", "")}, {"reports", s.value("reports", json::array())},
-                               {"output", s.value("output", "")}, {"frames", s["frames"]}, {"elapsed_s", s["elapsed_s"]}});
+        json details{{"job_id", id}, {"traceback", s.value("traceback", "")}, {"reports", s.value("reports", json::array())},
+                     {"output", s.value("output", "")}, {"frames", s["frames"]}, {"elapsed_s", s["elapsed_s"]}};
+        add_report_window(details, s, true);
+        return agent::err(e.value("code", "lua_error"), e.value("message", "job failed"), details);
     }
     return agent::err("cancelled", "lua_job cancelled", json{{"job_id", id}});
 }
@@ -169,9 +189,8 @@ static json lua_job_tool(const json &args) {
     agent::jobs_wake(realm);
     if (async) {
         json out{{"job_id", id}, {"state", "running"}, {"realm", realms::name(realm)}, {"generation", start["result"].value("generation", json())},
-                 {"next", "lua_job_status {id: \"" + id + "\"} polls it (wait_s to wait for the end) and returns the result once "
-                          "finished; lua_job_cancel stops it. An uncollected result is dropped after 1 h; the job dies with its "
-                          "realm (map change)."}};
+                 {"next", job_wait_hint(id) + " lua_job_cancel stops it. An uncollected result is dropped after 1 h; the job dies "
+                          "with its realm (map change)."}};
         if (!concurrent.is_null()) out["concurrent_jobs"] = concurrent;
         return ok(out);
     }
@@ -237,6 +256,9 @@ static json lua_job_status_tool(const json &args) {
     int realm = jid.realm;
     if (realm < 0) return agent::err("invalid_params", "id: expected a job id like 'server-g3-1'");
     double wait_s = args.value("wait_s", 0.0);
+    // Issue #39: the answer carries only the reports added since the previous lua_job_status call of this job (`since`: from an index).
+    json poll_new{{"id", id}, {"by", "lua_job_status"}, {"incremental", true}};
+    if (args.contains("since") && args["since"].is_number()) poll_new["since"] = args["since"];
     auto t0 = Clock::now();
     auto waited = [&] { return std::chrono::duration<double>(Clock::now() - t0).count(); };
     int64_t last_seq = 0;
@@ -248,7 +270,7 @@ static json lua_job_status_tool(const json &args) {
         const json &s = st["result"];
         if (s.value("state", "running") != "running") {
             // `by`: the runtime remembers who got the result, to answer "already delivered" to a later call (Issue #35).
-            json fin = agent::rt(realm, "job_poll", json{{"id", id}, {"by", "lua_job_status"}});
+            json fin = agent::rt(realm, "job_poll", poll_new);
             if (!fin.value("ok", false)) return fin;
             return job_result(fin["result"], args);
         }
@@ -273,14 +295,21 @@ static json lua_job_status_tool(const json &args) {
                               json{{"job_id", id}, {"state", "running"}, {"waited_s", w}, {"wait_s", wait_s}, {"stopped", "cancelled"},
                                    {"elapsed_s", s["elapsed_s"]}, {"progress", s.value("progress", json())}});
         if (w >= wait_s || cancelled) {
-            json out{{"job_id", id}, {"state", "running"}, {"frames", s["frames"]}, {"elapsed_s", s["elapsed_s"]},
-                     {"cpu_ms", s.value("cpu_ms", json())}, {"progress", s.value("progress", json())},
-                     {"reports_count", s.value("reports_count", 0)}, {"chunkname", s.value("chunkname", json())}};
+            // Take the new reports now (this moves the job's cursor); the job may have ended since the peek: then it is its result.
+            json now = agent::rt(realm, "job_poll", poll_new);
+            if (!now.value("ok", false)) return now;
+            const json &f = now["result"];
+            if (f.value("state", "running") != "running") return job_result(f, args);
+            json out{{"job_id", id}, {"state", "running"}, {"frames", f["frames"]}, {"elapsed_s", f["elapsed_s"]},
+                     {"cpu_ms", f.value("cpu_ms", json())}, {"progress", f.value("progress", json())}, {"chunkname", f.value("chunkname", json())}};
+            add_report_window(out, f, false);
+            if (f.contains("reports") && f["reports"].is_array() && !f["reports"].empty()) out["reports"] = f["reports"];
             // elapsed_s is the job's own age, not the time this call waited.
             if (wait_s > 0) {
                 out["waited_s"] = w;
                 out["wait_s"] = wait_s;
                 out["stopped"] = "wait_elapsed";
+                if (wait_s < 15) out["next"] = job_wait_hint(id);
             }
             return ok(out);
         }
@@ -341,21 +370,23 @@ void register_jobs() {
     mcp::set_task_support("lua_job", "optional");
     mcp::register_tool(
         {"lua_job_status", "State of a Lua job",
-         "With id: the state of a job started by lua_job (frames, elapsed_s, cpu_ms, last progress, reports_count); once it "
-         "has finished, its full result exactly like lua_job's, and the job is then forgotten. wait_s waits up to that long "
-         "for the end (the game's main thread is not held: the wait is a poll). With wait_s of 15 or more the call runs as a "
-         "background task (when the client supports tasks), like lua_job: the result then arrives as the task notification. "
-         "A wait that stops with the job still running says why: state running with stopped \"wait_elapsed\" (waited_s, wait_s; "
-         "elapsed_s is the job's own age, not the time waited), or the error cancelled when the request itself was cancelled "
-         "(the job keeps running: call again with the same id). "
-         "A result is delivered once: after that, the id answers not_found with details.delivered_at / delivered_by (the task "
-         "notification of lua_job, or an earlier lua_job_status) while the Lua state lives; the plain \"realm reloaded or result "
-         "already collected\" wording means no memory of it (reload, or more than 1 h ago), and dropped_at says a result nobody "
-         "collected in time. A job id belongs to one Lua state: after a map change (new realm) an id of the old state answers realm_reset. Without id: every job of every realm, running or finished but not collected yet.",
+         "With id: the state of a job started by lua_job (frames, elapsed_s, cpu_ms, progress), plus only the reports added since "
+         "your previous lua_job_status call of that job: reports (when any), reports_from (index of the first), reports_total, "
+         "reports_already_delivered (those before it); since: N asks from index N (0 = all again). Once finished: its result like "
+         "lua_job's, without the reports already delivered, and the job is forgotten. wait_s waits up to that long for the end. "
+         "With wait_s of 15 or more the call runs as a background task (when the client supports tasks), like lua_job: the result "
+         "arrives as the task notification, so do not poll. A wait that ends with the job running says state running, stopped "
+         "\"wait_elapsed\" (waited_s, wait_s; elapsed_s is the job's own age); a cancelled request is the error cancelled (the job "
+         "keeps running: call again). A result is delivered once: after that the id answers not_found with details.delivered_at / "
+         "delivered_by while the Lua state lives; the plain \"realm reloaded or result already collected\" means no memory of it "
+         "(reload, or over 1 h ago), dropped_at a result nobody collected in time. An id of an old Lua state (map change) answers "
+         "realm_reset. Without id: every job of every realm, running or finished but not collected yet.",
          json{{"properties",
                {{"id", {{"type", "string"}, {"description", "Job id returned by lua_job (e.g. 'server-g3-1')."}}},
                 {"wait_s", {{"type", "number"}, {"minimum", 0}, {"maximum", 3600},
                             {"description", "Wait up to this long for the job to finish (default 0). 15 s or more: runs as an MCP task when the client supports it."}}},
+                {"since", {{"type", "integer"}, {"minimum", 0},
+                           {"description", "Return the reports from this index on (0 = all the job still keeps). Default: those added since your previous call."}}},
                 {"fields", {{"type", "array"}, {"items", {{"type", "string"}}}, {"maxItems", 50},
                             {"description", "Keep only these keys of each returned table."}}}}}},
          // Not read-only: a finished job's result is handed over once and the job is forgotten. Not destructive: that only drops

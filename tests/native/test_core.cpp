@@ -417,6 +417,15 @@ static void test_long_waits() {
         CHECK(status->description.find("delivered_at") != std::string::npos);
         CHECK(status->description.find("wait_elapsed") != std::string::npos);
         CHECK(job->description.find("delivered_at") != std::string::npos);
+        // Issue #39: lua_job_status returns only the reports added since its previous call; `since` asks from an index.
+        CHECK(status->input_schema["properties"].contains("since"));
+        CHECK(status->input_schema["properties"]["since"].value("type", "") == "integer");
+        for (const char *w : {"reports_from", "reports_total", "reports_already_delivered", "since"})
+            CHECK(status->description.find(w) != std::string::npos);
+        // Issue #43 (option D): a short wait that ends with the job running, and the start of an async job, point at wait_s >= 15.
+        std::string hint = tools::job_wait_hint("server-g3-1");
+        CHECK(hint.find("server-g3-1") != std::string::npos && hint.find("wait_s: 15 or more") != std::string::npos);
+        CHECK(hint.find(std::string(1, char(10))) == std::string::npos && hint.size() < 140);  // one short line
     }
 }
 

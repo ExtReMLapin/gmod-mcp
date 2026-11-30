@@ -156,8 +156,10 @@ a long job yourself start it with `async: true`).
 
 Globals the script assigns land in the realm's `_G` and the next job sees them: pass `fresh_env: true` to keep them in the
 job's own table. `async: true` returns the job id at once: `lua_job_status {id, wait_s}` polls it and returns the result
-once finished (`wait_s` >= 15 runs as a task like `lua_job`'s `timeout_s`; a wait that ends with the job still running says
-`stopped: "wait_elapsed"` with `waited_s`, `elapsed_s` being the job's own age; a cancelled request is the error `cancelled`),
+once finished (`wait_s` >= 15 runs as a task like `lua_job`'s `timeout_s` and comes back by itself: prefer it to polling with a
+short wait; a wait that ends with the job still running says `stopped: "wait_elapsed"` with `waited_s`, `elapsed_s` being the
+job's own age; a cancelled request is the error `cancelled`). Each `lua_job_status` returns only the reports added since your
+previous call (`reports`, `reports_from`, `reports_total`, `reports_already_delivered`; `since: 0` asks for all again),
 `lua_job_cancel {id}` stops it (ids look like `server-g3-1`: the number after `g` is the realm's generation, so after a map change an old id answers `realm_reset` instead of reaching a newer job); a job started while another runs in the same realm gets `concurrent_jobs`.
 Pitfall: `EyePos()` / `EyeAngles()` are only reliable inside rendering hooks (wiki); a job runs outside them (agents saw
 (0,0,0)): use `LocalPlayer():EyePos()` / `LocalPlayer():EyeAngles()`.

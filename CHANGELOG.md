@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **Changed default: `lua_job_status` returns only the reports added since your previous call of that job** (Issue #39). The game
+  keeps one cursor per job. A running job's answer now carries `reports` (when there are new ones), `reports_from` (index of the
+  first), `reports_total` and `reports_already_delivered`; the final result no longer repeats what earlier calls delivered (it
+  says so in `reports_note`). `since: N` asks from index N (`0` = every report the job still keeps, as long as it is not
+  forgotten). `reports_count` of a running answer is now `reports_total`. `lua_job` waiting for the end itself is unchanged
+  (every report at the end), and so is `reports_read`.
+- **A wait under 15 s that ends with the job running tells the agent how to stop polling** (Issue #43, option D): the answer
+  (`stopped: "wait_elapsed"`) and the answer of `lua_job {async: true}` carry a one-line `next`: `lua_job_status {id, wait_s: 15 or
+  more}` waits in the background and comes back by itself. The 3600 s cap of `wait_s` stays: a long wait runs as a task and costs
+  the agent no turn.
+
 ## 0.3.8
 
 Test clients no longer disturb the user's own game: they start on a private Windows desktop, without sound, and an

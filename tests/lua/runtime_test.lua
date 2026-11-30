@@ -539,6 +539,66 @@ do
 	check(not gone.ok and not tostring(gone.error.message):find("delivered", 1, true), "tombstone: the oldest was evicted (plain message again)")
 end
 
+-- Issue #39: lua_job_status returns only the reports added since its previous call (a cursor kept per job, `incremental`), with
+-- reports_from / reports_total and the count of the reports it did not return; `since` asks from a given index. A plain
+-- job_poll (lua_job's own wait) is unchanged: every report, no cursor.
+do
+	local st = call("job_start", { code = "job:report('a') job:yield() job:report('b') job:report('c') job:yield() job:report('d') return 'end'", async = true })
+	local id = st.result.id
+	local function status(extra)
+		local a = { id = id, incremental = true, by = "lua_job_status" }
+		for k, v in pairs(extra or {}) do a[k] = v end
+		local r = call("job_poll", a)
+		return r.ok and r.result or { error = r.error }
+	end
+	H.job_tick()  -- reports a
+	local plain = call("job_poll", { id = id })
+	check(plain.ok and plain.result.state == "running" and plain.result.reports == nil and plain.result.reports_count == 1,
+		"Issue #39: a plain poll of a running job returns no reports and moves no cursor")
+	local s1 = status()
+	check(s1.state == "running" and #s1.reports == 1 and s1.reports[1] == "a" and s1.reports_from == 0 and s1.reports_total == 1
+		and s1.reports_already_delivered == nil, "Issue #39: the first status call returns the reports so far")
+	local s2 = status()
+	check(#s2.reports == 0 and s2.reports_from == 1 and s2.reports_total == 1 and s2.reports_already_delivered == 1,
+		"Issue #39: a second call with nothing new returns no reports and counts the delivered one")
+	H.job_tick()  -- reports b, c
+	local s3 = status()
+	check(#s3.reports == 2 and s3.reports[1] == "b" and s3.reports[2] == "c" and s3.reports_from == 1 and s3.reports_total == 3
+		and s3.reports_already_delivered == 1, "Issue #39: only the reports added since the previous call")
+	local s4 = status({ since = 0 })
+	check(#s4.reports == 3 and s4.reports[1] == "a" and s4.reports_from == 0 and s4.reports_total == 3 and s4.reports_already_delivered == nil,
+		"Issue #39: since 0 returns every report again")
+	local s5 = status({ since = 2 })
+	check(#s5.reports == 1 and s5.reports[1] == "c" and s5.reports_from == 2 and s5.reports_already_delivered == 2, "Issue #39: since N starts at that index")
+	local s6 = status({ since = 99 })
+	check(#s6.reports == 0 and s6.reports_from == 3 and s6.reports_total == 3, "Issue #39: since beyond the end returns nothing")
+	local peek = call("job_poll", { id = id, peek = true })
+	check(peek.ok and peek.result.reports == nil, "Issue #39: a peek moves no cursor")
+	H.job_tick()  -- reports d, returns
+	local fin = status()
+	check(fin.state == "done" and fin.values[1] == "end" and #fin.reports == 1 and fin.reports[1] == "d" and fin.reports_from == 3
+		and fin.reports_total == 4 and fin.reports_already_delivered == 3, "Issue #39: the final result leaves out what earlier calls delivered")
+	check(call("job_poll", { id = id }).error.code == "not_found", "Issue #39: the finished job is forgotten after the final status")
+	-- A job nobody asked about: the final status call returns every report. A plain poll (lua_job) too.
+	local st2 = call("job_start", { code = "job:report(1) job:report(2) return 0", async = true })
+	for _ = 1, 3 do H.job_tick() end
+	local all = call("job_poll", { id = st2.result.id, incremental = true, by = "lua_job_status" })
+	check(all.ok and #all.result.reports == 2 and all.result.reports_from == 0 and all.result.reports_total == 2 and all.result.reports_already_delivered == nil,
+		"Issue #39: a final status call with no earlier one returns every report")
+	local st3 = call("job_start", { code = "job:report(1) job:report(2) return 0", async = true })
+	for _ = 1, 3 do H.job_tick() end
+	local lj = call("job_poll", { id = st3.result.id, by = "lua_job" })
+	check(lj.ok and #lj.result.reports == 2 and lj.result.reports_from == nil, "Issue #39: lua_job's own poll still returns every report, unchanged")
+	-- since 0 on a finished job (answer lost earlier is not possible once forgotten, but a finished uncollected job can be read whole).
+	local st4 = call("job_start", { code = "job:report(1) job:report(2) job:report(3) job:yield() return 0", async = true })
+	H.job_tick()
+	call("job_poll", { id = st4.result.id, incremental = true })
+	H.job_tick()
+	local again = call("job_poll", { id = st4.result.id, incremental = true, since = 0, by = "lua_job_status" })
+	check(again.ok and again.result.state == "done" and #again.result.reports == 3 and again.result.reports_from == 0,
+		"Issue #39: since 0 on the final call returns all the kept reports")
+end
+
 -- Reports are bounded per item: depth 8, 5000 entries, 1 MiB strings; a cut is flagged. The count cap stays.
 local rj = run_job({ code = [[
 	job:report(string.rep("z", 2 * 1048576))

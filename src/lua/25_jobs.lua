@@ -287,8 +287,23 @@ function H.job_tick()
 	return { active = active }
 end
 
--- State and progress. Reports are drained from `report_cursor` on. The finished job is forgotten once its final
--- state has been read.
+-- Issue #39: `incremental` (lua_job_status): only the reports added since the previous incremental poll of this job (a cursor
+-- kept per job), or from index `since` (0 = all again). reports_from is the index of the first one returned (0-based), so the
+-- reports before it, delivered earlier or skipped with `since`, are counted by it. Plain polls (lua_job's own wait) and peeks
+-- return every report and move no cursor.
+local function take_reports(job, args, out)
+	local total = #job._reports
+	local from = job._delivered or 0
+	if args.since ~= nil then from = math.floor(tonumber(args.since) or 0) end
+	from = math.max(0, math.min(from, total))
+	local items = J.array({})
+	for i = from + 1, total do items[#items + 1] = job._reports[i] end
+	job._delivered = total
+	out.reports, out.reports_from, out.reports_total = items, from, total
+	if from > 0 then out.reports_already_delivered = from end
+end
+
+-- State and progress. The finished job is forgotten once its final state has been read.
 function H.job_poll(args)
 	prune()
 	local job = jobs[args.id]
@@ -302,8 +317,9 @@ function H.job_poll(args)
 		progress = job._progress, reports_count = #job._reports, reports_dropped = job._reports_dropped, reports_truncated = job._reports_truncated,
 		chunkname = job.chunkname, async = job.async, generation = A.generation,
 	}
+	if args.incremental then take_reports(job, args, out) end
 	if job.state ~= "running" then
-		out.reports = J.array(job._reports)
+		if not args.incremental then out.reports = J.array(job._reports) end
 		out.output = table.concat(job._output)
 		if job.state == "done" then
 			out.values, out.n, out.truncated, out.truncated_note = job.values, job.n, job.truncated, job.truncated_note

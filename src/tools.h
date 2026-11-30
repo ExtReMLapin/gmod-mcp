@@ -108,6 +108,8 @@ std::string forbidden_network_cmd(const std::string &line);
 
 // The `job` protocol of lua_job (tool description, also used by the write-lua-job prompt).
 const char *job_protocol();
+// The one-line `next` hint of a started or still running async job: a wait_s of 15 or more comes back by itself (Issue #43).
+std::string job_wait_hint(const std::string &id);
 // lua_job ids: "<realm>-g<generation>-<n>" (e.g. "server-g3-1"); the old "<realm>-<n>" still parses (no generation).
 struct JobId {
     int realm = -1;  // -1: not a job id
