@@ -15,6 +15,7 @@
 #include "realms.h"
 #include "reqctx.h"
 #include "tools.h"
+#include "util.h"
 
 namespace tools {
 
@@ -95,7 +96,18 @@ static json map_load_impl(const json &args) {
     double timeout = args.value("timeout_s", 180.0);
     json ex = agent::rt(host(), "map_exists", json{{"map", map}});
     if (!ex.value("ok", false)) return ex;
-    if (!ex["result"].value("exists", false)) return agent::err("not_found", "map not found: maps/" + map + ".bsp");
+    if (!ex["result"].value("exists", false)) {
+        // Fewer turns: up to 5 installed maps with a close name, so a typo is not followed by a map_list call.
+        std::string close;
+        json ml = agent::rt(host(), "map_list", json{{"filter", ""}, {"limit", 100000}});
+        if (ml.value("ok", false) && ml.contains("result") && ml["result"].value("maps", json::array()).is_array()) {
+            std::vector<std::string> names;
+            for (const auto &m : ml["result"]["maps"])
+                if (m.is_string()) names.push_back(m.get<std::string>());
+            close = util::did_you_mean(map, names);
+        }
+        return agent::err("not_found", "map not found: maps/" + map + ".bsp" + (close.empty() ? std::string() : "." + close));
+    }
     if (args.contains("maxplayers") && agent::config().mode == agent::Mode::Dedicated)
         return agent::err("invalid_params", "maxplayers cannot be changed at runtime on srcds (launch parameter)");
     // From here to the answer this map_load is a load in progress for status and instances_list (`loading`), even while it waits for

@@ -82,13 +82,55 @@ std::string check(const json &schema, const json &args) {
     bool closed = schema.contains("additionalProperties") && schema["additionalProperties"] == false;
     for (auto it = args.begin(); it != args.end(); ++it) {
         if (!props.contains(it.key())) {
-            if (closed) return it.key() + ": unknown argument";
+            if (closed) {
+                std::string valid;
+                for (auto p = props.begin(); p != props.end(); ++p) valid += (valid.empty() ? "" : ", ") + p.key();
+                return it.key() + ": unknown argument (valid: " + valid + ")";
+            }
             continue;
         }
         std::string e = check_value(props[it.key()], it.value(), it.key());
         if (!e.empty()) return e;
     }
     return "";
+}
+
+// An alias leads to one of up to two arguments; the tool must have exactly one of them. `wait` is deliberately only `wait_s`:
+// on lua_job (no wait_s) it stays the invalid_params hint that points to `async` (Issue #11 item 7).
+struct Alias {
+    const char *unknown, *target, *other;
+};
+static const Alias kAliases[] = {
+    {"command", "cmd", nullptr},        {"code_string", "cmd", "code"},   {"file", "path", nullptr},     {"filename", "path", nullptr},
+    {"script", "code", "path"},         {"lua", "code", nullptr},         {"source", "code", nullptr},   {"timeout", "timeout_s", nullptr},
+    {"wait", "wait_s", nullptr},        {"job", "id", nullptr},           {"job_id", "id", nullptr},     {"inst", "instance", nullptr},
+    {"instance_id", "instance", nullptr}, {"name", "map", nullptr},       {"map_name", "map", nullptr}};
+
+std::vector<Renamed> apply_aliases(const json &schema, json &args) {
+    std::vector<Renamed> done;
+    if (!args.is_object() || !schema.is_object() || !schema.contains("properties") || !schema["properties"].is_object()) return done;
+    const json &props = schema["properties"];
+    for (const auto &a : kAliases) {
+        if (!args.contains(a.unknown) || props.contains(a.unknown)) continue;
+        const char *target = nullptr;
+        int fits = 0;
+        for (const char *c : {a.target, a.other})
+            if (c && props.contains(c)) {
+                target = c;
+                ++fits;
+            }
+        if (fits != 1 || args.contains(target)) continue;
+        args[target] = args[a.unknown];
+        args.erase(a.unknown);
+        done.push_back({a.unknown, target});
+    }
+    return done;
+}
+
+std::string alias_note(const std::vector<Renamed> &renamed) {
+    std::string out;
+    for (const auto &r : renamed) out += (out.empty() ? "" : "; ") + ("`" + r.from + "` was read as `" + r.to + "`");
+    return out;
 }
 
 }  // namespace argcheck

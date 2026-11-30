@@ -1826,6 +1826,120 @@ static void test_argcheck() {
     CHECK(argcheck::check(json::object(), json::parse(R"({"anything":1})")).empty());  // no properties declared: anything
 }
 
+// Fewer turns: an argument an agent wrote under another name is read as the real one (`command` for `cmd`, `timeout` for
+// `timeout_s`, ...) when that makes the call valid, and the answer carries a one-line `note`; an unknown argument lists the valid ones.
+static void test_arg_aliases() {
+    json schema = json::parse(R"({"type":"object","additionalProperties":false,"properties":{
+        "cmd":{"type":"string"},"timeout_s":{"type":"number"},"wait_s":{"type":"number"},"id":{"type":"string"},"instance":{"type":"string"}}})");
+    // Renamed, and the note says so.
+    json a = json::parse(R"({"command":"echo hi","timeout":5})");
+    auto ren = argcheck::apply_aliases(schema, a);
+    CHECK(ren.size() == 2 && a == json::parse(R"({"cmd":"echo hi","timeout_s":5})"));
+    CHECK(argcheck::alias_note(ren) == "`command` was read as `cmd`; `timeout` was read as `timeout_s`");
+    CHECK(argcheck::check(schema, a).empty());
+    // The real argument is present: no rename (the call stays invalid and says why).
+    json b = json::parse(R"({"cmd":"x","command":"y"})");
+    CHECK(argcheck::apply_aliases(schema, b).empty() && b.contains("command") && b["cmd"] == "x");
+    CHECK(argcheck::check(schema, b).find("command: unknown argument") == 0);
+    // Not an alias: nothing renamed, and the message lists the valid names.
+    json c = json::parse(R"({"frobnicate":1})");
+    CHECK(argcheck::apply_aliases(schema, c).empty());
+    std::string e = argcheck::check(schema, c);
+    CHECK(e.find("frobnicate: unknown argument (valid: ") == 0 && e.find("cmd") != std::string::npos && e.find("timeout_s") != std::string::npos);
+    // An alias whose target the tool does not have stays unknown (`wait` on a tool without wait_s: lua_job keeps its `async` hint).
+    json noswait = json::parse(R"({"type":"object","properties":{"code":{"type":"string"},"async":{"type":"boolean"}}})");
+    json d = json::parse(R"({"code":"x","wait":false})");
+    CHECK(argcheck::apply_aliases(noswait, d).empty() && d.contains("wait"));
+    // Ambiguous: `script` is `code` or `path`; a tool with both gets no guess, a tool with one gets it.
+    json both = json::parse(R"({"type":"object","properties":{"code":{"type":"string"},"path":{"type":"string"}}})");
+    json onlycode = json::parse(R"({"type":"object","properties":{"code":{"type":"string"}}})");
+    json onlypath = json::parse(R"({"type":"object","properties":{"path":{"type":"string"}}})");
+    json s1 = json::parse(R"({"script":"x"})"), s2 = s1, s3 = s1;
+    CHECK(argcheck::apply_aliases(both, s1).empty() && s1.contains("script"));
+    CHECK(argcheck::apply_aliases(onlycode, s2).size() == 1 && s2.contains("code"));
+    CHECK(argcheck::apply_aliases(onlypath, s3).size() == 1 && s3.contains("path"));
+    // A known property is never an alias source (`name` stays `name` where the tool has it).
+    json hasname = json::parse(R"({"type":"object","properties":{"name":{"type":"string"},"map":{"type":"string"}}})");
+    json n = json::parse(R"({"name":"x"})");
+    CHECK(argcheck::apply_aliases(hasname, n).empty());
+    // Not an object / no schema: untouched.
+    json arr = json::array();
+    CHECK(argcheck::apply_aliases(schema, arr).empty() && argcheck::apply_aliases(json::object(), a).empty());
+
+    // Through the real tools (no game needed): console_wait has timeout_s.
+    if (!mcp::find_tool("lua_job") || !mcp::find_tool("console_wait")) tools::register_all();
+    console::push_line("message", "ALIAS-LINE-1");
+    json ok = mcp::call_tool("console_wait", json{{"regex", "ALIAS-LINE-1"}, {"cursor", 0}, {"timeout", 2}});
+    CHECK(!ok.value("isError", true));
+    CHECK(ok["structuredContent"].value("note", "") == "`timeout` was read as `timeout_s`");
+    CHECK(json::parse(ok["content"][0]["text"].get<std::string>()) == ok["structuredContent"]);
+    // An error result carries the note too (error.note), and the real argument given wins: no rename, normal invalid_params.
+    json to = mcp::call_tool("console_wait", json{{"regex", "ALIAS-NEVER-PRINTED"}, {"timeout", 0.2}});
+    CHECK(to.value("isError", false) && to["structuredContent"]["error"].value("note", "") == "`timeout` was read as `timeout_s`");
+    json both_given = mcp::call_tool("console_wait", json{{"regex", "x"}, {"timeout", 0.2}, {"timeout_s", 0.2}});
+    CHECK(both_given.value("isError", false) && both_given["structuredContent"]["error"]["code"] == "invalid_params");
+    CHECK(both_given["structuredContent"]["error"].value("message", "").find("'timeout'") != std::string::npos);
+    // The renamed call is still invalid (a string for a number): the original error, the arguments as they were sent.
+    json wrong = mcp::call_tool("console_wait", json{{"regex", "x"}, {"timeout", "soon"}});
+    CHECK(wrong.value("isError", false) && wrong["structuredContent"]["error"]["code"] == "invalid_params");
+    CHECK(wrong["structuredContent"]["error"].value("message", "").find("Unknown argument 'timeout'") != std::string::npos);
+    CHECK(!wrong["structuredContent"]["error"].contains("note"));
+    // console_exec {command} is not run here (it needs the game's main thread): its schema has `cmd` and no `command`, so it is the table's job.
+    const mcp::Tool *cex = mcp::find_tool("console_exec");
+    CHECK(cex != nullptr);
+    if (cex) {
+        json ca = json{{"command", "echo hi"}};
+        CHECK(argcheck::apply_aliases(cex->input_schema, ca).size() == 1 && ca == (json{{"cmd", "echo hi"}}));
+    }
+    // Issue #11 stays: lua_job {wait} keeps its pointer to `async` (no wait_s on lua_job, so no alias).
+    json lj = mcp::call_tool("lua_job", json{{"code", "return 1"}, {"wait", false}});
+    CHECK(lj.value("isError", false) && lj["structuredContent"]["error"].value("message", "").find("did you mean 'async'") != std::string::npos);
+}
+
+// Fewer turns: close names for a not_found about a name the caller typed (maps, files).
+static void test_close_names() {
+    std::vector<std::string> maps = {"gm_construct", "gm_flatgrass", "gm_bigcity", "rp_downtown_v4c", "gm_construct_13_beta", "zz_other"};
+    auto has = [](const std::vector<std::string> &v, const char *n) { return std::find(v.begin(), v.end(), std::string(n)) != v.end(); };
+    auto c1 = util::close_names("gm_constrct", maps);  // one letter missing
+    CHECK(!c1.empty() && c1[0] == "gm_construct" && !has(c1, "zz_other"));
+    auto c2 = util::close_names("GM_FLAT", maps);  // prefix, any case
+    CHECK(c2.size() == 1 && c2[0] == "gm_flatgrass");
+    auto c3 = util::close_names("downtown", maps);  // contained
+    CHECK(c3.size() == 1 && c3[0] == "rp_downtown_v4c");
+    CHECK(util::close_names("gm_", maps).size() == 4);  // the 4 names that start with it, none invented
+    CHECK(util::close_names("completely_different", maps).empty());
+    CHECK(util::close_names("", maps).empty());
+    // Capped at 5, closest first, no duplicates.
+    std::vector<std::string> many;
+    for (int i = 0; i < 12; ++i) many.push_back("test_" + std::to_string(i));
+    many.push_back("test_1");
+    auto c4 = util::close_names("test_", many);
+    CHECK(c4.size() == 5);
+    CHECK(util::close_names("test_", many, 3).size() == 3);
+    CHECK(util::did_you_mean("gm_constrct", maps).find(" Close names: gm_construct") == 0);
+    CHECK(util::did_you_mean("completely_different", maps).empty());
+    // The lua path resolver names the close files of the folder where the path would be (here: lua/mcpagent_tmp).
+    namespace fs = std::filesystem;
+    auto &cfg = agent::config();
+    std::string saved_tmp = cfg.tmp_dir, saved_game = cfg.game_dir;
+    fs::path root = fs::temp_directory_path() / ("gmcp_close_names_" + std::to_string((unsigned long long)std::chrono::steady_clock::now().time_since_epoch().count()));
+    fs::path tmp = root / "lua" / "mcpagent_tmp";
+    std::error_code ec;
+    fs::create_directories(tmp, ec);
+    cfg.tmp_dir = tmp.u8string();
+    cfg.game_dir = root.u8string();
+    {
+        std::ofstream f(tmp / "close_names_probe_abc.lua");
+        f << "return 1";
+    }
+    std::string abs, err;
+    CHECK(!tools::resolve_lua_path("close_names_probe_ab.lua", false, abs, err) && err.find("Close names: close_names_probe_abc.lua.") != std::string::npos);
+    CHECK(!tools::resolve_lua_path("zzz_nothing_like_it_qq.lua", false, abs, err) && err.find("Close names:") == std::string::npos);
+    cfg.tmp_dir = saved_tmp;
+    cfg.game_dir = saved_game;
+    fs::remove_all(root, ec);
+}
+
 // lua_job ids carry the realm's generation ("server-g3-1"): job_seq restarts in every new Lua state, so "server-1" of
 // one map is another job on the next map. A status/cancel with an id of an earlier generation must say realm_reset
 // and never reach the new state's jobs.
@@ -3113,7 +3227,8 @@ static void test_next_call() {
           (json{{"tool", "lua_exec"}, {"arguments", {{"code", "return t"}, {"realm", "server"}}}}));
     // An unknown argument with a close accepted name: the corrected call, through the real validation (no game needed).
     if (mcp::tools().empty()) tools::register_all();
-    json r = mcp::call_tool("console_exec", json{{"command", "echo hi"}});
+    // (`command` is a known alias of `cmd` since the "fewer turns" batch: it runs, see test_arg_aliases; a typo that is no alias still gets this.)
+    json r = mcp::call_tool("console_exec", json{{"cmnd", "echo hi"}});
     CHECK(r.value("isError", false) && r["structuredContent"]["error"]["code"] == "invalid_params");
     CHECK(r["structuredContent"]["error"].value("next_call", json()) == (json{{"tool", "console_exec"}, {"arguments", {{"cmd", "echo hi"}}}}));
     CHECK(json::parse(r["content"][0]["text"].get<std::string>()) == r["structuredContent"]);
@@ -3137,9 +3252,9 @@ static void test_next_call() {
         size_t acc = tm.find("Accepted arguments:"), unk = tm.find("Unknown argument");
         CHECK(unk != std::string::npos && acc != std::string::npos && unk < acc);
         // A typo of another tool keeps its suggestion, first in the message.
-        json t2 = mcp::call_tool("console_exec", json{{"command", "echo hi"}});
+        json t2 = mcp::call_tool("console_exec", json{{"cmnd", "echo hi"}});
         std::string m2 = t2["structuredContent"]["error"].value("message", "");
-        CHECK(m2.rfind("invalid arguments: Unknown argument 'command' (did you mean 'cmd'?)", 0) == 0);
+        CHECK(m2.rfind("invalid arguments: Unknown argument 'cmnd' (did you mean 'cmd'?)", 0) == 0);
         // A wrong type has no unknown argument: the validator's words stay first, then the accepted list.
         json t3 = mcp::call_tool("console_exec", json{{"cmd", "echo hi"}, {"wait_frames", "many"}});
         std::string m3 = t3["structuredContent"]["error"].value("message", "");
@@ -4426,6 +4541,8 @@ int main(int argc, char **argv) {
     test_console_read_regex_outside_lock();
     test_edge_cases();
     test_argcheck();
+    test_arg_aliases();
+    test_close_names();
     test_job_ids();
     test_job_cross_realm();
     test_lua_mount_paths();

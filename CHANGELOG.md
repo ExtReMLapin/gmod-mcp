@@ -65,6 +65,18 @@
   is `invalid_params` before anything is loaded. Through the bridge the load slot stays held until the follow-up ends.
 - **`screenshot {wait_frames: N}`** and `screenshot_from` (1..120): wait N frames before capturing, so `lua_exec` then
   `screenshot {wait_frames: 2}` replaces three calls. (`ui_click` / `ui_key` already had `wait_frames` before `screenshot_after`.)
+- **Fewer turns: a known alias of an argument is read as the real one** (a retry after an avoidable `invalid_params` cost one turn each time). Before
+  the schema check, an unknown argument that is a known alias is renamed when the real one is absent, the tool really has it, the alias
+  leads to only one of its arguments and the renamed call is valid; the answer carries a one-line `note` ("`command` was read as
+  `cmd`"; `error.note` for an error). The table is one short list in `src/argcheck.cpp`: `command`, `code_string` -> `cmd`; `file`,
+  `filename`, `script` -> `path`; `lua`, `source`, `script`, `code_string` -> `code`; `timeout` -> `timeout_s`; `wait` -> `wait_s`; `job`,
+  `job_id` -> `id`; `inst`, `instance_id` -> `instance`; `name`, `map_name` -> `map`. `lua_job {wait}` keeps its pointer to `async` (no
+  `wait_s` there), and `script` on a tool with both `code` and `path` is not guessed. The bridge's own tools (`instances_launch`,
+  `instance_select`...) do the same. A call that is still invalid keeps the old message, built from the arguments as they were sent.
+- **An unknown argument of a bridge tool lists the valid ones** (`x: unknown argument (valid: a, b, c)`); the game's tools already did.
+- **`not_found` for a name you typed lists up to 5 close names**: `map_load` (installed maps) and every Lua path that is not found
+  (`lua_exec_file`, `lua_job {path}`, `lua_check`, `lua_reload`, `tests_run`: the files of the folders where the path would be). Not done
+  for convars, hooks or test names: no cheap list of them.
 - **`tests_run {path: [...], exclude: [...]}`** (issue #36): `path` may be an array of files and globs (each file runs once, in
   order), and `exclude` an array of globs to leave out (`cl_slow*.lua` matches a file name, `old/**` the end of a path); the answer
   says how many files it removed (`excluded`). A path of the array that matches nothing is named in the `not_found` error.

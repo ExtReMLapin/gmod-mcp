@@ -124,6 +124,31 @@ static std::vector<std::string> lua_candidates(const std::string &rel, bool use_
     return out;
 }
 
+// Fewer turns: the file names, in the folders where the path could have been, that are close to the one typed (a new line, then
+// "Close names: a.lua, b.lua.", or nothing): a typo in a path is not followed by a listing call. `candidates` are the paths tried.
+static std::string close_file_names(const std::string &typed_rel, const std::vector<std::string> &candidates) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    std::string dir_part;
+    size_t slash = typed_rel.find_last_of("/\\");
+    if (slash != std::string::npos) dir_part = typed_rel.substr(0, slash + 1);
+    std::string typed = typed_rel.substr(slash == std::string::npos ? 0 : slash + 1);
+    std::vector<std::string> names;
+    for (const auto &c : candidates) {
+        fs::path parent = fs::u8path(c).parent_path();
+        if (!fs::is_directory(parent, ec)) continue;
+        for (const auto &e : fs::directory_iterator(parent, ec)) {
+            names.push_back(e.path().filename().u8string());
+            if (names.size() >= 20000) break;
+        }
+    }
+    std::vector<std::string> close = util::close_names(typed, names);
+    if (close.empty()) return "";
+    std::string out = "\nClose names: ";
+    for (size_t i = 0; i < close.size(); ++i) out += (i ? ", " : "") + dir_part + close[i];
+    return out + ".";
+}
+
 // Resolves a Lua path given by the agent: absolute, or relative (see lua_candidates). With allow_dir, a folder matches
 // too. On failure, err lists every place that was tried.
 bool resolve_lua_path(const std::string &path_in, bool allow_dir, std::string &abs, std::string &err, bool use_mount) {
@@ -136,7 +161,7 @@ bool resolve_lua_path(const std::string &path_in, bool allow_dir, std::string &a
     if (fs::u8path(path_in).is_absolute()) {
         abs = native_path(path_in);
         if (fits(abs)) return true;
-        err = std::string(allow_dir ? "file or folder" : "file") + " not found: " + abs;
+        err = std::string(allow_dir ? "file or folder" : "file") + " not found: " + abs + close_file_names(abs, {abs});
         return false;
     }
     std::string rel = normalize(path_in);
@@ -154,6 +179,7 @@ bool resolve_lua_path(const std::string &path_in, bool allow_dir, std::string &a
         }
     err = std::string(allow_dir ? "file or folder" : "file") + " '" + rel + "' not found; tried:";
     for (const auto &c : tried) err += "\n  " + c;
+    err += close_file_names(rel, tried);
     return false;
 }
 

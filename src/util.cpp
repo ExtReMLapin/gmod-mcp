@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <utility>
 
 namespace util {
 
@@ -84,6 +85,55 @@ bool constant_time_eq(const std::string &a, const std::string &b) {
 std::string to_lower(std::string s) {
     std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return (char)std::tolower(c); });
     return s;
+}
+
+std::vector<std::string> close_names(const std::string &typed, const std::vector<std::string> &names, size_t max) {
+    std::string t = to_lower(typed);
+    std::vector<std::pair<size_t, std::string>> scored;  // (rank, name): lower is closer
+    if (t.empty()) return {};
+    size_t tolerance = std::max<size_t>(2, t.size() / 4);
+    for (const auto &n : names) {
+        std::string l = to_lower(n);
+        if (l.empty()) continue;
+        size_t rank;
+        if (l == t) rank = 0;                                                       // same name, other case
+        else if (l.compare(0, t.size(), t) == 0 || t.compare(0, l.size(), l) == 0) rank = 1;  // one starts the other
+        else if (t.size() >= 3 && l.find(t) != std::string::npos) rank = 2;        // contains what was typed
+        else {
+            // Edit distance (two rows), cheap enough for a few thousand names; skipped when the lengths alone rule it out.
+            size_t dl = l.size() > t.size() ? l.size() - t.size() : t.size() - l.size();
+            if (dl > tolerance) continue;
+            std::vector<size_t> row(l.size() + 1);
+            for (size_t j = 0; j <= l.size(); ++j) row[j] = j;
+            for (size_t i = 1; i <= t.size(); ++i) {
+                size_t diag = row[0];
+                row[0] = i;
+                for (size_t j = 1; j <= l.size(); ++j) {
+                    size_t up = row[j];
+                    row[j] = std::min({row[j] + 1, row[j - 1] + 1, diag + (t[i - 1] == l[j - 1] ? 0 : 1)});
+                    diag = up;
+                }
+            }
+            if (row[l.size()] > tolerance) continue;
+            rank = 2 + row[l.size()];
+        }
+        scored.emplace_back(rank, n);
+    }
+    std::sort(scored.begin(), scored.end());
+    std::vector<std::string> out;
+    for (const auto &s : scored) {
+        if (out.size() >= max) break;
+        if (std::find(out.begin(), out.end(), s.second) == out.end()) out.push_back(s.second);
+    }
+    return out;
+}
+
+std::string did_you_mean(const std::string &typed, const std::vector<std::string> &names, size_t max) {
+    std::vector<std::string> c = close_names(typed, names, max);
+    if (c.empty()) return "";
+    std::string out = " Close names: ";
+    for (size_t i = 0; i < c.size(); ++i) out += (i ? ", " : "") + c[i];
+    return out + ".";
 }
 
 std::string hex(const unsigned char *p, size_t n) {
