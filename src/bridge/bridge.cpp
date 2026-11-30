@@ -2039,6 +2039,9 @@ json launch_tool(const json &args, const json &token) {
     // are archived into cfg/config.cfg, shared with the user's game, for little gain).
     opts += " -dxlevel 95";
     if (!sound) opts += " -nosound";
+    // A bridge on another base port (GMOD_MCP_PORT / --port) starts its clients on that port: without it they register on 27080,
+    // where this bridge cannot see them, and join whatever cluster runs there.
+    if (g_port != 27080) opts += " -mcpport " + std::to_string(g_port);
     // The folder was checked: no quote or line break can end the argument.
     if (!mount_root.empty()) opts += " -mcp_lua_mount \"" + mount_root + "\"" + (args.value("allow_shadow", false) ? " -mcp_lua_mount_allow_shadow" : "");
     // Issue #10: the extra tokens (validated: no space, quote or ';'), after ours so that a `+convar` of theirs wins; then the

@@ -3392,7 +3392,7 @@ def chaos_session(extra_env=None, extra_instances=None, with_pid_dir=True):
     srv = FakeServer(port, version=bridge_version()); srv.pid_dir = pid_dir
     srv.extra_instances = [dict(e) for e in (extra_instances or [])]
     b = Bridge(port, env)
-    S = {"game": game, "work": work, "pid_dir": pid_dir, "srv": srv, "b": b, "crashes": crashes}
+    S = {"game": game, "work": work, "pid_dir": pid_dir, "srv": srv, "b": b, "crashes": crashes, "port": port}
     def call(tool, args, timeout=90):
         r = b.req("tools/call", {"name": tool, "arguments": args}, timeout)
         res = (r or {}).get("result", {})
@@ -3607,6 +3607,10 @@ def case_chaos_owner():
     sc, err = S["call"]("instances_launch", {"count": 1, "owner": "fork-a", "timeout_s": 30, "game_dir": S["game"]})
     import re
     check("CHAOS_OWNER the owner label is on the client's command line (-mcp_owner fork-a)", any(re.search(r" -mcp_owner fork-a(\s|$)", l) for l in argv_lines(1)), argv_lines())
+    # A bridge on another base port (GMOD_MCP_PORT / --port) starts its clients on that port: without -mcpport they register on 27080,
+    # where this bridge cannot see them, and join whatever cluster runs there (an isolated test cluster was impossible).
+    check("LAUNCH_PORT a bridge on base port %d passes -mcpport %d to its clients" % (S["port"], S["port"]),
+          any(re.search(r" -mcpport %d(\s|$)" % S["port"], l) for l in argv_lines(1)), argv_lines())
     sc, err = S["call"]("instances_launch", {"count": 1, "owner": "my task; \"x\"", "timeout_s": 30, "game_dir": S["game"]})
     check("CHAOS_OWNER a label with spaces and quotes is encoded (no space, quote or ';' reaches the command line)",
           any("-mcp_owner my%20task%3B%20%22x%22" in l for l in argv_lines(2)), argv_lines())

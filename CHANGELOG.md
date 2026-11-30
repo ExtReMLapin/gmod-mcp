@@ -97,6 +97,10 @@ Built from agent feedback on token cost: the default answer of a tool is the com
 
 ### Fixes
 
+- **A bridge on another base port launches its clients on that port.** With `GMOD_MCP_PORT` (or `--port`), `instances_launch`
+  now passes `-mcpport` to the games it starts; they used to register on 27080, out of this bridge's sight, and join whatever
+  cluster ran there, so an isolated test cluster next to the user's games was impossible.
+
 - **A task started for another instance survives the coordinator game ending** (Issue #43, Refs #36, #6). A `lua_job` with
   `timeout_s` >= 15, a `lua_job_status` with `wait_s` >= 15, `map_load`... aimed at an instance used to be created by the
   coordinator, which kept the task in its own memory and relayed the call: when that game closed or crashed, `tasks/get` answered
