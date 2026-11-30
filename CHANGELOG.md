@@ -25,15 +25,6 @@
   `fields_note` names the requested keys that were missing. A `lua_job` result is delivered only once, so a wrong key used to lose a
   multi-minute run. Same code for `lua_exec`, `lua_exec_file` and `lua_job` / `lua_job_status`.
 
-### Features
-
-- **`tests_run {path: [...], exclude: [...]}`** (issue #36): `path` may be an array of files and globs (each file runs once, in
-  order), and `exclude` an array of globs to leave out (`cl_slow*.lua` matches a file name, `old/**` the end of a path); the answer
-  says how many files it removed (`excluded`). A path of the array that matches nothing is named in the `not_found` error.
-Built from agent feedback on token cost: the default answer of a tool is the compact one, the long form is one argument away.
-
-### Changed defaults
-
 - **Changed default: `errors_since` is grouped by message** (issue #11, last comment). Without `group_by` the answer is
   `{groups, groups_total, next_cursor, ...}`: one entry per message and source with its count, first and last time, source and hook,
   most frequent first (a flood is what fills the answer; the groups cut are the rare ones, and they are counted), at most 20
@@ -55,6 +46,13 @@ Built from agent feedback on token cost: the default answer of a tool is the com
   every client answering), and with `map` each `instances[i]` has `waited_s`, `waited_reason` and `load_s` of its own map load. A map load run as
   an MCP task carries the fields in its final result (`tasks/result`, inline result of `tasks/get`) and its `statusMessage` says the wait
   ("waited 0 s ..." when there was none). Keys of a JSON object are sorted alphabetically, so "at the top" means the top level, not the first key.
+### Features
+
+- **`tests_run {path: [...], exclude: [...]}`** (issue #36): `path` may be an array of files and globs (each file runs once, in
+  order), and `exclude` an array of globs to leave out (`cl_slow*.lua` matches a file name, `old/**` the end of a path); the answer
+  says how many files it removed (`excluded`). A path of the array that matches nothing is named in the `not_found` error.
+Built from agent feedback on token cost: the default answer of a tool is the compact one, the long form is one argument away.
+
 ### Fixes
 
 - **A task started for another instance survives the coordinator game ending** (Issue #43, Refs #36, #6). A `lua_job` with
