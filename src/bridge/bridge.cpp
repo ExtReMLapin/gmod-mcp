@@ -593,10 +593,8 @@ std::string patch_feedback(std::string text) {
     size_t b = text.find('\n', a);
     if (b == std::string::npos) b = text.size();
     if (feedback_offers_on()) {
-        text.insert(b, " The user can turn these offers off: Claude Code plugin option feedback_offers (/plugin configure "
-                       "gmod-mcp@gmod-mcp, or in a shell: echo '{\"feedback_offers\": \"false\"}' | claude plugin configure "
-                       "gmod-mcp@gmod-mcp --values-stdin, then restart Claude Code). Say so in your offer, and set it for "
-                       "them if they ask.");
+        text.insert(b, " The user can turn these offers off (plugin option feedback_offers: /plugin configure gmod-mcp@gmod-mcp, "
+                       "then restart Claude Code): say so in your offer.");
     } else {
         text.replace(a, b - a, "Feedback: the user turned off friction-report offers (plugin option feedback_offers): do "
                                "not offer reports. They can turn them back on with /plugin configure gmod-mcp@gmod-mcp.");
@@ -1162,164 +1160,67 @@ json bridge_tools() {
         {"name", kLaunchName},
         {"title", "Launch test clients"},
         {"description",
-         "Starts 1 to 8 extra Garry's Mod clients for tests, and works while no game runs (the first one then becomes the "
-         "main instance). Each starts with -multirun, gmod-mcp on, a small window and a frame cap, on a private Windows desktop (below), waits until it answers, "
-         "then loads `map` through map_load (never +map: a game loading a map in the background can grab the mouse). "
-         "Returns their instance ids and pids: pass an id as `instance` on every call.\n"
-         "DEFAULTS that change what your test sees: (1) desktop private: no window, never the focus, close only with "
-         "instances_close; (2) silent: -nosound, so the sound engine answers differently (SoundDuration of an ADPCM WAV "
-         "0.49 s instead of 1.24 s): pass sound: true for any test that touches sound; (3) test clients share the user's real "
-         "data/, cfg and cookies: switch an addon's writes off with early_lua, clean up after the test; (4) an installed module older than the plugin's is refused "
-         "(module_outdated).\n"
-         "Without keep: true they end with this bridge session (when it ends, the clients it started are closed, also when the bridge is killed: "
-         "they run in a job object that dies with it); with keep: true they "
-         "outlive it, and a later session closes them by `owner` (below) or by pid / game_terminate. "
-         "Close them earlier with instances_close (at once) or game_quit (a clean quit, see the convar note below). Sub-agents of one Claude Code session share "
-         "this bridge: give each one's clients an `owner` label and close them with instances_close {owner}, never "
-         "{all: true}, which would close the other sub-agents' clients too. The `owner` label goes to the game (-mcp_owner) and "
-         "back in its heartbeat: instances_list shows `owner` on every instance whichever bridge session launched it, and "
-         "instances_close {owner} also closes keep: true test clients of an EARLIER session that carry that label (only test "
-         "clients started by instances_launch, never the user's own game or an instance without the tag). The game is found through Steam; pass "
-         "game_dir (the folder holding gmod_win64.exe or bin/win64/gmod.exe) if it is elsewhere. Windows only for now.\n"
-         "Presets: 'light' (default: 640x360, 20 fps; for most tests, NOT for performance measurements: the 20 fps cap "
-         "hides per-frame cost) and 'normal' (640x360, 30 fps; for rendering checks, screenshots and frame-time sensitive "
-         "tests).\n"
-         // Issue #14
-         "Desktop (Windows): by default each client runs on a private Windows desktop of this bridge session (desktop: \"private\"; "
-         "result desktop, desktop_name). A starting game makes every game on ITS desktop release and restore its GPU resources "
-         "(the user's own game freezes about 10 s and its render targets are rebuilt empty); a client on another desktop never "
-         "finds the user's windows, so the user's game is not disturbed. Consequences: the client has no visible window and no taskbar "
-         "button (nothing to close by hand: instances_close), it never takes the user's focus, and sound is OFF unless you pass "
-         "sound: true (nobody sees it, and its audio would still reach the speakers). ui_click, ui_key and screenshot still work "
-         "(posted window messages and the engine's own capture: no real input and no screen grab). Clients of one session share "
-         "that desktop, so they still disturb each other as described below. desktop: \"shared\" starts them on the user's desktop "
-         "(visible window, the foreground handed back to the user's window): use it only to look at the window. "
-         "If the private desktop cannot be created the call fails with launch_failed and starts nothing: pass desktop: shared.\n"
-         // Issue #13
-         "Before starting anything the module installed in the game folder (lua/bin) is compared with the one this plugin ships: "
-         "an older one is refused with module_outdated and the update steps (a client would run it and only say so afterwards), unless "
-         "ignore_outdated_module: true. instances_list and the game_not_running error show module_outdated while no game runs.\n"
-         // Issue #10
-         "Pass-through options (checked before anything starts; a refused one is invalid_params naming it): fps_max and "
-         "fps_max_nofocus (integers: 0 = no cap, or 10 to 1000) replace the preset's frame cap (fps_max_nofocus follows "
-         "fps_max when only that one is given): timing-sensitive tests give different verdicts at 20, 45 and 300 fps, and "
-         "perf measurements need more than 30. commands: console commands run on each client once it answers, before `map` "
-         "loads, one at a time in order, e.g. [\"fps_max 300\", \"snd_mute_losefocus 0\"] (a `;` splits a line as in the console); "
-         "refused: quit and exit (close with instances_close), connect, retry, redirect and connect_lobby (gmod-mcp never "
-         "connects to a server) and map changes (map, changelevel, load: use `map`). Each result is in "
-         "instances[i].commands [{cmd, ok, error?}]; a command that fails makes the call isError, the others still run. "
-         "launch_args: extra engine command-line tokens, one per array element (a printable ASCII word without spaces, quotes "
-         "or `;`), e.g. [\"-noborder\", \"+cl_showfps\", \"1\"]; a `+name value` token runs a console command at startup. "
-         "Refused: what gmod-mcp sets itself (-multirun, -mcp*, -w, -h, -width, -height and the window-mode options, "
-         "-dxlevel, -condebug, -game), +connect and the other connecting or map-loading commands. -nosound is the same as "
-         "sound: false. Archived convars changed this way (fps_max, a `+convar` token, a command such as `cl_showfps 1` or "
-         "`toggle snd_mute_losefocus`) are given back to the user's value before a clean quit like the frame cap (needs the "
-         "module of this release in the game folder: an older module restores only fps_max, fps_max_nofocus, "
-         "engine_no_focus_sleep and snd_mute_losefocus; a convar changed by `exec` of a cfg file is not tracked). "
-         "Where the options are listed: command-line options, Valve Developer Community \"Command line options\" "
-         "(https://developer.valvesoftware.com/wiki/Command_line_options) and, for the GMod-specific ones, the Garry's Mod "
-         "wiki (wiki_search \"command line\"); console commands and convars: api_search and concommand_list on a running "
-         "client.\n"
-         "All clients share the game folder with the user's own game: same addons, cfg, data/ and cookies (sv.db/cl.db). "
-         "A test that writes cookies, data files or archived convars changes the user's game too: clean up after it. "
-         "An addon that caches into data/ (or deletes its cache when its format changes) does it in the first seconds after the map loads, "
-         "before you can switch it off (commands run before the addon's convars exist): nothing isolates your data/ from a test client, so "
-         "pass early_lua (Issue #20), Lua that runs in each client's client and server realms before any addon's file (set the addon's own "
-         "switch off, hook or wrap something before its first write). The module writes it into an autorun file it mounts in front of the "
-         "addons, so it replaces nothing in the game; if it cannot mount it, the code does not run (status of the client: early_lua.mounted "
-         "false, early_lua.error says why). A Lua error in it is printed to the console, not raised. Its temporary folder is removed by "
-         "instances_close and when the session ends; a client killed with its bridge leaves it and the next launch removes folders nothing touched for three days. "
-         "The frame cap and the focus options these clients start with (fps_max, fps_max_nofocus, snd_mute_losefocus) are "
-         "archived convars: the module gives each one the user's value from cfg/config.cfg (its default when the file has "
-         "no line) before the client quits cleanly (game_quit, console quit, the Quit button, the window's close button; "
-         "not a `quit` the user types by hand in that client's console), so none of them leaks into the user's config. "
-         "The same holds for archived convars changed through `commands`, `launch_args` or fps_max (the module restores the ones that exist and are archived at quit); "
-         "a convar an addon creates later and that you set from console_exec or convar_set is NOT restored (the list is fixed at launch). "
-         "Closing with instances_close kills the process and writes nothing.\n"
-         "Video settings: the clients start with -dxlevel 95, so the engine neither reads nor writes the user's stored video "
-         "mode (resolution, anti-aliasing): the user's own game keeps its resolution.\n"
-         "Measured cost per client on gm_construct (16-core PC, the game and its 4 browser subprocesses): light about 19% "
-         "of one core, 1.55 GB of commit (virtual memory) and 1.2 GB of RAM; normal 24% and the same memory. Eight clients: "
-         "about 1.5 cores and 12 GB. Memory is the limit, not CPU: a machine out of commit makes every game crash "
-         "(0xC000041D, no dump), so before starting anything this call checks the free commit and free RAM and refuses with "
-         "the error low_memory {details: free_commit_mb, free_ram_mb, running_clients (all sessions: the "
-         "registered instances, this bridge's clients and every process of the game's executable, so clients another session started "
-         "that have not registered yet count), registered_clients, game_processes, per_client_mb, count, "
-         "needed_commit_mb, needed_ram_mb} when they do not cover the clients asked for (1.6 GB of commit each plus 1 GB "
-         "for the rest of the machine, 1.2 GB of RAM each); nothing is started then. Close clients you no longer use "
-         "(instances_close), start fewer, or pass ignore_low_memory: true to start anyway. The frame cap is what saves CPU (30 to 20 fps: -20%); sound: false saves about 12% more. Window "
-         "size barely matters, and a client narrower than 640 pixels crashes while loading a map (integer division by zero "
-         "in client.dll at client Lua startup: seen at 480x270 and 320x240; it only survived with the HUD turned off). "
-         "-textmode and lower graphics settings were measured: no real gain (and graphics settings would be saved into the "
-         "user's own), so neither is offered.\n"
-         "Result: {instances: [{instance, pid, port, owner?, commands? [{cmd, ok, error?}], early_lua? (true), map? (or map: null + map_error)}], game_dir, found_by, preset, "
-         "keep, desktop, desktop_name?, desktop_note?, sound, module?, fps_max, fps_max_nofocus, fps_note, launch_args?, lua_mount}. If they do not all answer within timeout_s: error timeout with silent_pids "
-         "(started but never answered: close them with instances_close {pids}) and answered [{instance, pid}]. A client that "
-         "crashed during startup or its map load is reported as client_crashed (startup: the whole call's error; map load: that "
-         "client's map_error), with the minidump file name in details.dump (for a human) and exit_code: launch a replacement. "
-         "With count > 1 the other clients of the call are not closed when one dies at startup: the error lists the ones still "
-         "running in details.still_running [{pid, state: answering or still starting, instance?}] and a top-level warning; "
-         "close them (instances_close) or use them. When the clients started but a map, a startup command or the lua_mount did not work, "
-         "the call is isError with the whole result above plus error {code: launch_incomplete, message}. Example: "
-         "{\"count\": 2, \"map\": \"gm_construct\", \"owner\": \"fork-a\"}, then pass each returned instance id as "
-         "`instance`.\n"
-         // FP7137 (git grep FP7137: agent-facing text A1-A3, see docs/FP7137.md)
-         "Starting a game makes every other running Garry's Mod release its GPU resources for 2-10 s, and a map load that "
-         "ends in that window crashes that game (engine bug, Facepunch garrysmod-issues #7137). So the bridge serialises "
-         "the launches and map loads that go through it, from any session: this call first waits while any game loads a "
-         "map, and with `map` the maps load after a 15 s settle delay, 2 at a time across every session (a map_load of another session counts). \"Any game\" includes loads the bridge did "
-         "not start (console `map`, changelevel, Lua RunConsoleCommand, a script talking to the game): every game reports "
-         "when it is loading a map (instances_list `loading`), and waited_reason then starts with map_load_outside_bridge. "
-         "Every result reports waited_s (0 if none), "
-         "waited_reason (null), duration_s and load_s (process start to ready; per instance with map). If the wait would exceed timeout_s it fails "
-         "with error map_load_in_progress and starts nothing: retry later, or with a larger timeout_s. Not covered: a game "
-         "started by hand (not by this call) and a load that begins while a launch is already creating its processes "
-         "(only launches and map_load calls of the bridge wait, a load started by other means is never held back).\n"
-         // Issue #8 (chaos test G1)
-         "A client that is frozen (instances_list state unresponsive or hung: suspended, crash dialog, a load that never ends) keeps "
-         "a new client from registering (engine FP7137 handshake), so a launch beside it ends with `0 of N clients answered`: "
-         "before starting anything this call refuses with peer_unhealthy {details.unhealthy: [{instance, pid, state}]}, naming "
-         "the way out (instances_close {pids} for a client this session started, game_terminate {instance} for any), unless "
-         "ignore_unhealthy: true; a timeout also names the stuck peers it saw meanwhile (details.unhealthy_peers).\n"
-         "When a program that is not gmod-mcp holds the base port (port_conflict, see status), the launch is refused up front with the fix "
-         "(GMOD_MCP_PORT) and nothing is started: the clients would register on the next port, where this bridge cannot see them.\n"
-         "Right after a game starts, the other games can be unreachable for 15-18 s (instance_unreachable or timeouts): "
-         "expected, wait and retry; it is not a dead game (client_crashed is the signal for a dead one).\n"
-         "Order: launch all the clients you need in ONE call (with `map`, they load 2 at a time after the settle delay), "
-         "then work. Do not interleave launches with map loads, yours or another session's."},
+         "Starts 1 to 8 test clients of Garry's Mod (also when no game runs: the first becomes the main instance), "
+         "each with -multirun, gmod-mcp on, a small window and a frame cap, on a private Windows desktop, then loads "
+         "`map` through map_load. Returns instance ids and pids: pass an id as `instance` on every later call. "
+         "Windows only.\nDefaults that change what your test sees: private desktop (no window, never takes the "
+         "focus; close with instances_close); silent (-nosound: pass sound: true for sound tests); the clients share "
+         "the user's real data/, cfg and cookies (switch an addon's writes off with early_lua, clean up after the "
+         "test); preset light (default, 640x360, 20 fps: hides per-frame cost) or normal (30 fps: rendering checks, "
+         "screenshots).\nClients end with this bridge session unless keep: true. Sub-agents share it: give each an "
+         "`owner` label, close with instances_close {owner}, never {all: true}.\nOptions: fps_max, fps_max_nofocus, "
+         "commands (console commands before `map`), launch_args (engine options: "
+         "developer.valvesoftware.com/wiki/Command_line_options; commands and convars: concommand_list and "
+         "api_search on a running client), early_lua (Lua before any addon file: `commands` run too late to switch "
+         "an addon's data/ writes off), lua_mount (your worktree's Lua).\nErrors: low_memory (1.6 GB commit and 1.2 "
+         "GB RAM per client: close clients, or ignore_low_memory), module_outdated, peer_unhealthy (a frozen client: "
+         "instances_close {pids}), map_load_in_progress (launches and map loads are serialised, FP7137), "
+         "port_conflict, client_crashed (relaunch), timeout (silent_pids: close them), launch_incomplete (isError "
+         "with the whole result).\nLaunch every client in ONE call, then work; do not interleave launches with map "
+         "loads. Other games can be unreachable for 15-18 s after a start: wait and retry.\nDetails: guide, Tool "
+         "details, instances_launch."},
         {"inputSchema",
          {{"type", "object"},
           {"properties",
            {{"count", {{"type", "integer"}, {"minimum", 1}, {"maximum", 8}, {"description", "How many clients (default 1)."}}},
-            {"map", {{"type", "string"}, {"pattern", "^[A-Za-z0-9_.-]{1,64}$"}, {"description", "Map to load on each, e.g. gm_construct. Default: stay at the main menu."}}},
+            {"map", {{"type", "string"}, {"pattern", "^[A-Za-z0-9_.-]{1,64}$"}, {"description", "Map to load on each, e.g. gm_construct. "
+                                                                                                "Default: the main menu."}}},
             {"maxplayers", {{"type", "integer"}, {"minimum", 1}, {"maximum", 128}, {"description", "For map_load (default 1: singleplayer)."}}},
             {"preset", {{"type", "string"}, {"enum", json::array({"light", "normal"})}, {"description", "Default light."}}},
-            {"sound", {{"type", "boolean"}, {"description", "Sound on. Default false on the private desktop (invisible clients stay silent), true with desktop: shared. Pass true for sound tests (SoundDuration differs without sound)."}}},
-            {"desktop", {{"type", "string"}, {"enum", json::array({"private", "shared"})}, {"description", "private (default): a Windows desktop of this session, so the user's own game is not disturbed (no visible window, no focus taken). shared: the user's desktop, visible window."}}},  // Issue #14
-            {"ignore_outdated_module", {{"type", "boolean"}, {"description", "Start even when the module installed in the game folder is older than the one this plugin ships (error module_outdated otherwise). Default false."}}},  // Issue #13
+            {"sound", {{"type", "boolean"}, {"description", "Sound on (default false on the private desktop). True "
+                                                            "for sound tests."}}},
+            {"desktop", {{"type", "string"}, {"enum", json::array({"private", "shared"})}, {"description", "private (default): own Windows desktop, the "
+                                                                                                           "user's game is not disturbed. shared: the "
+                                                                                                           "user's desktop."}}},  // Issue #14
+            {"ignore_outdated_module", {{"type", "boolean"}, {"description", "Start despite module_outdated. Default false."}}},  // Issue #13
             {"fps_max", {{"type", "integer"}, {"minimum", 0}, {"maximum", 1000},  // Issue #10
-                         {"description", "Frame cap of these clients (fps_max): 0 = no cap, or 10 to 1000. Default: the preset's (light 20, normal 30). Given back to the user's value on a clean quit."}}},
+                         {"description", "Frame cap: 0 = none, or 10-1000. Default: the preset's (20 / 30)."}}},
             {"fps_max_nofocus", {{"type", "integer"}, {"minimum", 0}, {"maximum", 1000},  // Issue #10
-                                 {"description", "Frame cap when the window has no focus (fps_max_nofocus): 0 = no cap, or 10 to 1000. Default: the same as fps_max."}}},
+                                 {"description", "Frame cap without focus: 0 or 10-1000. Default: fps_max."}}},
             {"commands", {{"type", "array"}, {"maxItems", 32}, {"items", {{"type", "string"}, {"maxLength", 256}}},  // Issue #10
-                          {"description", "Console commands run on each client once it answers, before `map` loads, e.g. [\"fps_max 300\", \"snd_mute_losefocus 0\"]. quit, exit, connect and map changes are refused. Archived convars they change are given back on a clean quit (see the tool description). They run before the map's Lua exists, so they cannot set an addon's own convars: use early_lua."}}},
+                          {"description", "Console commands run before `map` loads, e.g. [\"fps_max 300\"]. quit, "
+                                          "connect, map changes refused."}}},
             {"launch_args", {{"type", "array"}, {"maxItems", 32}, {"items", {{"type", "string"}, {"maxLength", 160}}},  // Issue #10
-                             {"description", "Extra engine command-line tokens, one per element, e.g. [\"-noborder\", \"+cl_showfps\", \"1\"]. Refused: what gmod-mcp sets itself (-multirun, -mcp*, -w, -h, window mode, -dxlevel, -condebug, -game), +connect, +map. Options: https://developer.valvesoftware.com/wiki/Command_line_options"}}},
+                             {"description", "Extra engine tokens, one per element, e.g. [\"-noborder\", "
+                                             "\"+cl_showfps\", \"1\"]. gmod-mcp's own options, +connect, +map "
+                                             "refused."}}},
             {"early_lua", {{"type", "string"}, {"maxLength", 16384},  // Issue #20
-                           {"description", "Lua run in the client and server realms of each client before any addon's file (the addon's convars and globals do not exist yet, which is why `commands` cannot switch an addon off): set what the addon reads, hook things, wrap a function. It replaces nothing in the game. A Lua error is printed to the console, not raised."}}},
-            {"keep", {{"type", "boolean"}, {"description", "Keep them running after this session ends (default false)."}}},
-            {"ignore_unhealthy", {{"type", "boolean"}, {"description", "Start even when a running client is unresponsive or hung (error peer_unhealthy otherwise: a frozen client keeps a new one from registering, so the launch would time out). Default false."}}},
-            {"ignore_low_memory", {{"type", "boolean"}, {"description", "Start even when the free memory does not cover the clients asked for (error low_memory otherwise). Default false: a machine out of memory crashes every game on it."}}},
-            {"owner", {{"type", "string"}, {"maxLength", 64}, {"description", "Label recorded with these clients (e.g. your sub-agent's name or task), also on their command line and in instances_list; instances_close {owner} then closes only them, even from a later bridge session when keep is true."}}},
+                           {"description", "Lua run in each client's client and server realms before any addon file. "
+                                           "A Lua error is printed, not raised."}}},
+            {"keep", {{"type", "boolean"}, {"description", "Keep them running after this session ends (default "
+                                                           "false)."}}},
+            {"ignore_unhealthy", {{"type", "boolean"}, {"description", "Start despite an unresponsive or hung client "
+                                                                       "(peer_unhealthy)."}}},
+            {"ignore_low_memory", {{"type", "boolean"}, {"description", "Start despite low_memory."}}},
+            {"owner", {{"type", "string"}, {"maxLength", 64}, {"description", "Label for these clients (your sub-agent's "
+                                                                              "name): instances_close {owner} closes only them."}}},
             {"lua_mount", {{"type", "string"}, {"maxLength", 1024},
-                         {"description", "Absolute folder whose Lua these clients load before every addon's (e.g. your git worktree of "
-                                         "the addon: its root or its lua/ folder). Applies from their first map load; see lua_mount. "
-                                         "Each engine is asked what it really has BEFORE any map loads (instances[i].lua_mount.active); a missing mount is "
-                                         "applied again, and a client that still has none gets no map (map_error lua_mount_not_active, "
-                                         "isError, warning). Windows only."}}},
-            {"allow_shadow", {{"type", "boolean"}, {"description", "With lua_mount: accept a folder that replaces files of the game's own base Lua "
-                                                                                 "(lua/includes/init.lua...). Refused by default (shadows_base_lua): such a client hangs in its load."}}},
-            {"game_dir", {{"type", "string"}, {"description", "Game folder (holding gmod_win64.exe or bin/win64/gmod.exe), if Steam does not know it."}}},
+                         {"description", "Absolute folder (addon root or its lua/) whose Lua loads first, from the "
+                                         "first map load. See lua_mount."}}},
+            {"allow_shadow", {{"type", "boolean"}, {"description", "With lua_mount: accept a folder that replaces "
+                                                                   "base Lua files (else shadows_base_lua)."}}},
+            {"game_dir", {{"type", "string"}, {"description", "Game folder (with gmod_win64.exe) if Steam does not "
+                                                              "know it."}}},
             {"timeout_s", {{"type", "number"}, {"minimum", 10}, {"maximum", 900}, {"description", "Max wait for all of them, map included (default 180)."}}}}},
           {"additionalProperties", false}}},
         {"annotations", {{"title", "Launch test clients"}, {"readOnlyHint", false}, {"destructiveHint", false}, {"openWorldHint", false}}}};
@@ -1327,35 +1228,32 @@ json bridge_tools() {
         {"name", kCloseName},
         {"title", "Close test clients"},
         {"description",
-         "Closes clients this session started with instances_launch, at once and without writing their config, by "
-         "instance id, by pid (also for a client that never answered, e.g. gmod-mcp did not load in it) or by owner label. "
-         "By id, pid or all, only this bridge session's clients: other games (the user's own, another session's) are refused, close "
-         "those only if the user asks, with game_terminate. By owner label it also closes keep: true test clients of an earlier "
-         "session (a bridge restarted, another agent) that carry that label (instances_list shows it as `owner`; closed[i]."
-         "launched_by_other_session is true), but never a game that is not a test client or one without the tag. Sub-agents of one Claude Code session share it: all: true closes their clients too. The selectors "
-         "add up (instances, pids, owner). Result: {closed: [{pid, instance?, owner?}], already_gone?: [{pid, instance?, owner?}] (processes that had ended before the call: nothing was closed), refused?: [ids, pids or "
-         "\"owner:<label>\" not started by this session or already closed], why_refused?}; an error (code refused, the same fields beside it) only when nothing was "
-         "closed. Closing the client that is the coordinator (the game on the base port, see instances_list: role, "
-         "coordinator_warning) while other games live moves that role: the answer says so (closed[i].was_coordinator, "
-         "coordinator_moved_to, warning) and calls of other agents answer coordinator_changing for a few seconds. "
-         "Example: {\"owner\": \"fork-a\"}."},
+         "Closes test clients this session started with instances_launch, at once, without writing their config: by "
+         "`instances` ids, `pids` (also a client that never answered) or `owner` label (also keep: true clients of "
+         "an earlier session); the selectors add up. Other games (the user's own, another session's) are refused: "
+         "game_terminate, only if the user asks. Sub-agents share the session: close yours with {owner}, never {all: "
+         "true}. Result: {closed: [{pid, instance?, owner?}], already_gone?, refused?}; closing the coordinator "
+         "moves its role (calls answer coordinator_changing for a few seconds).\nDetails: guide, Tool details, "
+         "instances_close."},
         {"inputSchema",
          {{"type", "object"},
           {"properties",
            {{"instances", {{"type", "array"}, {"items", {{"type", "string"}}}, {"description", "Instance ids to close."}}},
-            {"pids", {{"type", "array"}, {"items", {{"type", "integer"}}}, {"description", "Process ids to close (as returned by instances_launch)."}}},
-            {"owner", {{"type", "string"}, {"description", "Close every client launched with this owner label, including keep: true test clients of an earlier bridge session that carry it."}}},
-            {"all", {{"type", "boolean"}, {"description", "Close every client this session started, other sub-agents' included."}}}}},
+            {"pids", {{"type", "array"}, {"items", {{"type", "integer"}}}, {"description", "Process ids to close."}}},
+            {"owner", {{"type", "string"}, {"description", "Close every client launched with this owner label (keep: "
+                                                           "true ones of an earlier session too)."}}},
+            {"all", {{"type", "boolean"}, {"description", "Close every client this session started, other "
+                                                          "sub-agents' included."}}}}},
           {"additionalProperties", false}}},
         {"annotations", {{"title", "Close test clients"}, {"readOnlyHint", false}, {"destructiveHint", true}, {"openWorldHint", false}}}};
     json select{
         {"name", kSelectName},
         {"title", "Set the default instance"},
         {"description",
-         "Makes `instance` this session's default: tool calls without an `instance` argument go to it (useful with several "
-         "games running, where they would otherwise be refused as ambiguous). null clears it. Lasts until the session ends. "
-         "Do not use it with sub-agents: they all share this session, so a default set by one applies to every other's "
-         "calls too (they would act on its game). Pass `instance` on every call instead. Result: {default_instance, previous}. An id that instances_list does not show is refused (unknown_instance, the default stays); when the list cannot be read the id is accepted with a warning."},
+         "Makes `instance` this session's default for calls without an `instance` argument (null clears it; lasts "
+         "until the session ends). Not for sub-agents: they share the session, so pass `instance` on every call "
+         "instead. Result: {default_instance, previous}; an id that instances_list does not show is refused "
+         "(unknown_instance)."},
         {"inputSchema",
          {{"type", "object"},
           {"properties", {{"instance", {{"type", json::array({"string", "null"})}, {"description", "Instance id (see instances_list), or null."}}}}},
