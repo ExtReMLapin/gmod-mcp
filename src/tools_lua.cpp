@@ -322,21 +322,24 @@ static json tests_run_tool(const json &args) {
 
 void register_lua_tools() {
     json RO = {{"readOnlyHint", true}};
-    mcp::register_tool({"hook_list", "List hooks", "Hooks registered with hook.Add in a realm (hook.GetTable), with where each function was defined. Without `event`: "
-                        "every event (large; `name` keeps the hooks whose identifier contains it, e.g. to check that one was removed). Result: {hooks: {<event>: [{id, source (file), line, what, added_by?, chunk?, added_at?}]}, count, now}, and with "
-                        "`event`: event, known (false = no hook and no gamemode function for that name: probably a typo) and "
-                        "gamemode_function (source of GAMEMODE:<event>, or null). Example: {\"realm\": \"client\", \"event\": \"Think\"}. "
-                        "Which hooks the tools left on the game: a hook that lua_exec, lua_exec_file, lua_reload or lua_job added through hook.Add while its chunk ran "
-                        "(or during a job's resumes) carries added_by (that tool), chunk (the chunk name) and added_at (SysTime() of the realm when it was added; "
-                        "`now` in the result is the same clock, so now - added_at is its age in seconds). `added_by: \"mcp\"` keeps only those hooks (or name one tool), "
-                        "combinable with `name` and `event`: {\"added_by\": \"mcp\"} answers \"what did the tools leave on this game?\". "
-                        "Only a hook still registered with the function the tool added (or its guard wrapper) is reported: one the addon replaced since is not. "
-                        "Not seen: a hook added later by a callback or a timer the chunk left behind. The list is kept per realm, bounded (500 hooks) and starts empty "
-                        "at every map load. Remove a leftover with hook.Remove(event, id) in lua_exec.",
+    mcp::register_tool({"hook_list", "List hooks", "Hooks registered with hook.Add in a realm (hook.GetTable), with "
+                                                   "where each function was defined. Without `event`: every event "
+                                                   "(large; `name` keeps the hooks whose identifier contains it). "
+                                                   "Result: {hooks: {<event>: [{id, source, line, what, added_by?, "
+                                                   "chunk?, added_at?}]}, count, now}; with `event` also known "
+                                                   "(false: no such hook or gamemode function, probably a typo). A "
+                                                   "hook that lua_exec, lua_exec_file, lua_reload or lua_job added "
+                                                   "carries added_by (that tool), chunk and added_at (SysTime() of "
+                                                   "the realm; now - added_at is its age); `added_by: \"mcp\"` keeps "
+                                                   "only those, to see what the tools left on the game. A hook the "
+                                                   "addon replaced since is not reported; the list is bounded (500 "
+                                                   "hooks) and empty at every map load.",
                         json{{"properties", {{"realm", realm_prop("Default server.")}, {"event", {{"type", "string"}, {"description", "Event name (e.g. Think)."}}},
                                              {"added_by", {{"type", "string"}, {"enum", json::array({"mcp", "lua_exec", "lua_exec_file", "lua_reload", "lua_job"})},
-                                                           {"description", "Keep only the hooks the MCP tools added: \"mcp\" (any tool) or one tool's name. Events left empty are omitted."}}},
-                                             {"name", {{"type", "string"}, {"description", "Keep only the hooks whose identifier contains this text (plain text, any case, not a pattern); events left empty are omitted."}}}}}},
+                                                           {"description", "Keep only hooks the MCP tools added: \"mcp\" "
+                                                                           "(any tool) or one tool's name."}}},
+                                             {"name", {{"type", "string"}, {"description", "Keep only hooks whose identifier contains this "
+                                                                                           "text."}}}}}},
                         RO, [](const json &a) {
                             json p = json::object();
                             if (a.contains("event")) p["event"] = a["event"];
@@ -345,13 +348,12 @@ void register_lua_tools() {
                             return rt_realm(a, "realm", realms::SERVER, "hook_list", p);
                         }});
     mcp::register_tool({"hook_trace", "Trace a hook",
-                        "Records the calls of a hook event for duration_s (or until max_calls), with each call's arguments "
-                        "serialized (entities as {__type, id, class...}), through a temporary hook.Add that returns nothing (game "
-                        "behaviour unchanged), removed at the end. Waits the whole duration (progress reported; MCP task possible). "
-                        "Result: {event, calls: [{t (seconds since start), args: [...]}], recorded, total_calls (also those past "
-                        "max_calls), capped, duration_s, tracer_removed}. Not seen: calls that a hook running before it stopped "
-                        "by returning a value. Error realm_lost if the map changes meanwhile. Example: {\"realm\": \"server\", "
-                        "\"event\": \"PlayerSay\", \"duration_s\": 10}.",
+                        "Records the calls of a hook event for duration_s (or until max_calls) with each call's "
+                        "arguments serialized, through a temporary hook.Add that returns nothing (behaviour "
+                        "unchanged), removed at the end. Waits the whole duration (can run as an MCP task). Result: "
+                        "{event, calls: [{t, args}], recorded, total_calls, capped, duration_s}. Not seen: calls "
+                        "that a hook running before it stopped by returning a value. Error realm_lost if the map "
+                        "changes meanwhile.",
                         json{{"properties",
                               {{"realm", realm_prop("Default server.")},
                                {"event", {{"type", "string"}, {"minLength", 1}, {"description", "E.g. EntityEmitSound, PlayerSpawn, Think."}}},
@@ -362,14 +364,11 @@ void register_lua_tools() {
                         RO, hook_trace_tool});
     mcp::set_task_support("hook_trace", "optional");
     mcp::register_tool({"perf_hook_cost", "Cost of a hook's functions",
-                        "Measures over duration_s the time spent in each function of a hook event: every hook.Add function "
-                        "registered when it starts, and GAMEMODE:<event>. Each one is wrapped with a timer for the measurement and "
-                        "put back afterwards (restored = how many hooks were put back; a hook replaced meanwhile is left alone). "
-                        "Waits the whole duration. Result: {event, duration_s, functions: [{id, calls, total_ms, avg_ms, max_ms, "
-                        "src {source, line}}] sorted by total_ms, most expensive first, restored}. The game runs at its real frame "
-                        "rate: on a light test client (20 fps) the number of calls is lower than in a normal game. "
-                        "Example: {\"realm\": \"client\", \"event\": \"Think\", \"duration_s\": 10} (`event` is required; "
-                        "the length is duration_s, not seconds).",
+                        "Measures over duration_s the time spent in each function of a hook event (every hook.Add "
+                        "function registered when it starts, and GAMEMODE:<event>), each wrapped with a timer and "
+                        "put back afterwards. Waits the whole duration. Result: {event, duration_s, functions: [{id, "
+                        "calls, total_ms, avg_ms, max_ms, src}] most expensive first, restored}. The game runs at "
+                        "its real frame rate (a 20 fps test client makes fewer calls). `event` is required.",
                         json{{"properties",
                               {{"realm", realm_prop("Default server.")},
                                {"event", {{"type", "string"}, {"minLength", 1}, {"description", "Hook event name, e.g. 'Think', 'Tick', 'PlayerTick'."}}},
@@ -378,47 +377,41 @@ void register_lua_tools() {
                         RO, perf_hook_cost_tool});
     mcp::set_task_support("perf_hook_cost", "optional");
     mcp::register_tool({"tests_run", "Run Lua tests",
-                        "Runs test files in GLuaTest format in one realm and returns structured results. A file returns {groupName, "
-                        "beforeAll, beforeEach, afterEach, afterAll, cases = {{name, func, skip?, when?, timeout?, timing?}}}; inside, "
-                        "expect(x).to.equal(y) / .notTo / .beTrue / .beNil / .exist / .beA(type) / .beValid / .beGreaterThan / "
-                        ".beLessThan / .beBetween / .aboutEqual(x, tol) / .haveLength / .contain / .err / .errWith(msg) / .succeed. "
-                        "Skip a case with skip = \"reason\", when = false, or expect.skip(reason) inside it (status skip, with the reason). "
-                        "`state` (first argument of every step) is ONE table per file, shared by beforeAll, beforeEach, the cases, "
-                        "afterEach and afterAll, and NOT reset between cases: reset what you need in beforeEach. "
-                        "`path`: a file, a pattern in the file name (*.lua, **/*.lua for subfolders) or an array of them, absolute, or relative to "
-                        "lua/mcpagent_tmp/, then the mounted folder (lua_mount) and the game folder (so `addons/<addon>/tests/x.lua` works); "
-                        "`exclude`: an array of globs to leave out (`cl_slow*.lua`, `old/**`). There is no `filter`: files = `path`, cases = `case`. "
-                        "Result, compact by default: {files: [only the files with a fail, error or skip: {file, group, "
-                        "cases: [their non-green cases: {name, status: fail|error|skip, message?, line? (of the failing assertion), traceback?, output?, "
-                        "duration_ms}], totals {pass, fail, error, skip}, error?, setup_error?, filtered?, realm?}], files_ok (green files, not listed), "
-                        "totals, ok, excluded?, realms? (realm both: what each realm did)}. `detail: \"all\"` lists every file and every case. "
-                        "`fields: [\"totals\", \"ok\"]` returns just the verdict; a result too big for your client may be saved to a file: read its path. "
-                        "`case` runs only the cases whose name contains it. What a failing case prints (print, MsgN) comes back as "
-                        "`output` (cut at 4 KB; `output`: all or none). "
-                        "The run is one call on the main thread (the game is frozen meanwhile; for multi-frame tests use lua_job), so "
-                        "every file runs in the same frame: Entity:Remove() only takes effect next frame, a removed entity is still "
-                        "valid for the next file. frames_between_files (default 0) waits that many frames between files. Calls sent "
-                        "together are queued and run one after the other; Lua globals, entities and convars persist between calls. "
-                        "`realm: \"both\"` runs the files in the server, then the client (each file says its realm; for sh_ files). "
-                        "The `budget` (default 10 s per step) makes LuaJIT interpret (up to 40x slower): never time anything under it; give that "
-                        "case `timing = true` (or timeout = 0), or pass budget 0 for the whole run (no time limit: a loop freezes the game until timeout_s). "
-                        "Full format: resource mcpagent://tests-format. Examples: {\"realm\": \"server\", \"path\": \"tests/*.lua\", "
-                        "\"exclude\": [\"sh_slow*.lua\"]}; one case of one file: {\"path\": \"addons/myaddon/tests/sh_x.lua\", \"realm\": \"both\", "
-                        "\"case\": \"saves the value\"}.",
+                        "Runs test files in GLuaTest format in one realm. A file returns {groupName, beforeAll, "
+                        "beforeEach, afterEach, afterAll, cases = {{name, func, skip?, when?, timeout?, timing?}}}; "
+                        "inside, expect(x).to.equal(y) etc. (format and assertions: resource "
+                        "mcpagent://tests-format). `state` is ONE table per file, shared by all steps and NOT reset "
+                        "between cases. `path`: a file, a glob (*.lua, **/*.lua) or an array, absolute or relative "
+                        "to lua/mcpagent_tmp/ (then the mounted folder, the game folder); `exclude`: globs to skip; "
+                        "`case`: only cases whose name contains it (there is no `filter`). Result, compact by "
+                        "default: only the files with a fail, error or skip, each with its non-green cases, plus "
+                        "files_ok, totals, ok, new_errors; `detail: \"all\"` lists everything, `fields: [\"totals\", "
+                        "\"ok\"]` just the verdict. It is one call on the main thread (the game is frozen meanwhile; "
+                        "multi-frame tests: lua_job): Entity:Remove() takes effect next frame "
+                        "(frames_between_files). `realm: \"both\"` runs server then client (sh_ files). `budget` "
+                        "(default 10 s per step) makes LuaJIT interpret: give a timing case `timing = true`, or pass "
+                        "budget 0.\nDetails: guide, Tool details, tests_run.",
                         json{{"properties",
                               {{"realm", json{{"type", "string"}, {"enum", json::array({"client", "server", "both"})},
                                               {"description", "Default server. both: server then client (shared files)."}}},
                                {"path", {{"type", json::array({"string", "array"})}, {"minLength", 1}, {"items", {{"type", "string"}, {"minLength", 1}}}, {"minItems", 1}, {"maxItems", 100},
-                                        {"description", "A file, a glob on the file name (tests/*.lua, tests/**/*.lua), or an array of them; absolute or relative to lua/mcpagent_tmp/ (then the mounted folder, the game folder: addons/<addon>/tests/x.lua)."}}},
-                               {"exclude", {{"type", "array"}, {"items", {{"type", "string"}, {"minLength", 1}}}, {"maxItems", 100}, {"description", "Globs of files to leave out: one without `/` matches the file name (`cl_slow*.lua`), one with `/` the end of the path (`old/**`)."}}},
-                               {"budget", {{"type", "number"}, {"minimum", 0}, {"maximum", 120}, {"description", "Time limit per step (load, beforeAll, each case...) in seconds (default 10). 0 = none and no hook (for timing runs)."}}},
-                               {"timeout_s", {{"type", "number"}, {"minimum", 1}, {"maximum", 3600}, {"description", "How long to wait for the game per call (default: budget x (20 per file + 5), 60 s without budget)."}}},
-                               {"case", {{"type", "string"}, {"minLength", 1}, {"description", "Run only the cases whose name contains this text (case-insensitive); the files are picked by `path`."}}},
-                               {"detail", {{"type", "string"}, {"enum", json::array({"compact", "all"})}, {"description", "compact (default): only the files and cases that are not green. all: every file and case."}}},
+                                        {"description", "File, glob (tests/**/*.lua) or array; absolute or relative "
+                                                        "to lua/mcpagent_tmp/ (then the mounted folder, the game "
+                                                        "folder)."}}},
+                               {"exclude", {{"type", "array"}, {"items", {{"type", "string"}, {"minLength", 1}}}, {"maxItems", 100}, {"description", "Globs to leave out (`cl_slow*.lua`, `old/**`)."}}},
+                               {"budget", {{"type", "number"}, {"minimum", 0}, {"maximum", 120}, {"description", "Time limit per step in seconds (default 10); 0 "
+                                                                                                                 "= none."}}},
+                               {"timeout_s", {{"type", "number"}, {"minimum", 1}, {"maximum", 3600}, {"description", "Wait per call in seconds (default: budget x (20 "
+                                                                                                                     "per file + 5))."}}},
+                               {"case", {{"type", "string"}, {"minLength", 1}, {"description", "Run only cases whose name contains this text."}}},
+                               {"detail", {{"type", "string"}, {"enum", json::array({"compact", "all"})}, {"description", "compact (default): only files and cases that "
+                                                                                                                          "are not green. all: every one."}}},
                                {"only_failures", {{"type", "boolean"}, {"description", "Old name: false = detail all, true = compact."}}},
-                               {"output", {{"type", "string"}, {"enum", json::array({"failures", "all", "none"})}, {"description", "Captured print/MsgN of a case: failing cases only (default), all cases, or none."}}},
-                               {"frames_between_files", {{"type", "integer"}, {"minimum", 0}, {"maximum", 60}, {"description", "Wait this many frames between files (default 0): lets entity removals take effect."}}},
-                               {"fields", {{"type", "array"}, {"items", {{"type", "string"}}}, {"maxItems", 10}, {"description", "Keep only these top-level keys of the result (e.g. [\"totals\", \"ok\"])."}}}}},
+                               {"output", {{"type", "string"}, {"enum", json::array({"failures", "all", "none"})}, {"description", "Captured print/MsgN: failing cases (default), "
+                                                                                                                                   "all, or none."}}},
+                               {"frames_between_files", {{"type", "integer"}, {"minimum", 0}, {"maximum", 60}, {"description", "Frames to wait between files (default 0)."}}},
+                               {"fields", {{"type", "array"}, {"items", {{"type", "string"}}}, {"maxItems", 10}, {"description", "Keep only these top-level keys, e.g. "
+                                                                                                                                 "[\"totals\", \"ok\"]."}}}}},
                              {"required", {"path"}}},
                         json{{"destructiveHint", true}}, tests_run_tool});
 }

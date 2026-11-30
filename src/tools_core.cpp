@@ -1092,43 +1092,33 @@ static json file_delete(const json &args) {
 
 void register_core() {
     json RO = {{"readOnlyHint", true}};
-    json realm_exec = realm_prop("Lua state to run in. Default: menu in client mode, which has no game libraries (ents, "
-                                 "util.TraceLine, players...): pass 'server' or 'client' for game code; they exist only once a map "
-                                 "is loaded (map_load). On srcds: server (the default; no menu or client realm).");
+    json realm_exec = realm_prop("Lua state. Default: menu in client mode (no game libraries), server on srcds; "
+                                 "server and client need a map.");
 
     mcp::register_tool({"status", "Instance status",
-                        "GMod version, branch, platform, map, gamemode, maxplayers, available realms (and injection generation), "
-                        "client lock, fps/frametime (perf), fps_max (the frame cap: 20 on a light test client) and host_timescale, "
-                        "loading (a map load in progress: the same flag as instances_list; menu.loading is the loading screen alone), uptime, age of the main thread's last tick (main_thread_stalled if > 5 s), "
-                        "Lua temporary directory (tmp_dir, absolute path), and with a mounted Lua folder (lua_mount) `lua_mount`: {path, "
-                        "loaded_with_mount, realms_without_mount, stale_files: [{file, disk, reason, realms}], warning?} (the folder's files that "
-                        "changed since each realm loaded them), and on a client started with instances_launch {early_lua} `early_lua`: {mounted, error?} "
-                        "(false = the early Lua did not run). Call this first. Works even if the game is frozen. "
-                        "Result: summary fields at the top (instance, mode, map, gamemode, maxplayers, fps_max, loading, "
-                        "main_thread_stalled...) and one object per realm (menu, server, client) with its own details; `fields` "
-                        "keeps only some top-level keys. Example: {\"fields\": [\"map\", \"realms\", \"perf\"]}.",
+                        "Instance status: call it first (it works even if the game is frozen). Summary fields at the "
+                        "top (instance, mode, version, map, gamemode, maxplayers, fps, fps_max (the frame cap: 20 on "
+                        "a light test client), loading, uptime, main_thread_stalled, tmp_dir) and one object per "
+                        "realm (menu, server, client). With a mounted Lua folder `lua_mount` {stale_files...}; on a "
+                        "client started with early_lua `early_lua` {mounted, error?}. `fields` keeps only some "
+                        "top-level keys.",
                         json{{"properties", {{"timeout_s", {{"type", "number"}, {"minimum", 0.1}, {"maximum", 30},
-                                                            {"description", "Max wait for Lua info (default 3)."}}},
+                                                            {"description", "Max wait in seconds (default 3)."}}},
                                              {"fields", {{"type", "array"}, {"items", {{"type", "string"}}}, {"maxItems", 50},
-                                                         {"description", "Keep only these top-level keys, e.g. [\"map\", \"perf\", \"fps_max\"]."}}}}}},
+                                                         {"description", "Keep only these top-level keys, e.g. [\"map\", "
+                                                                         "\"perf\"]."}}}}}},
                         RO, status_tool});
 
     json exec_props = {{"realm", realm_exec},
                        {"budget", {{"type", "number"}, {"minimum", 0.05}, {"maximum", 600},
-                                   {"description", "Optional time limit in seconds, best effort (none by default). It stops loops "
-                                                   "written in this code itself (error budget_exceeded), not a loop inside a "
-                                                   "compiled function it calls. While it runs the code is interpreted, not "
-                                                   "compiled: several times slower (a loop in a helper up to 40x), so do not time "
-                                                   "anything under it. Without it, an infinite loop freezes the game: the "
-                                                   "call fails with main_thread_timeout after timeout_s, status shows "
-                                                   "main_thread_stalled, and game_terminate ends the game."}}},
+                                   {"description", "Time limit in seconds (default none): stops loops in this code "
+                                                   "(budget_exceeded); the code is then interpreted, slower."}}},
                        {"timeout_s", {{"type", "number"}, {"minimum", 1}, {"maximum", 3600},
-                                      {"description", "How long to wait for the game's answer (default 60, or budget + 10). Past "
-                                                      "it the call fails with main_thread_timeout; the code may still be running."}}},
+                                      {"description", "Seconds to wait for the answer (default 60, or budget + 10): "
+                                                      "past it main_thread_timeout."}}},
                        {"chunkname", {{"type", "string"}, {"maxLength", 260},
-                                      {"description", "Chunk name: the source shown by debug.getinfo, errors and tracebacks, e.g. "
-                                                      "'@addons/my_addon/lua/my_addon/core.lua' for code that identifies its "
-                                                      "caller by file. Default: '=mcpagent:lua_exec', or the file's path."}}},
+                                      {"description", "Chunk name for debug.getinfo and tracebacks, e.g. "
+                                                      "'@addons/x/lua/x/core.lua'."}}},
                        {"depth", {{"type", "integer"}, {"minimum", 0}, {"maximum", 200},
                                   {"description", "Cut tables deeper than this (default: no cut)."}}},
                        {"limit", {{"type", "integer"}, {"minimum", 1}, {"maximum", 10000000},
@@ -1136,162 +1126,104 @@ void register_core() {
                        {"max_string", {{"type", "integer"}, {"minimum", 16}, {"maximum", 1073741824},
                                        {"description", "Cut strings longer than this (default: no cut)."}}},
                        {"hook_guard", {{"type", "integer"}, {"minimum", 0}, {"maximum", 1000000},
-                                       {"description", "A hook added by this code (hook.Add while it runs) is removed after this many identical errors in a row, "
-                                                       "with one log line (default 300; 0 = never). GMod never removes a hook that errors, so a failing one floods the game. "
-                                                       "The hook keeps its identifier: hook.Remove(event, id) still works. The error is still reported as usual. "
-                                                       "The registered function is the guard's wrapper, not the one passed to hook.Add: mcpagent.unwrap(fn) gives the original back."}}}};
+                                       {"description", "A hook this code adds (hook.Add) is removed after this many "
+                                                       "identical errors in a row (default 300; 0 = never); its "
+                                                       "function is then a wrapper: mcpagent.unwrap(fn)."}}}};
     exec_props["fields"] = {{"type", "array"}, {"items", {{"type", "string"}}}, {"maxItems", 50},
-                            {"description", "Keep only these keys of each returned table (e.g. [\"pass\", \"fails\"]); the rest is dropped. "
-                                            "When no returned table has any of them (or none is a table), the values come back whole and fields_note says so."}};
+                            {"description", "Keep only these keys of each returned table, e.g. [\"pass\", \"fails\"]."}};
     json exec_code = exec_props;
-    exec_code["code"] = {{"type", "string"}, {"description", "Lua code. Use `return` to return values (several allowed)."}};
+    exec_code["code"] = {{"type", "string"}, {"description", "Lua code; `return` values."}};
     mcp::register_tool({"lua_exec", "Execute Lua",
-                        "Executes Lua code in a realm under xpcall + debug.traceback, at full speed (the LuaJIT compiler is "
-                        "left on; no time limit unless `budget`: a budget installs a count hook, which makes LuaJIT interpret, so "
-                        "never time or benchmark code under one). Returns all serialized return values (values, n), captured "
-                        "print/Msg/MsgN/MsgC (output), duration_ms, chunk_bytes, chunkname and the realm's generation (it "
-                        "changes on every map load: compare it with map_load's result to know which state ran the code). "
-                        "Values come back whole: nothing is cut unless you pass depth, limit or max_string, and then the "
-                        "result says truncated: <count>. A value too big to send (over a million values or 64 MiB of "
-                        "strings) fails with result_too_large; a whole _G is about 4.5 MB: return only what you need. "
-                        "Non-JSON types: {__type: Vector|Angle|Color|Entity|function|cycle|...}. Example: {\"realm\": \"server\", "
-                        "\"code\": \"return #player.GetAll(), game.GetMap()\"} -> {values: [1, \"gm_construct\"], n: 2, output: \"\", "
-                        "duration_ms, chunk_bytes, chunkname, generation}. "
-                        "Errors: lua_syntax_error, lua_error (with traceback), budget_exceeded, main_thread_timeout, "
-                        "result_too_large, realm_unavailable, client_locked. "
-                        "compile_ms is the time to compile the code, duration_ms the time to run it (a file that only defines functions runs in a "
-                        "few microseconds: that is not an empty run). "
-                        "include() only resolves paths under lua/ (for any other file it loads nothing and returns no value; the error only goes to the game console): then the result has "
-                        "include_failed and a warning; lua_exec_file with an absolute path loads a file from anywhere. "
-                        "Code that is already in a file: lua_exec_file (or lua_job {path}), not its content pasted here. "
-                        "Some convars cannot be set from Lua (RunConsoleCommand is refused for protected ones, e.g. "
-                        "volume_sfx, fps_max, silently): when the code calls RunConsoleCommand with such a command the result lists it "
-                        "in blocked_console_commands with a warning (only RunConsoleCommand calls made by this code while it runs "
-                        "are seen; a command refused for another reason, e.g. a cheat convar, is not): use convar_set or "
-                        "console_exec, then read the value back. "
-                        "Hooks: a hook this code adds with hook.Add is wrapped by the hook guard (see hook_guard) and listed by hook_list with added_by \"lua_exec\": "
-                        "hook.GetTable()[event][id] is then the guard's wrapper, not your function (mcpagent.unwrap(fn) gives your function back); only lua_exec {code} and lua_job "
-                        "wrap, lua_exec_file and lua_reload register hooks exactly as the game would. "
-                        "A temporary hook is yours to remove: hook_list {added_by: \"mcp\"} lists what the tools left on the game.",
+                        "Runs Lua code in a realm under xpcall + debug.traceback at full speed (no time limit unless "
+                        "`budget`, which makes LuaJIT interpret: never time code under it). Result: values, output "
+                        "(print/Msg), generation (changes on every map load); non-JSON types are {__type: "
+                        "Vector|Entity|...}. Errors: lua_syntax_error, lua_error (with traceback), budget_exceeded, "
+                        "main_thread_timeout, result_too_large, realm_unavailable, client_locked.\nPitfalls: "
+                        "include() only resolves paths under lua/ (else include_failed and a warning): use "
+                        "lua_exec_file for other files, and for code already in a file lua_exec_file or lua_job "
+                        "{path}, not its content pasted here. RunConsoleCommand silently refuses protected convars "
+                        "(blocked_console_commands: use convar_set). Hooks added with hook.Add are wrapped by the "
+                        "hook guard (hook_guard; mcpagent.unwrap(fn) gives yours back) and listed by hook_list with "
+                        "added_by \"lua_exec\": only lua_exec {code} and lua_job wrap, lua_exec_file and lua_reload "
+                        "register hooks exactly as the game would.\nDetails: guide, Tool details, lua_exec.",
                         json{{"properties", exec_code}, {"required", {"code"}}}, json{{"destructiveHint", true}}, lua_exec_tool});
 
     json exec_file = exec_props;
     exec_file["path"] = {{"type", "string"},
-                         {"description", "Absolute path on the game's disk (e.g. a file in your git worktree), or relative: looked up in "
-                                         "lua/mcpagent_tmp/, then the mounted Lua folder if any (lua_mount), then the game folder ('addons/x/lua/y.lua'), then lua/, gamemodes/ and "
-                                         "addons/*/lua/ (include() style)."}};
+                         {"description", "Absolute path, or relative (lua/mcpagent_tmp/, the mounted folder, the "
+                                         "game folder, lua/, gamemodes/, addons/*/lua/)."}};
     exec_file["assign_to"] = {{"type", "string"}, {"pattern", "^[A-Za-z_][A-Za-z0-9_]*$"},
-                              {"description", "Name of a global of the realm that receives the FIRST value the file returns (e.g. \"FIXTURES\"), so a "
-                                              "data file (`return { ... }`) can be loaded once and used by later calls. The answer then shows only a preview "
-                                              "(depth 2, 20 entries; pass depth / limit for more); the global holds the whole value. Nothing is "
-                                              "assigned if the file returns nothing or fails."}};
+                              {"description", "Realm global that receives the first value the file returns, e.g. "
+                                              "\"FIXTURES\" (the answer shows a preview)."}};
     exec_file["hook_guard"] = {{"type", "integer"}, {"minimum", 0}, {"maximum", 1000000},
-                               {"description", "Default 0: the hooks the file adds are registered exactly as the game would, with the file's own functions (no wrapper). "
-                                               "A value above 0 opts in to the hook guard: a hook added while the file runs is removed after this many identical errors in a row, "
-                                               "with one log line; it keeps its identifier, and its function is then a wrapper (mcpagent.unwrap(fn) gives the file's function back)."}};
+                               {"description", "Default 0: its hooks are registered unwrapped, as the game would. "
+                                               "Above 0: the hook guard (see lua_exec)."}};
     mcp::register_tool({"lua_exec_file", "Execute a Lua file",
-                        "Like lua_exec but reads the code from a file on the game's disk (with a mounted Lua folder, see "
-                        "lua_mount, a relative path finds its files first, like the engine). The chunk is named after the real path "
-                        "(e.g. @lua/mcpagent_tmp/test.lua) for actionable errors and tracebacks, or `chunkname` (e.g. the "
-                        "addon-relative name of a file from your git worktree). Prefer it to pasting a file into lua_exec's "
-                        "code: it saves the tokens of the file on every call. With `fields`, only the test's verdict comes back. "
-                        "Example: {\"realm\": \"server\", \"path\": \"tests/check_doors.lua\", \"fields\": [\"pass\", \"fails\"]} "
-                        "(relative: lua/mcpagent_tmp/tests/check_doors.lua first). "
-                        "Which file ran: the result has file (the real path), from_mount (true: the lua_mount folder's copy) and other_matches (other files "
-                        "the same relative path fits: they did NOT run; the first match wins: lua/mcpagent_tmp/, then the mounted folder, then the game "
-                        "folder, then lua/, gamemodes/, addons/*/lua/). "
-                        "A data file outside lua/ (fixtures under tests/ of a worktree, which file.Read(..., \"LUA\") cannot reach even when the worktree "
-                        "is mounted): give its absolute path and assign_to, e.g. {\"path\": \"D:/dev/my-addon-wt/tests/fixtures/walls.lua\", "
-                        "\"assign_to\": \"WALLS\"}; the file ends with `return { ... }` and later calls read WALLS. compile_ms / duration_ms say how long "
-                        "compiling and running took. include() of a file outside lua/ loads nothing and returns nothing (the error goes only to the game console) (see include_failed in the result): this "
-                        "tool with an absolute path is the way to load it. "
-                        "Hooks: the file's hooks are registered exactly as the game would, unwrapped (hook.GetTable() holds the file's own functions), unless you "
-                        "pass hook_guard above 0 (then they are the guard's wrappers). hook_list names them with added_by \"lua_exec_file\".",
+                        "Like lua_exec but runs a file from the game's disk (relative: the mounted Lua folder first, "
+                        "see lua_mount): saves the file's tokens on every call; the chunk is named after the real "
+                        "path. Result as lua_exec plus file, from_mount (true: the lua_mount copy), other_matches "
+                        "(other files it fits: they did NOT run), compile_ms. A data file outside lua/ (file.Read "
+                        "cannot reach it): absolute path + assign_to, e.g. {\"path\": "
+                        "\"D:/dev/my-addon-wt/tests/fixtures/walls.lua\", \"assign_to\": \"WALLS\"}. include() of a "
+                        "file outside lua/ loads nothing: use this tool. Its hooks are registered unwrapped, as the "
+                        "game would (hook_list: added_by \"lua_exec_file\"), unless hook_guard is above 0. With "
+                        "`fields` only the verdict comes back.\nDetails: guide, Tool details, lua_exec_file.",
                         json{{"properties", exec_file}, {"required", {"path"}}}, json{{"destructiveHint", true}}, lua_exec_file_tool});
 
     json reload_props = exec_props;
     reload_props.erase("realm");
     reload_props.erase("hook_guard");  // Issue #33: a reloaded file registers its hooks exactly as the game would, never wrapped
     reload_props["path"] = {{"type", "string"},
-                            {"description", "The file as include() names it (e.g. 'autorun/my_addon.lua', 'my_addon/sh_core.lua'), "
-                                            "a path relative to the game folder ('addons/my_addon/lua/...'), or an absolute path."}};
+                            {"description", "File as include() names it ('my_addon/sh_core.lua'), relative to the "
+                                            "game folder, or absolute."}};
     reload_props["mounted_changed"] = {{"type", "boolean"},
-                                       {"description", "Instead of `path`: reload every file of the mounted Lua folder (lua_mount) that changed since each realm "
-                                                       "loaded it (status.lua_mount.stale_files), each in the realms it runs in. Not with `path`."}};
+                                       {"description", "Instead of `path`: re-run every file of the mounted folder "
+                                                       "(lua_mount) changed since each realm loaded it."}};
     reload_props["realms"] = {{"type", "array"}, {"minItems", 1}, {"uniqueItems", true},
                               {"items", {{"type", "string"}, {"enum", json::array({"menu", "client", "server"})}}},
-                              {"description", "Realms to run it in. Default from the name: server/ folder, sv_ prefix or init.lua -> "
-                                              "server; client/ folder or cl_ prefix -> client; lua/menu/ -> menu; otherwise "
-                                              "server then client (shared file)."}};
+                              {"description", "Realms to run it in. Default from the file name (sv_, server/ -> "
+                                              "server; cl_, client/ -> client; else both)."}};
     mcp::register_tool({"lua_reload", "Reload a Lua file from disk",
-                        "Reads an addon or gamemode file from the disk again and runs it in its realms, to test an edit without "
-                        "reloading the map, in every realm it belongs to in one call. On the machine that hosts the game (singleplayer "
-                        "or listen server) include() from lua_exec also reads the edited file, in the server and the client realm "
-                        "(checked live); a client connected to a separate server (e.g. a local srcds) only has the copies that "
-                        "server sent, so there lua_reload is the way to run an edit on the client. Looks under "
-                        "the mounted Lua folder if any (lua_mount), then lua/, gamemodes/, addons/*/lua|gamemodes/: the engine's order, "
-                        "so the copy the game would load. Which file ran: file (the real path), from_mount (true: the lua_mount folder's copy) and, "
-                        "when several files match, other_matches (they did NOT run) with a warning: the first match wins, and the mounted "
-                        "folder is searched before the installed addons. Errors name the real file. "
-                        "Running a file again redefines its functions and hooks; what it built at load time (entities, timers, "
-                        "net strings) is not reset. Pitfalls: a file that does `MyAddon.Config = {...}` resets that state to the file's "
-                        "values on every reload; a file that builds a `local Class = {}` with methods makes a new table, so objects created "
-                        "before the reload keep the old table and its old methods (rebuild them, or map_load: the result's note says so when it "
-                        "sees one); clients receive new or changed files only at the next map load or reconnect, even if the file calls "
-                        "AddCSLuaFile (the note says so too; lua_reload runs the file in the client realm itself, but code on the client that "
-                        "include()s a file it never received fails until then). A NEW shared file must be reloaded with `realms` set, `server` first "
-                        "then `client` (a client that never got the file does not receive it otherwise, and a server half that registers something "
-                        "the client half reads, a replicated convar for instance, must run first): {\"path\": \"my_addon/sh_core.lua\", \"realms\": "
-                        "[\"server\", \"client\"]}; when a file that looks shared (sh_*.lua, shared.lua, or one that calls AddCSLuaFile) ran in one realm "
-                        "only, the note says so. Dependent files are reloaded in dependency order by hand. "
-                        "The hooks the file adds are registered exactly as the game would, with the file's own functions: the hook guard never wraps "
-                        "a reload (hook.GetTable() holds your functions, so a test may compare them), and hook_list {added_by: \"mcp\"} names them added_by \"lua_reload\". "
-                        "In each realm's result, compile_ms is the time to compile the file and duration_ms the time to run its top level "
-                        "(a file that only defines functions runs in microseconds: that is not an empty reload). "
-                        "Several agents on one game: `mounted_changed` also reloads files another agent is editing; to reload only your own "
-                        "files, call this tool once per file with `path` (there is no list mode). Returns {ok, file, from_mount, chunkname, "
-                        "realms: {<realm>: lua_exec result or {error}}, other_matches?, note?, warning?}. Example: {\"path\": \"my_addon/sh_core.lua\"} (shared file: runs in server then client). "
-                        "With a mounted folder (lua_mount) there is no autorefresh: `mounted_changed: true` (instead of `path`) runs again every "
-                        "file of that folder whose time differs from what each realm loaded (modified, added; the list is status.lua_mount.stale_files), "
-                        "in alphabetical order and in the realms each file belongs to, and returns {ok, mode, path, reloaded: [{file, chunkname, "
-                        "reason, realms: {<realm>: lua_exec result or {error}}}], skipped: [{file, why}] (deleted files, entity/weapon/effect "
-                        "files: map_load or lua_reload {path}), realms_without_mount, note?, warning?}; error no_mount if no folder is mounted, error reload_failed (isError, the whole result in details) if a file fails in a realm. "
-                        "Limits: a reload re-runs the file, it does not undo what the old copy did (hooks and timers it added under another name, "
-                        "net strings, entities), and it does not reload a realm that loaded before the folder was mounted (map_load).",
+                        "Runs an edited addon or gamemode file again from disk, in every realm it belongs to "
+                        "(mounted folder, lua/, gamemodes/, addons in the engine's order), to test an edit without "
+                        "reloading the map. Result per realm: a lua_exec result or {error}, with file, from_mount, "
+                        "other_matches (they did NOT run, the first match wins), compile_ms, note?. Pitfalls (the "
+                        "`note` says them too): MyAddon.Config = {...} is reset on every reload; a `local Class = "
+                        "{}` with methods makes a new table, so objects created before keep the old table and old "
+                        "methods; clients get new or changed files only at the next map load or reconnect, even with "
+                        "AddCSLuaFile; a NEW shared file needs `realms` set, `server` first then `client`; nothing "
+                        "the old copy built is undone. The hook guard never wraps a reload (hook_list: added_by "
+                        "\"lua_reload\"). Several agents on one game: call once per file with `path`. "
+                        "`mounted_changed: true` instead of `path` re-runs every changed file of the lua_mount "
+                        "folder (errors no_mount, reload_failed).\nDetails: guide, Tool details, lua_reload.",
                         json{{"properties", reload_props}}, json{{"destructiveHint", true}}, lua_reload_tool});
 
     mcp::register_tool(
         {"lua_check", "Check Lua without running it",
-         "Compiles Lua with the game's own parser (GLua syntax: !=, &&, ||, !, //, /* */, continue) and runs nothing. "
-         "`code`, or `path`: a file or a whole folder (every .lua under it, e.g. an addon), absolute or relative to the "
-         "game folder or lua/mcpagent_tmp/. Returns ok, errors [{file, line, message}] (one per file: the parser stops at the first error), and from "
-         "the bytecode: unknown_globals (globals read but neither defined in the checked files nor present in the realm: "
-         "typos, missing includes, wrong realm) and globals_written (every global assignment, e.g. a forgotten `local`). "
-         "Unknown globals depend on the realm: pick the one the code runs in ('client'/'server' need a map; 'menu' lacks "
-         "most game functions). ENT, SWEP, GM, EFFECT and TOOL are never reported. Result: {ok, realm, checked (files), errors: "
-         "[{file, line, message}], unknown_globals: [{name, file, line}], globals_written: [{name, file, line}], "
-         "truncated? (lists cut at limit), notes?}. In a test file (a tests/, test/ or spec/ folder, test_*.lua, *_test.lua, *_spec.lua) `expect` is known, "
-         "so tests_run files do not drown the list; other unknown globals there are still reported. Errors: "
-         "realm_unavailable, not_found. Example: {\"realm\": \"server\", \"path\": \"addons/my_addon/lua\"}.",
+         "Compiles Lua with the game's own parser (GLua: !=, &&, continue, /* */) and runs nothing. `code`, or "
+         "`path`: a file or a whole folder (every .lua under it, e.g. an addon). Result: {ok, realm, checked, "
+         "errors: [{file, line, message}] (one per file: the parser stops at the first), unknown_globals (read but "
+         "neither defined in the checked files nor present in the realm: typos, missing includes, wrong realm: pick "
+         "the realm the code runs in), globals_written (a forgotten `local`)}. ENT, SWEP, GM, EFFECT, TOOL are never "
+         "reported; `expect` is known in test files. Errors: realm_unavailable, not_found.",
          json{{"properties",
-               {{"realm", realm_prop("Lua state whose parser and globals are used: 'menu' (default in client mode, always present), 'client' or 'server' (default on srcds, which has only that one).")},
+               {{"realm", realm_prop("Lua state whose parser and globals are used (default: menu in client mode, "
+                                     "server on srcds).")},
                 {"code", {{"type", "string"}, {"description", "Lua code to check (instead of path)."}}},
-                {"path", {{"type", "string"}, {"description", "File or folder to check (instead of code): absolute, or relative (looked up in lua/mcpagent_tmp/, the mounted Lua folder if any, the game folder "
-                                                           "e.g. 'addons/my_addon/lua', then lua/, gamemodes/, addons/*/lua/)."}}},
+                {"path", {{"type", "string"}, {"description", "File or folder to check (instead of code): absolute, "
+                                                              "or relative like lua_exec_file's path."}}},
                 {"globals", {{"type", "boolean"}, {"description", "Also list unknown and written globals (default true)."}}},
                 {"limit", {{"type", "integer"}, {"minimum", 1}, {"maximum", 5000}, {"description", "Max entries per list (default 200)."}}}}}},
          RO, lua_check_tool});
 
     mcp::register_tool({"lua_inspect", "Inspect a Lua value",
-                        "Evaluates an expression in a realm (it runs: keep it side-effect free; 2 s time limit) and describes the "
-                        "value. Result: {type, value (serialized to `depth`; 0 = summary only), and for a table: count, keys: [{key, "
-                        "key_type, type}] up to `limit`, truncated; metatable?: {type, name (MetaName), keys, methods (functions of "
-                        "__index)}}; for a function also {source, linedefined, lastlinedefined, from_mount, disk, mount_has_file, provenance} "
-                        "(see lua_function_source). Use it to discover an API or a structure; use lua_exec to compute something. Example: "
-                        "{\"realm\": \"server\", \"expr\": \"FindMetaTable(\\\"Player\\\")\", \"depth\": 0, \"limit\": 300}.",
+                        "Evaluates an expression in a realm (it runs: keep it side-effect free; 2 s limit) and "
+                        "describes the value: type, value (to `depth`; 0 = summary only), for a table count and keys "
+                        "up to `limit`, metatable, for a function source, linedefined, from_mount, disk, provenance "
+                        "(see lua_function_source). To discover an API or a structure; use lua_exec to compute.",
                         json{{"properties",
                               {{"realm", realm_exec},
-                               {"expr", {{"type", "string"}, {"description", "Lua expression, e.g. 'hook.GetTable()' or 'FindMetaTable(\"Entity\")'."}}},
+                               {"expr", {{"type", "string"}, {"description", "Lua expression, e.g. 'hook.GetTable()'."}}},
                                {"depth", {{"type", "integer"}, {"minimum", 0}, {"maximum", 8}, {"description", "Depth (default 1)."}}},
                                {"limit", {{"type", "integer"}, {"minimum", 1}, {"maximum", 5000}, {"description", "Max number of keys (default 100)."}}}}},
                              {"required", {"expr"}}},
@@ -1300,29 +1232,25 @@ void register_core() {
                         json{{"readOnlyHint", false}, {"destructiveHint", true}}, lua_inspect_tool});
 
     mcp::register_tool({"lua_function_source", "Is this function the code on disk?",
-                        "Tells where a function was defined and whether the game runs the current code of that file: its "
-                        "bytecode is compared with the file compiled again from disk, in the same realm. Use it before "
-                        "trusting a test result after an edit (a map that was not reloaded, a file the client got from the "
-                        "server, another copy of the addon). Pick the realm the function lives in (default menu in client mode, server on srcds: addon code is "
-                        "usually in 'server' or 'client'). The file is found like the engine does (mounted Lua folder first, then "
-                        "lua/, gamemodes/, addons). Result: {source (\"@<path>\" as the engine names it), linedefined, "
-                        "lastlinedefined, file/disk (absolute; the copy this realm ran), from_mount (true: it came from the mounted Lua folder, "
-                        "recorded when the folder was put in front of the realm's Lua path; false: the installed copy), mount_has_file, "
-                        "provenance (mount_in_place_at_load | reloaded_from_mount | installed | not_on_disk | no_file), file_age_s, matches_disk: true (same code) | false (edited since it was "
-                        "loaded, or another copy) | null (no file: code from lua_exec/RunString, or only inside a .gma), "
-                        "line_on_disk (where it starts now), note}. Example: {\"realm\": \"server\", \"expr\": \"MyAddon.Update\"}.",
+                        "Tells where a function was defined and whether the game runs the current code of that file "
+                        "(its bytecode is compared with the file compiled again from disk, in the same realm; "
+                        "mounted folder first). Use it before trusting a test result after an edit. Result: source, "
+                        "linedefined, file/disk (the copy this realm ran), from_mount, provenance, matches_disk: "
+                        "true (same code) | false (edited since it loaded, or another copy) | null (no file: "
+                        "lua_exec/RunString code, or inside a .gma), line_on_disk, note.",
                         json{{"properties",
                               {{"realm", realm_exec},
-                               {"expr", {{"type", "string"}, {"description", "Lua expression giving the function, e.g. 'MyAddon.Update' or 'hook.GetTable().Think.MyHook'."}}}}},
+                               {"expr", {{"type", "string"}, {"description", "Lua expression giving the function, e.g. "
+                                                                             "'MyAddon.Update'."}}}}},
                              {"required", {"expr"}}},
                         // `expr` is Lua too (evaluated to find the function): same reasoning as lua_inspect.
                         json{{"readOnlyHint", false}, {"destructiveHint", true}}, lua_function_source_tool});
 
-    json name_prop = {{"type", "string"}, {"description", "Name relative to the lua/mcpagent_tmp/ directory (e.g. 'scan.lua', 'lib/util.lua')."}};
+    json name_prop = {{"type", "string"}, {"description", "Name under lua/mcpagent_tmp/, e.g. 'lib/util.lua'."}};
     mcp::register_tool({"lua_file_write", "Write a temporary Lua file",
-                        "Writes (or overwrites) a file in the game's lua/mcpagent_tmp/ folder, creating subfolders. Useful when you do "
-                        "not share the game's disk; if you do, write there directly. Run it with lua_exec_file {path: name}; from "
-                        "game code it is include(\"mcpagent_tmp/<name>\"). Result: {path (absolute), bytes, exec_path}.",
+                        "Writes (or overwrites) a file in lua/mcpagent_tmp/, creating subfolders (when you do not "
+                        "share the game's disk; if you do, write there directly). Run it with lua_exec_file {path: "
+                        "name}. Result: {path, bytes, exec_path}.",
                         json{{"properties", {{"name", name_prop}, {"content", {{"type", "string"}, {"description", "File content."}}}}},
                              {"required", {"name", "content"}}},
                         // Overwrites an existing file's content: destructive (idempotent: the same call leaves the same file).

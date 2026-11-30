@@ -329,38 +329,38 @@ static json api_search_tool(const json &a) {
 void register_docs() {
     json RO = {{"readOnlyHint", true}};
     mcp::register_tool({"api_search", "Search the live Lua API",
-                        "Asks each running realm which functions really exist in this game build: global functions, library "
-                        "functions (util.TraceLine) and metatable methods (Entity:EmitSound). Only realms that exist answer: menu "
-                        "always (client mode), client and server only with a map loaded (realms_searched says which answered). "
-                        "Source of truth for realms when the wiki disagrees. Pattern: case-insensitive substring, or a glob with * "
-                        "matched against the whole name. Result: {results: [{name, kind: global|library|method, realms: [...], "
-                        "wiki_page (URL or null)}], count, realms_searched, wiki_index}. wiki_page needs the wiki page list "
-                        "(wiki_search once). Example: {\"pattern\": \"Entity:Emit*\"}.",
-                        json{{"properties", {{"pattern", {{"type", "string"}, {"minLength", 1}, {"description", "Name to find, case-insensitive. A plain substring (\"EmitSound\") or a glob with * matched against the whole name (\"Entity:Emit*\")."}}},
+                        "Asks each running realm which functions really exist in this game build: globals, library "
+                        "functions (util.TraceLine) and metatable methods (Entity:EmitSound). Menu always answers "
+                        "(client mode); client and server only with a map loaded. The source of truth when the wiki "
+                        "disagrees. Pattern: a case-insensitive substring, or a glob with * matched against the "
+                        "whole name. Result: {results: [{name, kind, realms, wiki_page}], count, realms_searched}.",
+                        json{{"properties", {{"pattern", {{"type", "string"}, {"minLength", 1}, {"description", "Substring (\"EmitSound\") or glob "
+                                                                                                                "(\"Entity:Emit*\"), case-insensitive."}}},
                                              {"realm", realm_prop("Restrict to one realm (default: all available).")},
                                              {"limit", {{"type", "integer"}, {"minimum", 1}, {"maximum", 5000}, {"description", "Per realm, default 500."}}}}},
                              {"required", {"pattern"}}},
                         RO, api_search_tool});
     json open_world = {{"readOnlyHint", true}, {"openWorldHint", true}};
     mcp::register_tool({"wiki_search", "Search the GMod wiki",
-                        "Finds pages of the official wiki (https://wiki.facepunch.com/gmod/) by NAME, not by content: exact, then "
-                        "prefix, substring and approximate matches, best first. Names look like Entity:EmitSound, util.TraceLine, "
-                        "GM:PlayerSpawn, Global.EmitSound, Structures/TraceResult. The page list is downloaded once and cached "
-                        "24 h (stale cache used offline). Result: {query, results: [{page, score, url}], total_matches, cache}. "
-                        "Then read one with wiki_page. Example: {\"query\": \"TraceLine\"}.",
-                        json{{"properties", {{"query", {{"type", "string"}, {"minLength", 1}, {"description", "Part of a page name, e.g. \"TraceLine\" or \"Entity:Emit\". The name is searched, not the page text."}}},
+                        "Finds pages of the official wiki (https://wiki.facepunch.com/gmod/) by NAME, not by "
+                        "content: exact, then prefix, substring and approximate matches, best first "
+                        "(Entity:EmitSound, util.TraceLine, GM:PlayerSpawn, Global.EmitSound). The page list is "
+                        "downloaded once and cached 24 h. Result: {query, results: [{page, score, url}], "
+                        "total_matches}. Then read one with wiki_page.",
+                        json{{"properties", {{"query", {{"type", "string"}, {"minLength", 1}, {"description", "Part of a page name, e.g. \"TraceLine\" (the "
+                                                                                                              "name is searched, not the text)."}}},
                                              {"limit", {{"type", "integer"}, {"minimum", 1}, {"maximum", 500}, {"description", "Default 20."}}},
                                              {"refresh", {{"type", "boolean"}, {"description", "Download the page list again (default false)."}}}}},
                              {"required", {"query"}}},
                         open_world, wiki_search_tool});
     mcp::register_tool({"wiki_page", "Read a GMod wiki page",
-                        "Reads one wiki page by its exact name (as wiki_search returns it): format text = the page's raw wiki markup "
-                        "(realm, arguments, returns, notes), format json = the wiki's JSON form. Cached 7 days (stale cache used "
-                        "offline; refresh: true re-downloads). Result: {name, format, url, cache, content (text) or page (json)}. "
-                        "A name that is not a page is looked up: CurTime reads Global.CurTime (resolved_from says so) when only one page can "
-                        "mean it, otherwise not_found lists the close pages in details.candidates. Error not_found for an unknown "
-                        "name (use wiki_search). Example: {\"name\": \"Entity:EmitSound\"}.",
-                        json{{"properties", {{"name", {{"type", "string"}, {"minLength", 1}, {"maxLength", 200}, {"description", "Exact page name as wiki_search returns it, e.g. \"Entity:EmitSound\" or \"util.TraceLine\" (200 characters at most)."}}},
+                        "Reads one wiki page by its exact name (as wiki_search returns it): format text = the raw "
+                        "wiki markup, json = the wiki's JSON form. Cached 7 days (refresh: true re-downloads). "
+                        "Result: {name, format, url, cache, content | page}. A name that is not a page is looked up: "
+                        "CurTime reads Global.CurTime (resolved_from says so) when only one page can mean it, "
+                        "otherwise not_found lists the close pages in details.candidates.",
+                        json{{"properties", {{"name", {{"type", "string"}, {"minLength", 1}, {"maxLength", 200}, {"description", "Exact page name as wiki_search returns it, e.g. "
+                                                                                                                                 "\"Entity:EmitSound\"."}}},
                                              {"format", {{"type", "string"}, {"enum", {"text", "json"}}, {"description", "Default text."}}},
                                              {"refresh", {{"type", "boolean"}, {"description", "Download the page again (default false)."}}}}},
                              {"required", {"name"}}},

@@ -50,40 +50,26 @@ static json lua_mount_tool(const json &args) {
 void register_lua_mount() {
     mcp::register_tool(
         {"lua_mount", "Load Lua from another folder first",
-         "Mounted Lua folder: plugs a folder (e.g. the git worktree of an addon: the folder that contains lua/) into "
-         "THIS game process only. Every Lua lookup of this game then looks there first: autorun, include(), "
-         "AddCSLuaFile (the client gets the folder's copy), lua_openscript, file.Read/Find with \"LUA\", and gmod-mcp's "
-         "own lua_exec_file / lua_job {path} / lua_check / lua_reload / lua_function_source. A file in the folder hides "
-         "the installed addon's file of the same Lua path; files only in the game are still loaded. Other games are "
-         "not affected. Example: path \"D:/dev/my-addon-wt\" (a worktree of the addon installed as addons/my_addon): "
-         "D:/dev/my-addon-wt/lua/autorun/my_addon.lua runs as autorun/my_addon.lua; "
-         "D:/dev/my-addon-wt/lua/my_addon/core.lua is what include(\"my_addon/core.lua\") loads, instead of "
-         "addons/my_addon/lua/my_addon/core.lua; D:/dev/my-addon-wt/gamemodes/<gm>/... are gamemode files; "
-         "materials/, sound/, models/ and everything outside lua/ and gamemodes/ are not mounted: file.Read(\"tests/x.lua\", \"LUA\") "
-         "cannot reach a fixture of the worktree; load a data file from anywhere with lua_exec_file {path: absolute, assign_to: \"NAME\"} "
-         "(the file returns its table, NAME keeps it). "
-         "IT TAKES EFFECT AT THE NEXT MAP LOAD: call map_load right after (code already running stays "
-         "until loaded again). No autorefresh: status.lua_mount.stale_files lists the folder's files that changed since "
-         "each realm loaded them; lua_reload {mounted_changed: true} runs them again (or lua_reload {path}, or map_load); "
-         "lua_function_source / lua_inspect of a function say which copy it came from (from_mount, disk). The engine names the folder's files from the folder's root (debug.getinfo source "
-         "\"@lua/my_addon/x.lua\", not \"@addons/my_addon/lua/my_addon/x.lua\"). Only Lua (not materials, sounds, "
-         "data/). `path`: the addon's root or its lua/ folder, absolute; null removes it (from the next map load); "
-         "omitted: the current folder and the engine's Lua search paths (lsv = server, lcl = client). If the result "
-         "says base_lua_mounted: false, remove the folder at once. engine_serves_folder (with a map loaded) is what the game's own "
-         "file system says: false means it lists the folder but finds none of its files (a path it cannot read), so the game runs "
-         "the installed code whatever else says mounted: a warning names the way out. A test client can start with one: instances_launch "
-         "{lua_mount}. empty_cache (default true) empties the engine's Lua file cache. Windows game clients only "
-         "(unsupported_platform on Linux; client only, unsupported on srcds). Full guide: resource mcpagent://guide, "
-         "section \"Mounted Lua folder\".",
+         "Plugs a folder (e.g. the git worktree of an addon: the folder that contains lua/) into THIS game process "
+         "only: every Lua lookup of this game then looks there first (autorun, include(), AddCSLuaFile, "
+         "file.Read/Find \"LUA\", lua_exec_file, lua_job {path}, lua_check, lua_reload). A file in the folder hides "
+         "the installed addon's file of the same Lua path. Only Lua (not materials, sounds, data/): a data file "
+         "outside lua/ loads with lua_exec_file {path: absolute, assign_to: \"NAME\"}. IT TAKES EFFECT AT THE NEXT "
+         "MAP LOAD: call map_load right after. No autorefresh: status.lua_mount.stale_files lists the changed files; "
+         "lua_reload {mounted_changed: true} runs them again. `path`: the addon's root or its lua/ folder; null "
+         "removes it; omitted reads the state. Check the result: base_lua_mounted false = remove the folder at once; "
+         "engine_serves_folder false = the engine finds none of its files (a path it cannot read): the game runs the "
+         "installed code. Windows game clients only (unsupported on srcds).\nDetails: guide, section \"Mounted Lua "
+         "folder\" and Tool details, lua_mount.",
          json{{"properties",
                {{"path", {{"type", json::array({"string", "null"})},
-                          {"description", "Absolute path of the folder to mount: the addon's root, i.e. the folder that contains lua/ "
-                                         "(e.g. \"D:/dev/my-addon-wt\"), or that lua/ folder itself (same result). Must be "
-                                         "outside the game folder. null or \"\" unmounts it (from the next map load). Omit "
-                                         "it to read the current state."}}},
-                {"empty_cache", {{"type", "boolean"}, {"description", "Empty the engine's Lua file cache after the change (default true)."}}},
-                {"allow_shadow", {{"type", "boolean"}, {"description", "Mount a folder that replaces files of the game's own base Lua (lua/includes/init.lua...) "
-                                                                         "anyway. Refused by default (error shadows_base_lua): such a folder made a client hang in its load."}}}}}},
+                          {"description", "Absolute path of the addon's root (containing lua/) or its lua/ folder, "
+                                          "outside the game folder. null or \"\" unmounts it."}}},
+                {"empty_cache", {{"type", "boolean"}, {"description", "Empty the engine's Lua file cache (default "
+                                                                      "true)."}}},
+                {"allow_shadow", {{"type", "boolean"}, {"description", "Mount a folder that replaces base Lua files "
+                                                                       "(lua/includes/init.lua...): refused by default "
+                                                                       "(shadows_base_lua), it hung a client."}}}}}},
          json{{"destructiveHint", false}, {"idempotentHint", true}}, lua_mount_tool});
 }
 

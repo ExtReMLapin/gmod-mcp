@@ -13,64 +13,17 @@ namespace tools {
 using Clock = std::chrono::steady_clock;
 
 static const char *kJobProtocol =
-    "Runs a Lua script as a coroutine resumed once per frame, so long work (scans, batches of traces, multi-second tests) "
-    "does not freeze the game and reports progress while it runs. The script MUST cooperate through the `job` object "
-    "(global inside the chunk, also its first argument):\n"
-    "- job:progress(done, total, message) or job:progress(message): forwarded to the client as MCP progress "
-    "(and as the task status when run as a task).\n"
-    "- job:step(): call it inside long loops; it yields only when this frame's time slice (slice_ms, default 8 ms) is used up.\n"
-    "- job:yield() / job:frames(n) / job:sleep(seconds) / job:wait(fn, timeout): resume on a later frame.\n"
-    "- job:report(value [, channel]): intermediate result, returned at the end (async: the new ones with each lua_job_status) "
-    "or live with reports_read (channel \"job:<id>\"). Each report is bounded: depth 8, 5000 entries per table, strings of 1 MiB (an item the "
-    "serializer cannot take, over 20000 values, becomes a {__type=\"report_too_large\"} marker); a cut part is marked "
-    "truncated and counted in reports_truncated. At most 1000 reports are kept (more are counted in reports_dropped), "
-    "32 MiB of strings in all: put big data in the returned values or a file instead.\n"
-    "- args (a global, same table as job.args): the `args` object of this call. job:elapsed(): seconds since start.\n"
-    "- job:dt(): real seconds since this job was last resumed (since the start on the first resume). Use it for movement per "
-    "frame: ply:SetPos(a + dir * speed * job:dt()). FrameTime() on the server is the engine's tick step, not the interval "
-    "between two resumes (a job runs once per client frame): do not use it to scale a step.\n"
-    "- job:call(realm, code [, {budget, depth, limit, max_string}]): runs the chunk in ANOTHER realm of this instance "
-    "(\"server\", \"client\" or \"menu\") right now and returns its values, like lua_exec there (what it prints goes into "
-    "the job's output as \"[client] ...\"). It never yields, so one job can drive both sides: a server job moves the "
-    "player, waits a frame, then asks the client what it sees: `local pos = job:call(\"client\", \"return LocalPlayer():GetPos()\")`. "
-    "To wait for something over there: job:wait(function() return job:call(\"client\", \"return cond\") end, 10). "
-    "Values come back as JSON: a Vector, Angle or Color is a real one again, an Entity is {__type=\"Entity\", id, class} (not an entity), a function or userdata a description; strings are valid UTF-8 text, not binary; a nil inside a table is dropped (field) or a null placeholder (array item). Budget (default 10 s) stops a "
-    "runaway chunk. Failure raises {code, message}: realm_unavailable (no map yet, srcds has only the server, the realm was "
-    "re-created by a map change: retry, or catch it with pcall), runtime_unavailable (that state is still initializing: retry), client_locked, lua_syntax_error, lua_error, budget_exceeded, result_too_large, invalid_params "
-    "(your own realm). Do not synchronise two jobs through files in data/: use one job and job:call.\n"
-    "- `return value, ...` ends the job: the values are the tool result.\n"
-    "Realm: server by default (a map must be loaded); menu always exists in client mode. The code is `code`, or `path` "
-    "(a file, found like lua_exec_file finds it).\n"
-    "By default the call waits for the end and returns {job_id, values, n, reports, output (printed text), frames, "
-    "resumes, cpu_ms, elapsed_s, generation, truncated?, concurrent_jobs?}; timeout_s (default 300) cancels a job that "
-    "is still running. Errors: lua_syntax_error, lua_error (with traceback, reports and output so far), realm_reset (the "
-    "map changed: the job died with its Lua state), cancelled, timeout.\n"
-    "With timeout_s of 15 or more the call runs as a background task (when the client supports tasks): the result is then "
-    "delivered ONCE, by the task notification, and the job is forgotten. A later lua_job_status {id} answers "
-    "not_found with details.delivered_at (\"result already delivered\") while the Lua state lives: the job "
-    "did not get lost. To poll a long job yourself, start it with async: true.\n"
-    "Globals the script assigns go to the realm's _G (they outlive the job and the next job sees them) unless "
-    "fresh_env: true.\n"
-    "async: true starts the job and returns {job_id, state, realm, generation} at once: follow it with lua_job_status "
-    "(wait_s of 15 or more comes back by itself), stop it with lua_job_cancel. A job started while another runs in the "
-    "same realm is reported in concurrent_jobs: their timings and state mix.\n"
-    "Returned values come back whole (no cut unless depth/limit/max_string; then the result says truncated).\n"
-    "include() only resolves paths under lua/: when it loads nothing because the file is not there, the result has include_failed "
-    "and a warning; lua_exec_file with an absolute path loads a file from anywhere.\n"
-    "The LuaJIT compiler stays on (timings are real), except with resume_limit_s, whose count hook makes LuaJIT interpret. A resume that never yields freezes the game: polling it then fails "
-    "with main_thread_timeout (about 10 s) and status shows main_thread_stalled. resume_limit_s (optional, best effort) "
-    "aborts a resume that runs that long without yielding, for loops written in the script itself. "
-    "Cancelling the request (or the task) stops the coroutine at the next frame. The job dies with its realm (map change). "
-    "Example:\n"
-    "local hits = 0\n"
-    "for i = 1, 5000 do\n"
-    "  local tr = util.TraceLine({ start = Vector(0, 0, 64), endpos = VectorRand() * 4096 })\n"
-    "  if tr.Hit then hits = hits + 1 end\n"
-    "  if i % 250 == 0 then job:progress(i, 5000, hits .. \" hits\") end\n"
-    "  job:step()\n"
-    "end\n"
-    "return { hits = hits }\n"
-    "called as {\"realm\": \"server\", \"code\": \"<the script above>\", \"timeout_s\": 120}.";
+    "Runs a Lua script as a coroutine resumed once per frame, for long work (scans, batches of traces, multi-second "
+    "tests): never loop inside lua_exec. The script must cooperate through the `job` object (a global): job:step() "
+    "in loops, job:progress(done, total, msg), job:yield() / job:frames(n) / job:sleep(s) / job:wait(fn), "
+    "job:report(value), job:elapsed(), job:dt() (real seconds since the last resume: not FrameTime()), "
+    "job:call(realm, code) (runs code in ANOTHER realm right now and returns its values), job.args; `return value` "
+    "ends it. Realm server by default; `code` or `path`. timeout_s (default 300) cancels a job still running. "
+    "Errors: lua_syntax_error, lua_error, realm_reset (map change), cancelled, timeout. With timeout_s >= 15 it runs "
+    "as a background task and the result is delivered ONCE (a later lua_job_status answers not_found with "
+    "details.delivered_at); async: true returns the job id at once: follow with lua_job_status (wait_s >= 15 comes "
+    "back by itself), stop with lua_job_cancel. include() only resolves paths under lua/ (use lua_exec_file for "
+    "other files).\nDetails: guide, Tool details, lua_job.";
 
 const char *job_protocol() { return kJobProtocol; }
 
@@ -335,58 +288,52 @@ void register_jobs() {
         {"lua_job", "Run a long Lua job", kJobProtocol,
          json{{"properties",
                {{"realm", realm_prop("Realm (default server).")},
-                {"code", {{"type", "string"}, {"description", "Lua source. Use the `job` object described above."}}},
+                {"code", {{"type", "string"}, {"description", "Lua source using the `job` object."}}},
                 {"path", {{"type", "string"},
-                          {"description", "Instead of code: a file, absolute (e.g. in your git worktree) or relative (lua/mcpagent_tmp/, "
-                                          "the mounted Lua folder if any, then the game folder, then lua/, gamemodes/, addons/*/lua/). Errors then point to the file. "
-                                          "Prefer it to pasting a file's content into code."}}},
+                          {"description", "Instead of code: a file, absolute or relative (like lua_exec_file's path)."}}},
                 {"fields", {{"type", "array"}, {"items", {{"type", "string"}}}, {"maxItems", 50},
-                            {"description", "Keep only these keys of each returned table (e.g. [\"pass\", \"fails\"]); when no returned table has any of them, the values come back whole and fields_note says so."}}},
+                            {"description", "Keep only these keys of each returned table."}}},
                 {"args", {{"type", "object"}, {"description", "Arbitrary data exposed to the script as job.args."}}},
                 {"timeout_s", {{"type", "number"}, {"minimum", 1}, {"maximum", 3600},
-                               {"description", "Cancel the job after this many seconds (default 300). 15 s or more: runs as an MCP task when the client supports it."}}},
+                               {"description", "Cancel the job after N seconds (default 300); >= 15 runs as an MCP "
+                                               "task."}}},
                 {"slice_ms", {{"type", "number"}, {"minimum", 0.5}, {"maximum", 100}, {"description", "Time per frame before job:step() yields (default 8)."}}},
                 {"resume_limit_s", {{"type", "number"}, {"minimum", 0.1}, {"maximum", 600},
-                                    {"description", "Optional, best effort: abort a resume that runs this long without yielding "
-                                                    "(loops written in the script itself). None by default; while set, the script is interpreted (slower: do not time it)."}}},
+                                    {"description", "Abort a resume running this long without yielding (best effort; "
+                                                    "the script is then interpreted)."}}},
                 {"async", {{"type", "boolean"},
-                           {"description", "true: start the job and return its id at once (poll with lua_job_status). Default false."}}},
+                           {"description", "true: return the job id at once (poll with lua_job_status)."}}},
                 {"fresh_env", {{"type", "boolean"},
-                               {"description", "Keep the globals the script assigns in its own table instead of _G (no leak "
-                                               "into later jobs; reads still see _G). Default false."}}},
+                               {"description", "Keep the script's globals in their own table instead of _G."}}},
                 {"chunkname", {{"type", "string"}, {"maxLength", 260},
-                               {"description", "Chunk name shown by debug.getinfo and tracebacks (default: the file's path or "
-                                               "'=mcpagent:job:<realm>')."}}},
-                {"depth", {{"type", "integer"}, {"minimum", 0}, {"maximum", 200}, {"description", "Cut returned tables deeper than this (default: no cut)."}}},
-                {"limit", {{"type", "integer"}, {"minimum", 1}, {"maximum", 10000000}, {"description", "Cut returned tables longer than this (default: no cut)."}}},
+                               {"description", "Chunk name for debug.getinfo and tracebacks."}}},
+                {"depth", {{"type", "integer"}, {"minimum", 0}, {"maximum", 200}, {"description", "Cut tables deeper than this (default: no cut)."}}},
+                {"limit", {{"type", "integer"}, {"minimum", 1}, {"maximum", 10000000}, {"description", "Cut tables longer than this (default: no cut)."}}},
                 {"max_string", {{"type", "integer"}, {"minimum", 16}, {"maximum", 1073741824},
-                                {"description", "Cut returned strings longer than this (default: no cut)."}}},
+                                {"description", "Cut strings longer than this (default: no cut)."}}},
                 {"hook_guard", {{"type", "integer"}, {"minimum", 0}, {"maximum", 1000000},
-                                {"description", "A hook the script adds while it runs (hook.Add) is removed after this many identical errors in a row, "
-                                                "with one log line (default 300; 0 = never). The hook keeps its identifier: hook.Remove still works. Its registered function is "
-                                                "the guard's wrapper (mcpagent.unwrap(fn) gives the script's function back); hook_list names it added_by \"lua_job\"."}}}}},
+                                {"description", "A hook the script adds (hook.Add) is removed after this many "
+                                                "identical errors in a row (default 300; 0 = never); its function is "
+                                                "then a wrapper: mcpagent.unwrap(fn)."}}}}},
               {"oneOf", json::array({json{{"required", {"code"}}}, json{{"required", {"path"}}}})}},
          json{{"destructiveHint", true}}, lua_job_tool});
     mcp::set_task_support("lua_job", "optional");
     mcp::register_tool(
         {"lua_job_status", "State of a Lua job",
-         "With id: the state of a job started by lua_job (frames, elapsed_s, cpu_ms, progress), plus only the reports added since "
-         "your previous lua_job_status call of that job: reports (when any), reports_from (index of the first), reports_total, "
-         "reports_already_delivered (those before it); since: N asks from index N (0 = all again). Once finished: its result like "
-         "lua_job's, without the reports already delivered, and the job is forgotten. wait_s waits up to that long for the end. "
-         "With wait_s of 15 or more the call runs as a background task (when the client supports tasks), like lua_job: the result "
-         "arrives as the task notification, so do not poll. A wait that ends with the job running says state running, stopped "
-         "\"wait_elapsed\" (waited_s, wait_s; elapsed_s is the job's own age); a cancelled request is the error cancelled (the job "
-         "keeps running: call again). A result is delivered once: after that the id answers not_found with details.delivered_at / "
-         "delivered_by while the Lua state lives; the plain \"realm reloaded or result already collected\" means no memory of it "
-         "(reload, or over 1 h ago), dropped_at a result nobody collected in time. An id of an old Lua state (map change) answers "
-         "realm_reset. Without id: every job of every realm, running or finished but not collected yet.",
+         "State of a job started by lua_job (frames, elapsed_s, progress) plus only the reports added since your "
+         "previous call: reports, reports_from (index of the first), reports_total, reports_already_delivered; "
+         "`since: N` asks from index N (0 = all). Finished: its result like lua_job's, and the job is forgotten. "
+         "wait_s waits up to that long for the end; wait_s >= 15 runs in the background (when the client supports "
+         "tasks) and comes back by itself: do not poll. A wait that ends with the job running says stopped "
+         "\"wait_elapsed\". A result is delivered once: afterwards the id answers not_found with "
+         "details.delivered_at; an id of an old Lua state answers realm_reset. Without id: every job running or not "
+         "yet collected.\nDetails: guide, Tool details, lua_job_status.",
          json{{"properties",
                {{"id", {{"type", "string"}, {"description", "Job id returned by lua_job (e.g. 'server-g3-1')."}}},
                 {"wait_s", {{"type", "number"}, {"minimum", 0}, {"maximum", 3600},
-                            {"description", "Wait up to this long for the job to finish (default 0). 15 s or more: runs as an MCP task when the client supports it."}}},
+                            {"description", "Wait up to this long for the end (default 0); >= 15 runs as an MCP task."}}},
                 {"since", {{"type", "integer"}, {"minimum", 0},
-                           {"description", "Return the reports from this index on (0 = all the job still keeps). Default: those added since your previous call."}}},
+                           {"description", "Return reports from this index (0 = all kept). Default: new ones."}}},
                 {"fields", {{"type", "array"}, {"items", {{"type", "string"}}}, {"maxItems", 50},
                             {"description", "Keep only these keys of each returned table."}}}}}},
          // Not read-only: a finished job's result is handed over once and the job is forgotten. Not destructive: that only drops
@@ -394,9 +341,9 @@ void register_jobs() {
          json{{"readOnlyHint", false}, {"destructiveHint", false}, {"idempotentHint", false}}, lua_job_status_tool});
     mcp::set_task_support("lua_job_status", "optional");  // Issue #35: a long wait_s is a task like lua_job's timeout_s
     mcp::register_tool({"lua_job_cancel", "Cancel a Lua job",
-                        "Asks a running job (started by lua_job, e.g. with async: true) to stop: it ends at its next frame, before "
-                        "resuming. Result: {job_id, cancelled (false if the id is unknown), note}. Its final state (cancelled) "
-                        "stays readable once with lua_job_status. Example: {\"id\": \"server-g3-1\"}.",
+                        "Asks a running job (lua_job, e.g. async: true) to stop at its next frame. Result: {job_id, "
+                        "cancelled (false if the id is unknown), note}; its final state (cancelled) stays readable "
+                        "once with lua_job_status.",
                         json{{"properties", {{"id", {{"type", "string"}, {"description", "Job id (e.g. 'server-g3-1')."}}}}}, {"required", {"id"}}},
                         json{{"destructiveHint", true}}, lua_job_cancel_tool});
 }

@@ -45,8 +45,7 @@ void set_instructions(std::string s) { g_instructions = std::move(s); }
 static const json kInstanceProp = {
     {"type", "string"},
     {"description",
-     "Optional. Instance identifier (see instances_list). If present and different from the local instance, the call is "
-     "relayed by the coordinator to that instance."},
+     "Instance id (see instances_list); default: this game."},
     // 2026-07-28 Streamable HTTP: the client mirrors the value into the Mcp-Param-Instance header (lets proxies route).
     {"x-mcp-header", "Instance"}};
 

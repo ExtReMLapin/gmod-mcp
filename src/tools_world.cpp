@@ -234,33 +234,31 @@ void register_world() {
     json realm_sv = realm_prop("Realm (default server).", false);
 
     mcp::register_tool({"ents_find", "Find entities",
-                        std::string("Lists entities, filtered by class, model and/or distance (all filters combine; none = every "
-                        "entity). class and model are case-insensitive globs where * matches anything (\"prop_*\", "
-                        "\"*door*\", \"models/props_c17/*\"). near + radius keep the entities whose position is within radius "
-                        "of near (ents.FindInSphere), sorted nearest first, each with `distance`. Result: {entities: [{id, class, "
-                        "model, name (targetname, if any), nick (players), pos [x,y,z], ang [p,y,r], distance?}], count (all "
-                        "matches), truncated (count > limit)}. id is the entity index: pass it to ent_info, ent_fire, ent_remove (a clientside-only entity, ClientsideModel and the like, has id -1: no tool can address it, see `note`; use lua_exec in the client realm). A number the game cannot hold (NaN, infinity) reads null. "
-                        "Server realm by default; the client realm only sees networked entities (and no targetnames). Example: "
-                        "{\"class\": \"func_door*\", \"near\": [0, 0, 64], \"radius\": 1024, \"limit\": 10}.") + kNeedsMap,
-                        json{{"properties", {{"class", {{"type", "string"}, {"description", "Class glob, case-insensitive, e.g. prop_physics or prop_*."}}},
+                        std::string("Lists entities, filtered by class, model and/or distance (filters combine; none "
+                                    "= every entity). class and model are case-insensitive globs (\"prop_*\", "
+                                    "\"*door*\"). near + radius keep entities within radius of near, nearest first, "
+                                    "each with `distance`. Result: {entities: [{id, class, model, name (targetname), "
+                                    "nick, pos, ang, distance?}], count (all matches), truncated}. id is the entity "
+                                    "index for ent_info, ent_fire, ent_remove (a clientside-only entity has id -1: "
+                                    "no tool can address it; use lua_exec in the client realm). Server realm by "
+                                    "default; the client sees only networked entities (no targetnames).") + kNeedsMap,
+                        json{{"properties", {{"class", {{"type", "string"}, {"description", "Class glob, e.g. prop_physics or prop_*."}}},
                                              {"model", {{"type", "string"}, {"description", "Model path glob, case-insensitive, e.g. *chair*."}}},
                                              {"near", vec_schema("Center of the search sphere, " + std::string(VEC) + ".")},
-                                             {"radius", {{"type", "number"}, {"minimum", 0}, {"description", "Sphere radius in Hammer units, used with near (default 512)."}}},
-                                             {"limit", {{"type", "integer"}, {"minimum", 1}, {"maximum", 5000}, {"description", "Max entities returned (default 100); count still counts all."}}},
+                                             {"radius", {{"type", "number"}, {"minimum", 0}, {"description", "Radius in Hammer units, with near (default 512)."}}},
+                                             {"limit", {{"type", "integer"}, {"minimum", 1}, {"maximum", 5000}, {"description", "Max entities returned (default 100)."}}},
                                              {"realm", realm_sv}}}},
                         RO, [](const json &a) {
                             return rt_realm(a, "realm", realms::SERVER, "ents_find", pass(a, {"class", "model", "near", "radius", "limit"}));
                         }});
     mcp::register_tool({"ent_info", "Entity details",
-                        std::string("Details of one entity by index (id 0 = the world). Result: id, class, model, name, nick, pos, "
-                        "ang, valid, velocity, health, max_health, solid, movetype, collision_group (raw engine enums), obb "
-                        "{mins, maxs} (local bounds), parent and owner (entity ids or null), nw_vars (SetNW* values), table (the "
-                        "entity's Lua table, cut at depth/limit), and in the server realm keyvalues (map/engine keyvalues) and, "
-                        "for classes containing \"door\", door {m_eDoorState, m_toggle_state, state: closed|opening|open|"
-                        "closing|ajar}. `transmit` tells what Lua can know about the entity reaching the client: server realm "
-                        "{always_sent, in_pvs_of: [player ids whose PVS holds it], note}, client realm {on_client, dormant: out of the "
-                        "PVS}. An entity that is not on the client answers not_found there: ask both realms. Error not_found for an "
-                        "invalid id. Example: {\"id\": 57}.") + kNeedsMap,
+                        std::string("Details of one entity by index (id 0 = the world): class, model, name, nick, "
+                                    "pos, ang, valid, velocity, health, solid, movetype, obb, parent and owner (ids "
+                                    "or null), nw_vars, table (the entity's Lua table, cut at depth/limit), and in "
+                                    "the server realm keyvalues and, for doors, door {state: "
+                                    "closed|opening|open|closing|ajar}. `transmit` tells what reaches the client. An "
+                                    "entity that is not on the client answers not_found there: ask both realms. "
+                                    "Error not_found for an invalid id.") + kNeedsMap,
                         json{{"properties", {{"id", {{"type", "integer"}, {"minimum", 0}, {"description", "Entity index (from ents_find / players_list)."}}},
                                              {"realm", realm_sv},
                                              {"depth", {{"type", "integer"}, {"minimum", 0}, {"maximum", 4}, {"description", "Depth of the Lua `table` field (default 1)."}}},
@@ -268,17 +266,17 @@ void register_world() {
                              {"required", {"id"}}},
                         RO, [](const json &a) { return rt_realm(a, "realm", realms::SERVER, "ent_info", pass(a, {"id", "depth", "limit"})); }});
     mcp::register_tool({"ent_spawn", "Spawn an entity",
-                        std::string("Creates an entity in the server realm, in this order: ents.Create(class), SetModel, SetPos, "
-                        "SetAngles, SetKeyValue for each keyvalue (values sent as strings), Spawn, Activate, then freeze. It stays "
-                        "until removed or the map changes. Result: the entity summary {id, class, model, name, pos, ang}. Error "
-                        "invalid_class if the class does not exist. Example: {\"class\": \"prop_physics\", \"model\": "
-                        "\"models/props_c17/oildrum001.mdl\", \"pos\": [0, 0, 100], \"freeze\": true}.") + kNeedsMap,
+                        std::string("Creates an entity in the server realm: ents.Create(class), SetModel, SetPos, "
+                                    "SetAngles, SetKeyValue for each keyvalue (strings), Spawn, Activate, then "
+                                    "freeze. It stays until removed or the map changes. Result: the entity summary "
+                                    "{id, class, model, name, pos, ang}. Error invalid_class.") + kNeedsMap,
                         json{{"properties", {{"class", {{"type", "string"}, {"minLength", 1}, {"description", "Entity class, e.g. prop_physics, npc_citizen."}}},
                                              {"pos", vec_schema("Position, " + std::string(VEC) + " (default: the origin).")},
                                              {"ang", vec_schema("Angles [pitch, yaw, roll] in degrees.")},
                                              {"model", {{"type", "string"}, {"description", "Model path, e.g. models/props_c17/oildrum001.mdl."}}},
-                                             {"keyvalues", {{"type", "object"}, {"description", "Map keyvalues set before Spawn, e.g. {\"targetname\": \"test\"}."}}},
-                                             {"freeze", {{"type", "boolean"}, {"description", "Disable physics motion after spawning (default false)."}}}}},
+                                             {"keyvalues", {{"type", "object"}, {"description", "Keyvalues set before Spawn, e.g. "
+                                                                                                "{\"targetname\": \"test\"}."}}},
+                                             {"freeze", {{"type", "boolean"}, {"description", "Freeze after spawning (default false)."}}}}},
                              {"required", {"class"}}},
                         json{{"destructiveHint", false}},
                         [](const json &a) { return agent::rt(realms::SERVER, "ent_spawn", pass(a, {"class", "pos", "ang", "model", "keyvalues", "freeze"})); }});
@@ -288,11 +286,10 @@ void register_world() {
                         json{{"properties", {{"id", {{"type", "integer"}, {"minimum", 1}, {"description", "Entity index."}}}}}, {"required", {"id"}}},
                         json{{"destructiveHint", true}}, [](const json &a) { return agent::rt(realms::SERVER, "ent_remove", pass(a, {"id"})); }});
     mcp::register_tool({"ent_fire", "Fire an entity input",
-                        std::string("Sends a map I/O input to an entity in the server realm (Entity:Fire(input, param, delay)), e.g. "
-                        "Open, Close, Toggle, Lock on a door, or Kill. Returns at once ({fired, id, param, delay}): the effect "
-                        "happens on a later frame (after `delay` seconds), so check it with ent_info or wait_for. An input the "
-                        "entity does not know is ignored silently: no error, and nothing in the console (checked live), so always "
-                        "check the effect. Example: {\"id\": 57, \"input\": \"Open\"}.") + kNeedsMap,
+                        std::string("Sends a map I/O input to an entity in the server realm (Entity:Fire(input, "
+                                    "param, delay)), e.g. Open, Close, Toggle, Lock, Kill. Returns at once: the "
+                                    "effect happens on a later frame, so check it with ent_info or wait_for. An "
+                                    "input the entity does not know is ignored silently (no error).") + kNeedsMap,
                         json{{"properties", {{"id", {{"type", "integer"}, {"minimum", 0}, {"description", "Entity index."}}},
                                              {"input", {{"type", "string"}, {"minLength", 1}, {"description", "Input name, e.g. Open."}}},
                                              {"param", {{"type", "string"}, {"description", "Input parameter (default empty)."}}},
@@ -306,13 +303,12 @@ void register_world() {
                         json{{"properties", {{"realm", realm_sv}}}}, RO,
                         [](const json &a) { return rt_realm(a, "realm", realms::SERVER, "players_list", json::object()); }});
     mcp::register_tool({"player_set", "Move/configure a player",
-                        std::string("Changes a player in the server realm: pos teleports it (velocity reset to zero), ang sets its eye "
-                        "angles, noclip switches MOVETYPE_NOCLIP/WALK, god toggles god mode. Only the given fields change. Default "
-                        "player: the first one (the local player in singleplayer). Result: {id, class, model, nick, pos, ang, "
-                        "eye_ang, noclip, god} read right after. The client sees it on a later frame: check with "
-                        "lua_exec {realm: \"client\", code: \"return LocalPlayer():GetPos()\"}. Example: {\"pos\": [0, 0, 64], "
-                        "\"ang\": [0, 90, 0], \"noclip\": true}.") + kNeedsMap,
-                        json{{"properties", {{"id", {{"type", "integer"}, {"minimum", 1}, {"description", "Player entity index (players_list `id`, not userid). Default: the first player."}}},
+                        std::string("Changes a player in the server realm: pos teleports it, ang sets its eye "
+                                    "angles, noclip switches noclip/walk, god toggles god mode. Only the given "
+                                    "fields change. Default player: the first one. Result: {id, nick, pos, ang, "
+                                    "eye_ang, noclip, god} read right after; the client sees it on a later frame.") + kNeedsMap,
+                        json{{"properties", {{"id", {{"type", "integer"}, {"minimum", 1}, {"description", "Player entity index (players_list `id`). "
+                                                                                                          "Default: the first."}}},
                                              {"pos", vec_schema("New position, " + std::string(VEC) + ".")},
                                              {"ang", vec_schema("Eye angles [pitch, yaw, roll] in degrees.")},
                                              {"noclip", {{"type", "boolean"}, {"description", "true = noclip, false = walk."}}},
@@ -320,10 +316,9 @@ void register_world() {
                         json{{"destructiveHint", false}, {"idempotentHint", true}},
                         [](const json &a) { return agent::rt(realms::SERVER, "player_set", pass(a, {"id", "pos", "ang", "noclip", "god"})); }});
     mcp::register_tool({"bots_add", "Add bots",
-                        std::string("Adds n bots in the server realm (player.CreateNextBot), named <name>_<k>. Bots need free player "
-                        "slots: in singleplayer (map_load maxplayers 1) there are none, so load the map with e.g. maxplayers: 4 first; "
-                        "otherwise error no_slots. Bots do not survive a map load (map_load removes them: add them again after it; "
-                        "checked live). Result: {added: [entity summaries], count}.") + kNeedsMap,
+                        std::string("Adds n bots in the server realm (player.CreateNextBot), named <name>_<k>. They "
+                                    "need free player slots: singleplayer (maxplayers 1) has none (error no_slots): "
+                                    "map_load with maxplayers: 4 first. Bots do not survive a map load.") + kNeedsMap,
                         json{{"properties", {{"n", {{"type", "integer"}, {"minimum", 1}, {"maximum", 127}, {"description", "Number of bots."}}},
                                              {"name", {{"type", "string"}, {"description", "Name prefix (default mcpbot)."}}}}},
                              {"required", {"n"}}},
@@ -331,28 +326,26 @@ void register_world() {
     json trace_props = {{"start", vec_schema("Start, " + std::string(VEC) + ".")},
                         {"end", vec_schema("End, " + std::string(VEC) + ".")},
                         {"mask", {{"type", {"string", "integer"}},
-                                  {"description", "Content mask: MASK_SOLID (default), MASK_SHOT, MASK_SHOT_HULL, MASK_SOLID_BRUSHONLY, MASK_PLAYERSOLID, "
-                                                  "MASK_PLAYERSOLID_BRUSHONLY, MASK_NPCSOLID, MASK_WATER, MASK_VISIBLE, MASK_OPAQUE, MASK_ALL, or the number."}}},
+                                  {"description", "Content mask name (default MASK_SOLID; MASK_SHOT, MASK_OPAQUE, "
+                                                  "MASK_ALL...) or number."}}},
                         {"filter", {{"type", "array"}, {"items", {{"type", "integer"}}}, {"description", "Entity indexes the trace ignores (e.g. the player)."}}},
                         {"realm", realm_sv}};
     mcp::register_tool({"trace", "Trace a line",
-                        std::string("One util.TraceLine from start to end. Result: hit, hit_world, hit_sky, hit_nodraw, pos (hit position, "
-                        "or end if nothing was hit), normal, fraction (0..1 along the segment), distance (to the hit, or the whole "
-                        "length), mat_type + mat_name (MAT_* constant), surfaceprop (name) + surfaceprop_id, texture, entity "
-                        "(summary, {id: 0, class: worldspawn} for the world, or null), start_solid, all_solid, fraction_left_solid, "
-                        "hitgroup, physics_bone. Example: {\"start\": [0, 0, 64], \"end\": [0, 0, -1000]}. For everything a "
-                        "segment crosses (walls, doors, thickness), use trace_through.") + kNeedsMap,
+                        std::string("One util.TraceLine from start to end. Result: hit, hit_world, hit_sky, pos (hit "
+                                    "position, or end), normal, fraction (0..1), distance, mat_name, surfaceprop, "
+                                    "texture, entity (summary, {id: 0, class: worldspawn} for the world, or null), "
+                                    "start_solid, all_solid, hitgroup. For everything a segment crosses (walls, "
+                                    "doors, thickness), use trace_through.") + kNeedsMap,
                         json{{"properties", trace_props}, {"required", {"start", "end"}}}, RO,
                         [](const json &a) { return rt_realm(a, "realm", realms::SERVER, "trace", pass(a, {"start", "end", "mask", "filter"})); }});
     json tt_props = trace_props;
-    tt_props["max_surfaces"] = {{"type", "integer"}, {"minimum", 1}, {"maximum", 256}, {"description", "Max solids listed (default 32); truncated says if more remained."}};
+    tt_props["max_surfaces"] = {{"type", "integer"}, {"minimum", 1}, {"maximum", 256}, {"description", "Max solids listed (default 32)."}};
     mcp::register_tool({"trace_through", "Surfaces crossed by a segment",
-                        std::string("Lists every solid the segment start->end goes through, in order, by repeated traces (FractionLeftSolid "
-                        "gives where each solid is left). Result: {surfaces: [{entry, entry_normal, entry_surface (same surface "
-                        "fields as trace: mat_name, surfaceprop, texture, entity), distance_from_start, exit, exit_normal, "
-                        "exit_surface, thickness (units), reaches_end_inside?}], count, total_thickness, distance (segment "
-                        "length), truncated}. A start point inside a solid gives a first entry with entry_surface null. Made for "
-                        "sound propagation through walls and doors. Example: {\"start\": [0, 0, 64], \"end\": [800, 0, 64]}.") + kNeedsMap,
+                        std::string("Lists every solid the segment start->end goes through, in order, by repeated "
+                                    "traces. Result: {surfaces: [{entry, entry_surface, distance_from_start, exit, "
+                                    "exit_surface, thickness}], count, total_thickness, distance, truncated}. A "
+                                    "start point inside a solid gives a first entry with entry_surface null. Made "
+                                    "for sound propagation through walls and doors.") + kNeedsMap,
                         json{{"properties", tt_props}, {"required", {"start", "end"}}}, RO,
                         [](const json &a) {
                             return rt_realm(a, "realm", realms::SERVER, "trace_through", pass(a, {"start", "end", "mask", "filter", "max_surfaces"}));
@@ -362,71 +355,65 @@ void register_world() {
 void register_render() {
     json realm_sv = realm_prop("Realm (default server).", false);
     json img ={{"format", {{"type", "string"}, {"enum", {"jpeg", "png"}}, {"description", "Default jpeg."}}},
-                {"quality", {{"type", "integer"}, {"minimum", 1}, {"maximum", 100}, {"description", "JPEG quality (default 90; 80 when the picture is shrunk by default)."}}},
-                {"w", {{"type", "integer"}, {"minimum", 16}, {"maximum", 3840}, {"description", "Width in pixels (default: the window's, at most 960 without full)."}}},
-                {"h", {{"type", "integer"}, {"minimum", 16}, {"maximum", 2160}, {"description", "Height in pixels (default: the window's, scaled with the width)."}}},
-                {"full", {{"type", "boolean"}, {"description", "Return the window's full size (default false: at most 960 px wide). Ignored with w, h, crop or scale."}}},
-                {"wait_frames", {{"type", "integer"}, {"minimum", 1}, {"maximum", 120}, {"description", "Wait this many frames before capturing (a lua_exec's effect, a spawn)."}}}};
+                {"quality", {{"type", "integer"}, {"minimum", 1}, {"maximum", 100}, {"description", "JPEG quality (default 90; 80 when shrunk by "
+                                                                                                    "default)."}}},
+                {"w", {{"type", "integer"}, {"minimum", 16}, {"maximum", 3840}, {"description", "Width in pixels (default: the window's, at most "
+                                                                                                "960)."}}},
+                {"h", {{"type", "integer"}, {"minimum", 16}, {"maximum", 2160}, {"description", "Height in pixels (default: scaled with the "
+                                                                                                "width)."}}},
+                {"full", {{"type", "boolean"}, {"description", "Full window size, not shrunk (default false). "
+                                                               "Ignored with w, h, crop or scale."}}},
+                {"wait_frames", {{"type", "integer"}, {"minimum", 1}, {"maximum", 120}, {"description", "Frames to wait before capturing."}}}};
     json shot_args = img;
     shot_args["crop"] = {{"type", "object"},
                          {"properties", {{"x", {{"type", "integer"}, {"minimum", 0}}}, {"y", {{"type", "integer"}, {"minimum", 0}}},
                                          {"w", {{"type", "integer"}, {"minimum", 1}}}, {"h", {{"type", "integer"}, {"minimum", 1}}}}},
                          {"required", {"x", "y", "w", "h"}},
                          {"additionalProperties", false},
-                         {"description", "Capture only this rectangle, in pixels of the picture you would get without it (origin top-left; with w/h, of that "
-                                         "w x h render). Outside the picture: invalid_params. Not applied by source engine_jpeg."}};
+                         {"description", "Capture only this rectangle (pixels of the picture you would get; origin "
+                                         "top-left)."}};
     shot_args["scale"] = {{"type", "number"}, {"minimum", 1}, {"maximum", 16},
-                          {"description", "Enlarge the picture by this factor (1-16), always as a PNG: read small HUD elements with crop + scale. Lowered "
-                                          "when the result would pass 4 million pixels (result scale_requested). Not applied by source engine_jpeg."}};
+                          {"description", "Enlarge by this factor (1-16), as a PNG: crop + scale reads HUD elements."}};
     shot_args["scale_filter"] = {{"type", "string"}, {"enum", {"nearest", "smooth"}},
-                                 {"description", "How scale enlarges: nearest (default, each pixel becomes a block) or smooth (bilinear)."}};
+                                 {"description", "nearest (default) or smooth (bilinear)."}};
     shot_args["source"] = {{"type", "string"}, {"enum", {"auto", "render", "engine_jpeg"}},
-                           {"description", "auto (default): the render capture when a map is loaded, the engine's jpeg command otherwise. render: the "
-                                           "engine's render capture (client realm only). engine_jpeg: the engine's own `jpeg` console command, with or "
-                                           "without a map (format, w, h and quality do not apply to it)."}};
+                           {"description", "auto (default): render with a map, else engine_jpeg. engine_jpeg: the "
+                                           "engine's `jpeg` command (no format, w, h, quality)."}};
     mcp::register_tool({"screenshot", "Take a screenshot",
-                        "Client only (unsupported on srcds). Captures what the game shows and returns it as an MCP image (plus {source, format, w, h, screen_w, screen_h, "
-                        "method, bytes}). Size: with none of w, h, crop, scale and full, the picture is shrunk to at most 960 px wide and sent as a JPEG "
-                        "(quality 80); the result says downscaled_from and full: true gives the full size. An image over 8 MB once encoded is never "
-                        "sent: it is retaken as a JPEG at lower quality (size_capped: true) or the call fails with result_too_large. crop {x, y, w, h} captures only that rectangle (result crop); scale 1-16 enlarges the picture as a PNG "
-                        "(scale_filter nearest or smooth; result scale, scaled_from): to read a small HUD element, crop it and scale 8 (not w/h: "
-                        "that renders the view again without the HUD). Two sources, chosen by `source` (auto by default). render: what the local player sees, "
-                        "drawn by the engine; needs a loaded map (client realm); without w/h it is the game window as it is, HUD "
-                        "included (method backbuffer), with w/h the player's view rendered again at that size, without HUD or view "
-                        "model (method render_target); debug_draw primitives are visible; a minimized or frozen game gives timeout "
-                        "after 10 s. engine_jpeg: the engine's own `jpeg` console command, the only way to see the main menu, a VGUI2 "
-                        "dialog (\"Disconnected by the server\") or a loading screen, when there is no client realm. It is the engine's own "
-                        "capture, so it works while other windows cover the game, takes no focus and does not touch the window. The "
-                        "engine writes the picture to garrysmod/screenshots/<name>.jpg and prints the name in its console; the module "
-                        "reads exactly that file and deletes it (and nothing else; result file, file_deleted, and a warning with the "
-                        "path if the file could not be deleted). The image is the game's screen size (the space ui_click coordinates "
-                        "are read on; shrunk to 960 px like the above unless full: true, then pass screenshot_size to ui_click) as a JPEG: format, w, h and quality "
-                        "are not applied (nor crop, scale and scale_filter) and, when given, are listed in `ignored`. A picture the user takes with their own jpeg command "
-                        "in the same instant can be mistaken for it. One capture at a time. Errors: realm_unavailable (source render "
-                        "without a map), unsupported (srcds), client_locked, capture_timeout (no `Wrote` line from the engine within "
-                        "4 s: game minimized or frozen, or the console capture is off), capture_failed (the file named by the engine "
-                        "could not be taken; it is left in place and named). Example: {\"w\": 1280, \"h\": 720, \"format\": \"png\"} with a "
-                        "map, or {\"source\": \"engine_jpeg\"} at the main menu.",
+                        "Client only (unsupported on srcds). Captures what the game shows and returns an MCP image "
+                        "plus {source, format, w, h, method, bytes}. Default: shrunk to at most 960 px wide, JPEG "
+                        "quality 80 (result downscaled_from); `full: true` gives the full window; `wait_frames` "
+                        "waits before capturing (a lua_exec's effect, a spawn). An image over 8 MB once encoded is "
+                        "never sent: retaken at lower quality (size_capped: true) or result_too_large. `crop` {x, y, "
+                        "w, h} captures only that rectangle; `scale` 1-16 enlarges it as a png: to read a small HUD "
+                        "element, crop it and scale 8 (w/h render the view again without the HUD). `source`: auto "
+                        "(default), render (what the local player sees; needs a map and the client realm; debug_draw "
+                        "is visible) or engine_jpeg (the engine's own `jpeg` command: the only way to see the main "
+                        "menu, a VGUI2 dialog or a loading screen; it works while other windows cover the game; the "
+                        "module reads the file the engine wrote and deletes it; format, w, h, quality, crop and "
+                        "scale are not applied and are listed in `ignored`). Errors: realm_unavailable (render "
+                        "without a map), unsupported (srcds), client_locked, capture_timeout (game minimized or "
+                        "frozen), capture_failed (the file could not be taken; it stays and is named). Example: "
+                        "{\"source\": \"engine_jpeg\"} at the main menu.",
                         json{{"properties", shot_args}}, json{{"readOnlyHint", true}}, screenshot_tool});
     json from = img;
     from["pos"] = vec_schema("Camera position, " + std::string(VEC) + ".");
     from["ang"] = vec_schema("Camera angles [pitch, yaw, roll] in degrees.");
     from["fov"] = {{"type", "number"}, {"minimum", 1}, {"maximum", 179}, {"description", "Field of view in degrees (default 90)."}};
     mcp::register_tool({"screenshot_from", "Screenshot from a viewpoint",
-                        "Captures the scene from an arbitrary camera (pos, ang, fov) and returns it as an MCP image; the player does "
-                        "not move. Client only (unsupported on srcds), with a loaded map. Without w/h: a temporary CalcView hook moves the view for 3 "
-                        "frames, the window is captured (shrunk to 960 px wide like screenshot; full: true for the full size), then the hook is removed (result method calcview, camera_restored: true "
-                        "when the player's view is back). With w/h: rendered into an off-screen target of that size (method "
-                        "render_target), the view is not touched. The local player's body is drawn (it is not the camera). "
-                        "debug_draw primitives are visible. Example: {\"pos\": [0, -300, 200], \"ang\": [30, 90, 0], "
-                        "\"w\": 800, \"h\": 600}.",
+                        "Captures the scene from an arbitrary camera (pos, ang, fov) as an MCP image; the player "
+                        "does not move. Client only (unsupported on srcds), with a loaded map. Without w/h a "
+                        "temporary CalcView hook moves the view for 3 frames (shrunk to 960 px like screenshot; "
+                        "full: true for the full size); with w/h it renders off-screen at that size. The local "
+                        "player's body is drawn; debug_draw primitives are visible.",
                         json{{"properties", from}, {"required", {"pos", "ang"}}}, json{{"readOnlyHint", true}}, screenshot_from_tool});
     json prim = {{"type", "object"},
                  {"properties",
                   {{"type", {{"type", "string"}, {"enum", {"line", "arrow", "box", "sphere", "text"}}}},
                    {"from", vec_schema("line / arrow: start point.")},
                    {"to", vec_schema("line / arrow: end point (the arrow head).")},
-                   {"head", {{"type", "number"}, {"minimum", 0}, {"description", "arrow: head length in units (default a quarter of the length, at most 16)."}}},
+                   {"head", {{"type", "number"}, {"minimum", 0}, {"description", "arrow: head length in units (default a quarter "
+                                                                                 "of the length)."}}},
                    {"pos", vec_schema("box: origin of mins/maxs; sphere: center; text: position.")},
                    {"ang", vec_schema("box: rotation [p,y,r] (default 0,0,0).")},
                    {"mins", vec_schema("box: corner relative to pos (default [-8,-8,-8]).")},
@@ -441,13 +428,12 @@ void register_render() {
                  {"required", {"type"}},
                  {"additionalProperties", false}};
     mcp::register_tool({"debug_draw", "Draw debug primitives",
-                        "Client only (unsupported on srcds: it draws in the client realm, a dedicated server has none). Draws 3D lines, arrows (a line with a head at `to`), wireframe boxes, wireframe spheres and text in the game world, in the client realm (a map "
-                        "must be loaded), visible on screen and in screenshot/screenshot_from. They add up across calls and expire "
-                        "after `duration` seconds of game time (0 = until debug_clear or the next map). Nothing changes in the "
-                        "game itself. Result: {added, active, expire_in_s}. Example: {\"primitives\": [{\"type\": \"line\", "
-                        "\"from\": [0, 0, 64], \"to\": [500, 0, 64], \"color\": [0, 255, 0]}, {\"type\": \"sphere\", "
-                        "\"pos\": [500, 0, 64], \"radius\": 16}, {\"type\": \"box\", \"min\": [-32, -32, 0], \"max\": [32, 32, 72]}, "
-                        "{\"type\": \"text\", \"pos\": [0, 0, 100], \"text\": \"spawn\"}], \"duration\": 30}.",
+                        "Client only (unsupported on srcds). Draws 3D lines, arrows, wireframe boxes and spheres, "
+                        "and text in the game world (a map must be loaded), visible on screen and in screenshot / "
+                        "screenshot_from. They add up across calls and expire after `duration` seconds of game time "
+                        "(0 = until debug_clear or the next map). Example: {\"primitives\": [{\"type\": \"line\", "
+                        "\"from\": [0, 0, 64], \"to\": [500, 0, 64]}, {\"type\": \"text\", \"pos\": [0, 0, 100], "
+                        "\"text\": \"spawn\"}], \"duration\": 30}.",
                         json{{"properties", {{"primitives", {{"type", "array"}, {"items", prim}, {"minItems", 1}, {"maxItems", 5000}, {"description", "Shapes to draw (see the example)."}}},
                                              {"duration", {{"type", "number"}, {"minimum", 0}, {"description", "Lifetime in seconds of game time (default 10; 0 = until debug_clear)."}}}}},
                              {"required", {"primitives"}}},
@@ -465,12 +451,11 @@ void register_render() {
 
     // Sound.
     mcp::register_tool({"sound_emit", "Emit a sound",
-                        std::string("Plays a sound once, from a position (global EmitSound) or from an entity (Entity:EmitSound, it "
-                        "follows the entity), on CHAN_AUTO. Pass pos or ent. `name` is a soundscript name or a path under sound/ "
-                        "(e.g. \"ambient/alarms/klaxon1.wav\"); error not_found if neither exists. Server realm by default "
-                        "(networked to the client); realm client plays it only locally. Returns at once: {emitted, pos or ent, "
-                        "level, pitch, volume, dsp}. To see what the engine and the hooks received, run sound_trace meanwhile. "
-                        "Example: {\"name\": \"ambient/alarms/klaxon1.wav\", \"pos\": [0, 0, 64], \"level\": 90}.") + kNeedsMap,
+                        std::string("Plays a sound once, from a position (EmitSound) or from an entity "
+                                    "(Entity:EmitSound, it follows the entity). Pass pos or ent. `name` is a "
+                                    "soundscript name or a path under sound/ (error not_found if neither exists). "
+                                    "Server realm by default (networked); realm client plays it locally. Returns at "
+                                    "once. To see what the engine and the hooks received, run sound_trace meanwhile.") + kNeedsMap,
                         json{{"properties", {{"name", {{"type", "string"}, {"minLength", 1}, {"description", "Soundscript name or path relative to sound/."}}},
                                              {"pos", vec_schema("Where to play it, " + std::string(VEC) + " (or ent).")},
                                              {"ent", {{"type", "integer"}, {"minimum", 0}, {"description", "Entity index to play it from (or pos)."}}},
@@ -483,15 +468,12 @@ void register_render() {
                         json{{"destructiveHint", false}},
                         [](const json &a) { return rt_realm(a, "realm", realms::SERVER, "sound_emit", pass(a, {"name", "pos", "ent", "level", "pitch", "volume", "dsp"})); }});
     mcp::register_tool({"sound_trace", "Trace emitted sounds",
-                        std::string("Records the sounds the game emits through the EntityEmitSound hook during duration_s (or until "
-                        "max_calls), then removes its recorder: game behaviour is unchanged. Waits the whole duration (progress "
-                        "reported; can run as an MCP task). Result: {event, calls: [{t (s since start), sound: {name, "
-                        "original_name, level, pitch, volume, dsp, channel, flags, sound_time, pos, entity}}], recorded, total_calls, "
-                        "capped, duration_s, tracer_removed}. Checked live: realm server sees Entity:EmitSound and sound.Play run on "
-                        "the server; realm client sees the client's Entity:EmitSound and the server's sound.Play; surface.PlaySound "
-                        "(UI sounds) is seen by neither. Also not seen: sounds that a hook running before the recorder suppressed "
-                        "(returned a value). "
-                        "Example: {\"duration_s\": 3, \"realm\": \"server\"}.") + kNeedsMap,
+                        std::string("Records the sounds the game emits through the EntityEmitSound hook during "
+                                    "duration_s (or until max_calls), then removes its recorder (behaviour "
+                                    "unchanged). Waits the whole duration (can run as an MCP task). Result: {event, "
+                                    "calls: [{t, sound: {name, level, pitch, volume, dsp, channel, pos, entity}}], "
+                                    "recorded, total_calls, capped}. Not seen: surface.PlaySound (UI sounds), and "
+                                    "sounds a hook running before the recorder suppressed.") + kNeedsMap,
                         json{{"properties", {{"duration_s", {{"type", "number"}, {"minimum", 0.1}, {"maximum", 600}, {"description", "Recording length in seconds (default 5)."}}},
                                              {"max_calls", {{"type", "integer"}, {"minimum", 1}, {"maximum", 10000}, {"description", "Stop after this many sounds (default 100)."}}},
                                              {"realm", realm_sv}}}},
@@ -500,11 +482,10 @@ void register_render() {
 
     // Performance.
     mcp::register_tool({"perf_snapshot", "Performance snapshot",
-                        "Quick performance numbers of this game process. Result: {frame: {fps, frametime_avg_ms, frametime_max_ms, "
-                        "samples} over the last 256 frames of the main thread, last_tick_age_s (seconds since the last frame: large "
-                        "= frozen), realms: {menu|client|server: {lua_memory_kb, entity_count, frametime, tick_interval, "
-                        "real_frametime (client)}}} for the realms that exist. Note the frame cap (status fps_max: 20 on a light "
-                        "test client). For per-hook costs use perf_hook_cost.",
+                        "Quick performance numbers of this game process. Result: {frame: {fps, frametime_avg_ms, "
+                        "frametime_max_ms} over the last 256 frames, last_tick_age_s (large = frozen), realms: "
+                        "{menu|client|server: {lua_memory_kb, entity_count, frametime}}}. Mind the frame cap (status "
+                        "fps_max: 20 on a light test client). Per-hook costs: perf_hook_cost.",
                         json::object(), json{{"readOnlyHint", true}}, perf_snapshot_tool});
 }
 

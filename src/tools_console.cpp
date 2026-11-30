@@ -565,86 +565,85 @@ void register_console() {
     json RO = {{"readOnlyHint", true}};
     json realm_p = realm_prop("Execution realm (default: menu in client mode, server on srcds).");
     mcp::register_tool({"console_exec", "Run a console command",
-                        "Runs a console command line from a realm (menu: RunConsoleCommand; server: game.ConsoleCommand; client: "
-                        "RunConsoleCommand, with automatic fallback to the engine if the command is blocked from Lua). Like the "
-                        "engine console, ';' and line breaks outside quotes separate commands: 'a 1; b 2' runs a then b "
-                        "(`statements` lists them). Waits a few frames then returns the console lines printed meanwhile "
-                        "(gmod-mcp's own log lines left out; the console is shared, so filter with `regex`). An unknown "
-                        "command or convar is an error (unknown_command), not a silent no-op. For every convar it set or "
-                        "named, `convars` gives the value read back (value, number, and a warning for FCVAR_ARCHIVE "
-                        "convars, which land in the user's config and are shared by every instance). `killserver` on a game "
-                        "that hosts a map first leaves it like `disconnect` (left_game_first: true): run in game it can crash "
-                        "the engine. Example: {\"cmd\": \"sv_gravity 600\"}. convar_set refuses archived convars unless persist: true.",
+                        "Runs a console command line from a realm (menu: RunConsoleCommand; server: "
+                        "game.ConsoleCommand; client: RunConsoleCommand, falling back to the engine if Lua blocks "
+                        "it). ';' and line breaks outside quotes separate commands. Waits a few frames, then returns "
+                        "the console lines printed meanwhile (the console is shared: filter with `regex`). An "
+                        "unknown command is an error (unknown_command). For every convar it set or named, `convars` "
+                        "gives the value read back (value, number, and a warning for FCVAR_ARCHIVE convars: they "
+                        "land in the user's config shared by every instance; convar_set refuses them unless persist: "
+                        "true). `killserver` on a game that hosts a map first leaves it like `disconnect`.",
                         json{{"properties", {{"cmd", {{"type", "string"}, {"minLength", 1}, {"description", "Command line, e.g. 'echo hello' or 'sv_gravity 600'."}}},
                                              {"realm", realm_p},
                                              {"wait_frames", {{"type", "integer"}, {"minimum", 0}, {"maximum", 600}, {"description", "Frames to wait before reading the output (default 5)."}}},
-                                             {"regex", {{"type", "string"}, {"description", "Keep only the output lines matching this (ECMAScript, case-insensitive)."}}},
-                                             {"connect_timeout_s", {{"type", "number"}, {"minimum", 1}, {"maximum", 300}, {"description", "For `connect`: how long to wait for the outcome, reported in connect_result (default 20)."}}}}},
+                                             {"regex", {{"type", "string"}, {"description", "Keep only output lines matching this regex "
+                                                                                            "(case-insensitive)."}}},
+                                             {"connect_timeout_s", {{"type", "number"}, {"minimum", 1}, {"maximum", 300}, {"description", "For `connect`: seconds to wait for the outcome "
+                                                                                                                                          "(default 20)."}}}}},
                              {"required", {"cmd"}}},
                         json{{"destructiveHint", true}}, console_exec_tool});
     mcp::register_tool({"console_wait", "Wait for console lines",
-                        "Blocks until `count` console lines matching `regex` are printed (from `cursor`, default: now), e.g. "
-                        "the end line of a test batch: {regex: \"^BATCH DONE\", count: 4, timeout_s: 900}. Returns the "
-                        "matching lines and next_cursor (just after the last one used: pass it to the next wait so nothing "
-                        "printed in between is missed). Reports progress; error timeout (with the lines found so far). "
-                        "Lines come from every realm and the engine (print, Msg, engine messages). Can run as an MCP task.",
+                        "Blocks until `count` console lines matching `regex` are printed (from `cursor`, default: "
+                        "now), e.g. the end line of a test batch: {regex: \"^BATCH DONE\", count: 4, timeout_s: "
+                        "900}. Returns the matching lines and next_cursor (pass it to the next wait so nothing in "
+                        "between is missed). Lines come from every realm and the engine. Error timeout (with the "
+                        "lines found so far). Can run as an MCP task.",
                         json{{"properties", {{"regex", {{"type", "string"}, {"minLength", 1}, {"description", "ECMAScript, case-insensitive."}}},
                                              {"count", {{"type", "integer"}, {"minimum", 1}, {"maximum", 10000}, {"description", "Lines to wait for (default 1)."}}},
-                                             {"cursor", {{"type", "integer"}, {"minimum", 0}, {"description", "Start from this console cursor (from console_read, console_exec or an earlier wait). Default: now."}}},
+                                             {"cursor", {{"type", "integer"}, {"minimum", 0}, {"description", "Console cursor (from console_read, console_exec "
+                                                                                                              "or an earlier wait). Default: now."}}},
                                              {"timeout_s", {{"type", "number"}, {"minimum", 0}, {"maximum", 3600}, {"description", "Default 30."}}}}},
                              {"required", {"regex"}}},
                         RO, console_wait_tool});
     mcp::set_task_support("console_wait", "optional");
     mcp::register_tool({"console_read", "Read the console",
-                        "Reads this game's console output: everything printed by the engine and by Lua in every realm (print, Msg, "
-                        "MsgN, MsgC, errors), one entry per line, kept in a ring buffer (20000 lines by default, see "
-                        "console_buffer) that survives map changes. Without `cursor`: the last `limit` lines (matching `regex`). "
-                        "With cursor: the lines from that point on; pass next_cursor to the next call to read only new lines. "
-                        "Result: {lines: [{seq, t (s since module start), level: message|warning|assert|error|log, text}], "
-                        "next_cursor, lost (lines dropped before you read them), oldest, capture (spew, logging, condebug or none: "
-                        "none = nothing is captured)}. To block until a line appears, use console_wait. Example: "
-                        "{\"regex\": \"^\\\\[ERROR\\\\]\", \"limit\": 50}.",
+                        "Reads this game's console output: everything the engine and Lua print in every realm, one "
+                        "entry per line, in a ring buffer (20000 lines by default, see console_buffer) that survives "
+                        "map changes. Without `cursor`: the last `limit` lines (matching `regex`). With cursor: the "
+                        "lines from there on; pass next_cursor to the next call to read only new lines. Result: "
+                        "{lines: [{seq, t, level, text}], next_cursor, lost (lines dropped before you read them), "
+                        "capture}. To block until a line appears, use console_wait.",
                         json{{"properties", {{"cursor", {{"type", "integer"}, {"minimum", 0}, {"description", "Cursor (previous next_cursor)."}}},
                                              {"regex", {{"type", "string"}, {"description", "Optional filter."}}},
                                              {"limit", {{"type", "integer"}, {"minimum", 1}, {"maximum", 10000}, {"description", "Default 200."}}}}}},
                         RO, console_read_tool});
     mcp::register_tool({"console_buffer", "Console buffer capacity",
-                        "Reads or sets how many console lines this game keeps for console_read, console_wait and console_exec (default "
-                        "20000; lowering it drops the oldest lines at once). Without `capacity`: just reads it. Result: {capacity, "
-                        "cursor (the current console position)}.",
-                        json{{"properties", {{"capacity", {{"type", "integer"}, {"minimum", 16}, {"maximum", 1000000}, {"description", "Number of console lines to keep (16 to 1000000; default 20000). A smaller value drops the oldest lines at once. Omit to just read it."}}}}}},
+                        "Reads or sets how many console lines this game keeps for console_read, console_wait and "
+                        "console_exec (default 20000; lowering it drops the oldest lines at once). Without "
+                        "`capacity`: just reads. Result: {capacity, cursor}.",
+                        json{{"properties", {{"capacity", {{"type", "integer"}, {"minimum", 16}, {"maximum", 1000000}, {"description", "Console lines to keep (16 to 1000000; default "
+                                                                                                                                       "20000). Omit to just read."}}}}}},
                         json{{"idempotentHint", true}, {"destructiveHint", false}}, [](const json &a) {
                             if (a.contains("capacity")) console::set_capacity(a["capacity"].get<size_t>());
                             return ok(json{{"capacity", console::capacity()}, {"cursor", console::cursor_now()}});
                         }});
     mcp::register_tool({"errors_since", "Read Lua errors",
-                        "Lua errors of every realm of this game, as the game reports them (client mode: the menu's OnLuaError hook; "
-                        "srcds: parsed from the console). Cursor: 0 = from the oldest kept error; pass next_cursor to read only new ones "
-                        "(the results of lua_exec, lua_job, tests_run, map_load... already carry new_errors with such a cursor). "
-                        "The last 2000 are kept and survive map loads: each error carries map_load (grows with every map load) and map; "
-                        "since_map_load: true keeps only the current map's errors. Grouped by default, because a shared game or a stuck loop "
-                        "repeats the same error thousands of times: {groups: [{message, source, count, first_seq, first_time, last_seq, last_time, "
-                        "realms, map, stack, hook?, addon}], groups_total, groups_omitted?, errors_omitted?, hint?, next_cursor, lost, map_load, map, "
-                        "warnings?}, most frequent first, 20 groups unless limit says more. group_by: \"none\" gives the raw list {errors: [{seq, "
-                        "realm, message, stack: [{file, line, function}], addon, addon_id, time, map_load, map, hook?}], ...}. "
-                        "source / exclude_source keep or drop the errors raised under a file prefix (e.g. \"lua/my_addon/client/\"), "
-                        "pattern / exclude_pattern a regex on the message. warnings: errors_dropped (lost > 0: the oldest errors were dropped "
-                        "before you read them), repeated_errors (raw list mostly one message). hook: the hook lua_exec / lua_job's guard removed "
-                        "or watched. Example: {\"cursor\": 0, \"since_map_load\": true, \"source\": \"lua/my_addon/\"}.",
+                        "Lua errors of every realm of this game (client mode: the menu's OnLuaError hook; srcds: "
+                        "parsed from the console); the last 2000 are kept and survive map loads. Cursor: 0 = from "
+                        "the oldest; pass next_cursor to read only new ones (lua_exec, lua_job, tests_run, "
+                        "map_load... already carry new_errors with such a cursor). Grouped by default (a stuck loop "
+                        "repeats one error thousands of times): {groups: [{message, source, count, first_time, "
+                        "last_time, stack}], groups_total, next_cursor, lost}, most frequent first, 20 groups unless "
+                        "`limit`. group_by: \"none\" gives the raw list {errors: [{seq, realm, message, stack, "
+                        "addon, time, map}], ...}. Filters: since_map_load, source / exclude_source (a file prefix "
+                        "such as \"lua/my_addon/client/\"), pattern / exclude_pattern (a regex on the message).\n"
+                        "Details: guide, Tool details, errors_since.",
                         json{{"properties", {{"cursor", {{"type", "integer"}, {"minimum", 0}, {"description", "Start here (default 0 = the oldest kept error)."}}},
-                                             {"limit", {{"type", "integer"}, {"minimum", 1}, {"maximum", 2000}, {"description", "Max groups returned (default 20), or errors with group_by \"none\" (default 100)."}}},
+                                             {"limit", {{"type", "integer"}, {"minimum", 1}, {"maximum", 2000}, {"description", "Max groups (default 20), or errors with "
+                                                                                                                                "group_by \"none\" (default 100)."}}},
                                              {"realm", realm_prop("Optional realm filter.")},
                                              {"since_map_load", {{"type", "boolean"}, {"description", "Only errors of the current map load (default false)."}}},
                                              {"source", {{"type", "string"}, {"maxLength", 260},
-                                                         {"description", "Keep only errors raised under this prefix: the file:line the message starts with (else the first stack frame), "
-                                                                         "e.g. \"lua/my_addon/client/\" or \"lua/my_addon/hud.lua:59\". Case-insensitive; backslashes read as slashes."}}},
-                                             {"exclude_source", {{"type", "string"}, {"maxLength", 260}, {"description", "Drop the errors raised under this prefix (same form as source)."}}},
-                                             {"pattern", {{"type", "string"}, {"maxLength", 500}, {"description", "Keep only errors whose message matches this regular expression (case-insensitive, ECMAScript, searched in the first 4000 characters of the message)."}}},
-                                             {"exclude_pattern", {{"type", "string"}, {"maxLength", 500}, {"description", "Drop the errors whose message matches this regular expression."}}},
+                                                         {"description", "Keep only errors raised under this file prefix, "
+                                                                         "e.g. \"lua/my_addon/client/\" "
+                                                                         "(case-insensitive)."}}},
+                                             {"exclude_source", {{"type", "string"}, {"maxLength", 260}, {"description", "Drop errors raised under this prefix."}}},
+                                             {"pattern", {{"type", "string"}, {"maxLength", 500}, {"description", "Keep only errors whose message matches this "
+                                                                                                                  "regex (case-insensitive)."}}},
+                                             {"exclude_pattern", {{"type", "string"}, {"maxLength", 500}, {"description", "Drop errors whose message matches this regex."}}},
                                              {"group_by", {{"type", "string"}, {"enum", json::array({"message", "none"})},
-                                                           {"description", "\"message\" (default): one entry per distinct message and source, most frequent first (limit caps the groups, default 20; "
-                                                                           "groups_total, groups_omitted and errors_omitted count the rest), next_cursor covers every error read. "
-                                                                           "\"none\": the raw list of errors."}}}}}},
+                                                           {"description", "\"message\" (default): one entry per distinct "
+                                                                           "message and source. \"none\": the raw list."}}}}}},
                         RO, errors_since_tool});
     mcp::register_tool({"errors_clear", "Clear errors", "Forgets the errors kept so far (errors_since then starts empty); cursors keep growing, so an old cursor stays "
                         "valid. Result: {cleared, next_cursor}.", json::object(),
@@ -654,35 +653,36 @@ void register_console() {
                             return ok(json{{"cleared", true}, {"next_cursor", console::errors_cursor()}});
                         }});
     mcp::register_tool({"convar_get", "Read a convar",
-                        "Value (string as the engine stores it), number (the value as a number when it is one: compare this, since the "
-                        "same value can read \"0.0\" or \"0.000000\"), default, help text, flags (raw and decoded as flag_names), "
-                        "min/max of a convar, and archived: true when changing it is saved into cfg/config.cfg (shared with the user's game "
-                        "and every instance); archived_from says flags or config.cfg, in_config_cfg whether config.cfg lists it (test "
-                        "clients only). Do not use ConVar:IsFlagSet(FCVAR_ARCHIVE) from Lua for this: it can be false for an archived "
-                        "convar (CreateClientConVar with save). A convar created this session and not saved yet shows archived: false. "
-                        "FCVAR_PROTECTED convars have their value masked.",
-                        json{{"properties", {{"name", {{"type", "string"}, {"minLength", 1}, {"description", "Exact convar name, e.g. 'sv_gravity'. Error not_found if it does not exist."}}}, {"realm", realm_p}}}, {"required", {"name"}}},
+                        "Reads a convar: value (string), number (compare this: the same value can read \"0.0\" or "
+                        "\"0.000000\"), default, help, flags, min/max, and archived: true when changing it is saved "
+                        "into cfg/config.cfg (shared with the user's game and every instance; archived_from says "
+                        "flags or config.cfg). Do not use ConVar:IsFlagSet(FCVAR_ARCHIVE) from Lua for this: it can "
+                        "be false for an archived convar (CreateClientConVar with save). A convar created this "
+                        "session and not saved yet shows archived: false. FCVAR_PROTECTED convars have their value "
+                        "masked.",
+                        json{{"properties", {{"name", {{"type", "string"}, {"minLength", 1}, {"description", "Exact convar name, e.g. 'sv_gravity' (not_found "
+                                                                                                             "if unknown)."}}}, {"realm", realm_p}}}, {"required", {"name"}}},
                         RO, [](const json &a) { return rt_realm(a, "realm", default_realm(), "convar_get", json{{"name", a["name"]}}); }});
     mcp::register_tool({"convar_set", "Set a convar",
-                        "Sets a convar from a realm (RunConsoleCommand; server realm: game.ConsoleCommand), waits 3 frames and reads "
-                        "it back. When the value did not take from Lua (some convars, e.g. volume_sfx, ignore Lua) it retries "
-                        "through the engine console (client mode). Convars with FCVAR_ARCHIVE are saved into the user's "
-                        "cfg/config.cfg when the game quits and are shared by every game of this folder: they are refused unless "
-                        "persist: true (your MCP client may then ask the user). Result: the convar as convar_get reads it, plus "
-                        "previous and via (lua or engine). Errors: not_found, protected (FCVAR_PROTECTED), archived, set_refused "
-                        "(cheat without sv_cheats, wrong realm, blocked command). Example: {\"name\": \"sv_gravity\", \"value\": "
-                        "300, \"realm\": \"server\"}.",
-                        json{{"properties", {{"name", {{"type", "string"}, {"minLength", 1}, {"description", "Exact convar name, e.g. 'sv_gravity'. Error not_found if it does not exist."}}},
+                        "Sets a convar from a realm (RunConsoleCommand; server: game.ConsoleCommand), waits 3 frames "
+                        "and reads it back; when Lua cannot set it (volume_sfx...) it retries through the engine "
+                        "console. FCVAR_ARCHIVE convars are saved into the user's cfg/config.cfg when the game quits "
+                        "and shared by every game of this folder: refused unless persist: true. Result: the convar "
+                        "as convar_get reads it, plus previous and via. Errors: not_found, protected, archived, "
+                        "set_refused (cheat without sv_cheats, wrong realm, blocked command).",
+                        json{{"properties", {{"name", {{"type", "string"}, {"minLength", 1}, {"description", "Exact convar name, e.g. 'sv_gravity' (not_found "
+                                                                                                             "if unknown)."}}},
                                              {"value", {{"type", {"string", "number", "boolean"}}, {"description", "New value."}}},
                                              {"realm", realm_p},
-                                             {"persist", {{"type", "boolean"}, {"description", "Allow changing an FCVAR_ARCHIVE convar (persisted in config.cfg). Default false."}}}}},
+                                             {"persist", {{"type", "boolean"}, {"description", "Allow changing an FCVAR_ARCHIVE convar (saved "
+                                                                                               "in config.cfg). Default false."}}}}},
                              {"required", {"name", "value"}}},
                         json{{"destructiveHint", false}, {"idempotentHint", true}}, convar_set_tool});
     mcp::register_tool({"concommand_list", "List commands",
-                        "Lists console commands. Always: the Lua commands of `realm` (concommand.Add, name matches `filter` as a "
-                        "case-insensitive substring). With a filter and engine: true (default): also the engine's commands and "
-                        "convars whose name or help text matches, parsed from the console command `find <filter>`. Result: "
-                        "{lua_commands, realm, engine_commands?, engine_convars?}. Example: {\"filter\": \"sv_\"}.",
+                        "Lists console commands: the Lua commands of `realm` (concommand.Add, name matching "
+                        "`filter`, a case-insensitive substring) and, with a filter and engine: true (default), the "
+                        "engine's commands and convars whose name or help matches. Result: {lua_commands, realm, "
+                        "engine_commands?, engine_convars?}.",
                         json{{"properties", {{"filter", {{"type", "string"}, {"description", "Case-insensitive substring of the name."}}},
                                              {"realm", realm_p},
                                              {"engine", {{"type", "boolean"}, {"description", "Include engine commands (default true, requires a filter)."}}}}}},

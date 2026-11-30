@@ -299,39 +299,39 @@ json ui_key_tool(const json &a) {
 
 void register_ui() {
     const std::string common =
-        " Windows game client only (unsupported on srcds). Refusals, each its own error code: unsupported; not_a_test_client (the game "
-        "was not started by instances_launch: pass allow_user_game: true to post into the user's own game); client_locked (connected to "
-        "a server that is not on this machine); loading (a map is loading: events_wait map_loaded); window_unavailable (window "
-        "minimized or not found); cursor_hidden (the mouse is captured by the game view: no menu, dialog or popup is open; open one "
-        "first, e.g. console_exec gameui_activate); out_of_bounds (ui_click only: the point is outside the image or window). The "
-        "input is posted to the game's own window (PostMessage): the user's real cursor does not move and no window takes the focus.";
-    json wait_frames = {{"type", "integer"}, {"minimum", 0}, {"maximum", 600}, {"description", "Frames to wait after the last message so the UI reacts (default 5; a light test client runs at 20 fps)."}};
-    json shot_after = {{"type", "boolean"}, {"description", "Also return a screenshot after the wait (full size, like `screenshot {full: true}`: the render capture with a map loaded, the engine's own jpeg command at the main menu, in a dialog or on a loading screen)."}};
-    json allow = {{"type", "boolean"}, {"description", "Post into a game that instances_launch did not start (the user's own). Default false."}};
+        " Windows game client only (unsupported on srcds). Errors: unsupported, not_a_test_client (not started by "
+        "instances_launch: allow_user_game: true), client_locked, loading (events_wait map_loaded), "
+        "window_unavailable (minimized), cursor_hidden (no menu, dialog or popup is open: open one, e.g. "
+        "console_exec gameui_activate), out_of_bounds (ui_click: point outside the image or window). Input is posted "
+        "to the game's window (PostMessage): the user's cursor does not move and no window takes the focus.";
+    json wait_frames = {{"type", "integer"}, {"minimum", 0}, {"maximum", 600}, {"description", "Frames to wait after the last message (default "
+                                                                                               "5; 20 fps clients)."}};
+    json shot_after = {{"type", "boolean"}, {"description", "Also return a full-size screenshot after the wait (the "
+                                                            "engine's jpeg command at the main menu)."}};
+    json allow = {{"type", "boolean"}, {"description", "Post into a game instances_launch did not start (the user's "
+                                                       "own)."}};
 
     mcp::register_tool(
         {"ui_click", "Click in the game UI",
-         "Clicks (or scrolls the wheel) at a point of the game window: use it for what has no console command, the buttons of VGUI2 "
-         "dialogs (\"Disconnected by the server\" > Close), Derma panels and the menu's HTML. Take the coordinates from a `screenshot` "
-         "(coords \"screenshot\", the default: pixels of that image, origin top-left; if the image you read has another size than the "
-         "game window's, e.g. a default screenshot (shrunk to 960 px) or one with w/h, pass screenshot_size [w, h] and the point is scaled) or give coords \"window\" "
-         "(pixels of the window's client area, title bar excluded). DPI scaling is handled: the result says the window size, DPI and "
-         "the scale applied. Posts WM_MOUSEMOVE, then the button down and up (double: down, up, double-click, up) one frame apart, or "
-         "WM_MOUSEMOVE and one WM_MOUSEWHEEL (wheel: notches, positive = up). Result: {sent: [messages], at: {x, y} (client pixels), "
-         "coords, button | wheel, scale?, frames_waited, window: {client_w, client_h, dpi, dpi_awareness, class}, screen: {w, h}, "
-         "cursor_via (game_ui | vgui), screenshot?, screenshot_error?} plus the image with screenshot_after (the engine's jpeg capture when there is no client realm). The cursor is visible when "
-         "the game menu (main menu, ESC menu, a dialog on it) is up, gui.IsGameUIVisible(), or a Derma popup, the context or spawn "
-         "menu has it, vgui.CursorVisible() in the client realm." + common +
+         "Clicks (or scrolls the wheel) at a point of the game window: for what has no console command (VGUI2 "
+         "dialogs such as \"Disconnected by the server\" > Close, Derma panels, the menu's HTML). Coordinates come "
+         "from a `screenshot` (coords \"screenshot\", the default: pixels of that image; if your image is not the "
+         "window's size, e.g. a default screenshot shrunk to 960 px or one with w/h, pass screenshot_size [w, h]) or "
+         "coords \"window\" (client-area pixels). Result: {sent, at, coords, frames_waited, window, screen, "
+         "cursor_via, screenshot?}; screenshot_after adds the image." + common +
          " Example: {\"x\": 640, \"y\": 400, \"screenshot_after\": true}.",
          json{{"properties",
                {{"x", {{"type", "number"}, {"description", "Pixel column (see coords)."}}},
                 {"y", {{"type", "number"}, {"description", "Pixel row (see coords)."}}},
                 {"button", {{"type", "string"}, {"enum", {"left", "right", "middle"}}, {"description", "Default left. Not with wheel."}}},
-                {"double", {{"type", "boolean"}, {"description", "Double click (down, up, double-click, up). Not with wheel."}}},
-                {"wheel", {{"type", "integer"}, {"minimum", -100}, {"maximum", 100}, {"description", "Scroll this many notches instead of clicking (positive = up, negative = down; not 0)."}}},
-                {"coords", {{"type", "string"}, {"enum", {"screenshot", "window"}}, {"description", "Space of x and y: \"screenshot\" (default) or \"window\" (client-area pixels)."}}},
+                {"double", {{"type", "boolean"}, {"description", "Double click. Not with wheel."}}},
+                {"wheel", {{"type", "integer"}, {"minimum", -100}, {"maximum", 100}, {"description", "Scroll this many notches (positive = up, not 0) "
+                                                                                                     "instead of clicking."}}},
+                {"coords", {{"type", "string"}, {"enum", {"screenshot", "window"}}, {"description", "Space of x and y: \"screenshot\" (default) or "
+                                                                                                    "\"window\"."}}},
                 {"screenshot_size", {{"type", "array"}, {"items", {{"type", "integer"}, {"minimum", 1}}}, {"minItems", 2}, {"maxItems", 2},
-                                     {"description", "[w, h] of the image x and y were read on, when it is not the game window's size (a screenshot with w/h)."}}},
+                                     {"description", "[w, h] of the image x and y were read on, when not the "
+                                                     "window's size."}}},
                 {"wait_frames", wait_frames},
                 {"screenshot_after", shot_after},
                 {"allow_user_game", allow}}},
@@ -341,22 +341,22 @@ void register_ui() {
 
     mcp::register_tool(
         {"ui_key", "Press a key or type text in the game UI",
-         "Presses a key and/or types text into the focused part of the game UI (a text entry of a dialog, a Derma TextEntry, an HTML "
-         "input): key is a named key (enter, escape, tab, backspace, space, up, down, left, right, home, end, pageup, pagedown, "
-         "insert, delete, f1..f12, a letter, a digit or space: those type the character, as WM_CHAR like `text`, they are not pressed as keys), text is typed character by character as WM_CHAR "
-         "(up to 256 characters; no control characters: use key). The engine narrows every typed character through the machine's ANSI code page with best-fit "
-         "(live, CP1252: accents of western Europe arrive, l-stroke becomes l, Greek a, Cyrillic and CJK ?): a text with such a character is refused "
-         "with text_not_representable (before anything is typed; details: code_page, characters) unless allow_lossy: true. For those, set the text from Lua with "
-         "lua_exec in the realm that owns the panel (menu for the main menu's dialogs, client for Derma in game): entry:SetText(\"...\") on a "
-         "DTextEntry (DTextEntry:SetValue does nothing while the entry has the keyboard focus, which a ui_click gives it; entry:OnValueChange(text) "
-         "afterwards if the page listens to it). With both, the text is typed first, then the key is "
-         "pressed (text \"hello\" + key enter). Click the field first with ui_click. Result: {sent: [messages], key?, text_units?, "
-         "lossy_characters? and ansi_code_page? (allow_lossy), frames_waited, window, screen, cursor_via, screenshot?}." + common +
+         "Presses a key and/or types text into the focused part of the game UI (a dialog's text entry, a Derma "
+         "TextEntry, an HTML input). key: a named key (enter, escape, tab, backspace, space, arrows, home, end, "
+         "pageup, pagedown, insert, delete, f1..f12) or a letter / digit (typed as a character, like `text`). text: "
+         "typed character by character (up to 256, no control characters: use key); with both, the text goes first, "
+         "then the key. Click the field first with ui_click. The engine narrows characters through the machine's "
+         "ANSI code page (western accents arrive, others become ?): such a text is refused with "
+         "text_not_representable unless allow_lossy: true; to set it exactly use lua_exec in the realm that owns the "
+         "panel: entry:SetText(\"...\") on a DTextEntry. Result: {sent, key?, text_units?, frames_waited, window, "
+         "screen, screenshot?}." + common +
          " Example: {\"text\": \"my name\", \"key\": \"enter\"}.",
          json{{"properties",
-               {{"key", {{"type", "string"}, {"description", "Named key to press (enter, escape, tab, backspace, up, f1...)."}}},
-                {"text", {{"type", "string"}, {"description", "Text to type (UTF-8, 256 characters at most). Only characters of the machine's ANSI code page arrive unchanged (accents of western Europe on CP1252); see text_not_representable."}}},
-                {"allow_lossy", {{"type", "boolean"}, {"description", "Type the text even if the engine will alter some characters (l-stroke becomes l, Greek a, Cyrillic and CJK ?). Default false: the call is refused with text_not_representable."}}},
+               {{"key", {{"type", "string"}, {"description", "Named key to press (enter, escape, tab, up, f1...)."}}},
+                {"text", {{"type", "string"}, {"description", "Text to type (UTF-8, at most 256 characters; ANSI "
+                                                              "code page only: see text_not_representable)."}}},
+                {"allow_lossy", {{"type", "boolean"}, {"description", "Type the text even if the engine alters some "
+                                                                      "characters."}}},
                 {"wait_frames", wait_frames},
                 {"screenshot_after", shot_after},
                 {"allow_user_game", allow}}}},
