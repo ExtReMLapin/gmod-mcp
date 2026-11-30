@@ -601,8 +601,14 @@ Frames: one call runs every file in the same frame on the main thread. `Entity:R
 frame, so a file still sees what the previous file removed: use `frames_between_files`. Calls sent together are queued and run
 one after the other; Lua globals, entities and convars stay between calls.
 
-Filters and size: `case` runs the cases whose name contains the text; `only_failures` lists fail/error cases only (each file keeps its
-totals); `fields: ["totals", "ok"]` returns the verdict alone; `realm: "both"` runs the files in the server, then the client.
+Answer size: the default answer is compact. It has `totals`, `ok`, `files_ok` (how many files were fully green) and, in `files`, only the
+files with a fail, an error, a skip or a setup/afterAll error, each with its `totals` and only its non-green cases and their messages. A green
+run is `{files: [], files_ok: 68, ok: true}`. `detail: "all"` lists every file and every case (the old answer; `only_failures: false` is the
+same). `fields: ["totals", "ok"]` returns the verdict alone and combines with both; `output` only changes what a case printed.
+
+Files: `path` is a file, a glob (`tests/*.lua`, `tests/**/*.lua`) or an array of them (`["a/sh_x.lua", "b/*.lua"]`, each file runs once);
+`exclude` is an array of globs to leave out (`cl_slow*.lua` matches a file name, `old/**` the end of a path); `excluded` in the answer says
+how many files it removed. `case` runs the cases whose name contains the text; `realm: "both"` runs the files in the server, then the client.
 )";
 }
 

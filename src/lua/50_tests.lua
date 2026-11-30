@@ -175,7 +175,14 @@ local function run_all(args)
 	local budget = args.budget or 10
 	if budget <= 0 then budget = nil end
 	local needle = type(args.case) == "string" and args.case ~= "" and string.lower(args.case) or nil
-	local opts = { output = args.output or "failures", only_failures = args.only_failures == true }
+	-- Issue #37: the default answer is compact (only the files with something to read, only their non-green cases, files_ok for the
+	-- rest). `detail` "all" (or the older only_failures = false) gives every file and every case; `detail` wins over only_failures.
+	local compact
+	if args.detail == "all" then compact = false
+	elseif args.detail == "compact" then compact = true
+	else compact = args.only_failures ~= false end
+	local opts = { output = args.output or "failures", compact = compact }
+	local files_ok = 0
 	for _, f in ipairs(args.files or {}) do
 		local fr = { file = f.name, cases = J.array({}) }
 		local counts = { pass = 0, fail = 0, error = 0, skip = 0 }
@@ -230,7 +237,7 @@ local function run_all(args)
 					end
 					totals[r.status] = totals[r.status] + 1
 					counts[r.status] = counts[r.status] + 1
-					if not opts.only_failures or r.status == "fail" or r.status == "error" then fr.cases[#fr.cases + 1] = r end
+					if not opts.compact or r.status ~= "pass" then fr.cases[#fr.cases + 1] = r end
 				end
 				if group.afterAll and setup_ok and #selected > 0 then
 					marks = {}
@@ -241,9 +248,13 @@ local function run_all(args)
 			end
 		end
 		fr.totals = counts
-		results[#results + 1] = fr
+		if opts.compact and not (fr.error or fr.setup_error or fr.afterAll_error or counts.fail > 0 or counts.error > 0 or counts.skip > 0) then
+			files_ok = files_ok + 1
+		else
+			results[#results + 1] = fr
+		end
 	end
-	return { files = results, totals = totals, ok = totals.fail == 0 and totals.error == 0 }
+	return { files = results, files_ok = opts.compact and files_ok or nil, totals = totals, ok = totals.fail == 0 and totals.error == 0 }
 end
 
 -- `expect` (a global of the test files) is only ours during the run: put the previous one back and forget the marks even when

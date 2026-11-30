@@ -446,7 +446,7 @@ static void test_frictions_small() {
         return t ? call_shape::of(tool, t->input_schema) : std::string("<no tool>");
     };
     // Optional arguments: realm, code, path, name, timeout_s first when present, then alphabetical; at most 8, then `...`.
-    CHECK(shape("tests_run") == "tests_run(path, realm?, timeout_s?, budget?, case?, fields?, frames_between_files?, only_failures?, output?)");
+    CHECK(shape("tests_run") == "tests_run(path, realm?, timeout_s?, budget?, case?, detail?, exclude?, fields?, frames_between_files?, ...)");
     CHECK(shape("wiki_page") == "wiki_page(name, format?, refresh?)");
     CHECK(shape("hook_list") == "hook_list(realm?, name?, added_by?, event?)");
     CHECK(shape("status").rfind("status(", 0) == 0 && shape("status").find("instance") == std::string::npos);
@@ -4076,6 +4076,46 @@ int main(int argc, char **argv) {
         err.clear();
         found = tools::resolve_test_files("pbatests/*.nothing", err);
         CHECK(found.empty() && err.find("no file matches") != std::string::npos);
+        // Issue #36: `path` as an array of paths and globs, and `exclude`.
+        {
+            size_t ex = 99;
+            std::string e2;
+            found = tools::resolve_test_paths(json::array({"pbatests/a_spec.lua", "pbatests/sub/*.lua"}), json(), ex, e2);
+            CHECK(found.size() == 2 && ex == 0 && same(found[0], root / "addons/pba/lua/pbatests/a_spec.lua") && same(found[1], root / "addons/pba/lua/pbatests/sub/c_spec.lua"));
+            found = tools::resolve_test_paths(json::array({"pbatests/*_spec.lua", "pbatests/a_spec.lua"}), json(), ex, e2);
+            CHECK(found.size() == 2);  // a file named twice runs once
+            found = tools::resolve_test_paths(json("pbatests/*_spec.lua"), json(), ex, e2);  // a string still works
+            CHECK(found.size() == 2);
+            found = tools::resolve_test_paths(json("pbatests/**/*_spec.lua"), json::array({"b_*.lua"}), ex, e2);  // a name pattern
+            CHECK(found.size() == 2 && ex == 1);
+            found = tools::resolve_test_paths(json("pbatests/**/*_spec.lua"), json::array({"sub/*.lua", "a_spec.lua"}), ex, e2);  // a folder, a file
+            CHECK(found.size() == 1 && ex == 2 && same(found[0], root / "addons/pba/lua/pbatests/b_spec.lua"));
+            found = tools::resolve_test_paths(json("pbatests/**/*_spec.lua"), json::array({"**/sub/**"}), ex, e2);
+            CHECK(found.size() == 2 && ex == 1);
+            found = tools::resolve_test_paths(json("pbatests/**/*_spec.lua"), json::array({"nothing_like_this*.lua"}), ex, e2);
+            CHECK(found.size() == 3 && ex == 0);
+            e2.clear();
+            found = tools::resolve_test_paths(json("pbatests/*_spec.lua"), json::array({"*.lua"}), ex, e2);
+            CHECK(found.empty() && e2.find("excluded") != std::string::npos);
+            e2.clear();
+            found = tools::resolve_test_paths(json::array({"pbatests/a_spec.lua", "nope/missing.lua"}), json(), ex, e2);
+            CHECK(found.empty() && e2.find("nope/missing.lua") != std::string::npos);  // the array names the path that failed
+            e2.clear();
+            found = tools::resolve_test_paths(json::array(), json(), ex, e2);
+            CHECK(found.empty() && !e2.empty());
+            // Through the tool: the schema takes an array and `exclude`; the missing path is named.
+            json na = mcp::call_tool("tests_run", json{{"path", json::array({"nope/missing.lua", "t.lua"})}, {"exclude", json::array({"x*.lua"})}});
+            CHECK(na.value("isError", false) && na["structuredContent"]["error"]["code"] == "not_found" &&
+                  na["structuredContent"]["error"]["message"].get<std::string>().find("nope/missing.lua") != std::string::npos);
+            json bp = mcp::call_tool("tests_run", json{{"path", 5}});
+            CHECK(bp.value("isError", false) && bp["structuredContent"]["error"]["code"] == "invalid_params");
+            json be = mcp::call_tool("tests_run", json{{"path", "t.lua"}, {"exclude", "x*.lua"}});  // exclude is an array
+            CHECK(be.value("isError", false) && be["structuredContent"]["error"]["code"] == "invalid_params");
+            json bd = mcp::call_tool("tests_run", json{{"path", "t.lua"}, {"detail", "everything"}});
+            CHECK(bd.value("isError", false) && bd["structuredContent"]["error"]["code"] == "invalid_params");
+            json okd = mcp::call_tool("tests_run", json{{"path", "t.lua"}, {"realm", "both"}, {"detail", "all"}});
+            CHECK(!okd["structuredContent"]["error"]["code"].is_null() && okd["structuredContent"]["error"]["code"] != "invalid_params");
+        }
         // The same through the tool: not_found, with the hint (no game involved).
         json nf = mcp::call_tool("tests_run", json{{"path", "nope/missing.lua"}});
         CHECK(nf.value("isError", false) && nf["structuredContent"]["error"]["code"] == "not_found" &&
@@ -4093,6 +4133,12 @@ int main(int argc, char **argv) {
         json m = tools::merge_test_runs({r1, r2, r3});
         CHECK(m["files"].size() == 4 && m["totals"] == (json{{"pass", 7}, {"fail", 1}, {"error", 1}, {"skip", 3}}) && m["ok"] == false);
         CHECK(tools::merge_test_runs({r3, r3})["ok"] == true && tools::merge_test_runs({})["totals"]["pass"] == 0);
+        // Issue #37: the count of green files (compact answer) is added up too, and absent when no run has it.
+        json c1{{"files", json::array()}, {"files_ok", 3}, {"totals", {{"pass", 3}, {"fail", 0}, {"error", 0}, {"skip", 0}}}, {"ok", true}};
+        json c2{{"files", {json{{"file", "x"}}}}, {"files_ok", 2}, {"totals", {{"pass", 2}, {"fail", 1}, {"error", 0}, {"skip", 0}}}, {"ok", false}};
+        json cm = tools::merge_test_runs({c1, c2});
+        CHECK(cm["files_ok"] == 5 && cm["files"].size() == 1 && cm["totals"]["pass"] == 5);
+        CHECK(!m.contains("files_ok"));
         // `fields` keeps the verdict of a big result.
         json big{{"ok", true}, {"result", {{"files", json::array({1, 2, 3})}, {"totals", {{"pass", 3}}}, {"ok", true}}}};
         json pk = tools::project_keys(big, json{{"fields", {"totals", "ok"}}});
