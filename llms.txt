@@ -1,0 +1,16 @@
+# gmod-mcp
+
+> An MCP server that runs inside Garry's Mod: an AI agent runs Lua in the menu, client and server realms, loads maps, reads errors, takes screenshots and drives several games at once.
+
+Install in Claude Code: `/plugin install gmod-mcp --marketplace ExtReMLapin/gmod-mcp`, restart, then say "set up gmod-mcp".
+
+## Pages
+
+- [Garry's Mod MCP servers compared | gmod-mcp](https://extremlapin.github.io/gmod-mcp/compare/): Every Garry's Mod MCP server we found, read at a pinned commit and graded by the same rules: realms, errors, screenshots, jobs, multi-instance, MCP spec.
+- [gmod-mcp: the MCP server inside Garry's Mod](https://extremlapin.github.io/gmod-mcp/): An MCP server that runs inside Garry's Mod: your AI agent runs Lua, loads maps, reads errors and takes screenshots. Install in one command.
+- [Install gmod-mcp: Claude Code, MCP clients, srcds](https://extremlapin.github.io/gmod-mcp/install/): Install the Garry's Mod MCP server: one command in Claude Code, by hand for any MCP client, or on a Windows or Linux dedicated server (srcds).
+- [MCP specification support of GMod MCP servers](https://extremlapin.github.io/gmod-mcp/mcp-support/): Which Garry's Mod MCP servers support tasks, progress, cancellation, structured results, resources, prompts and completions. Read in each server's code.
+
+## Source
+
+- [GitHub repository](https://github.com/ExtReMLapin/gmod-mcp): README, docs, releases

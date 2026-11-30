@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://extremlapin.github.io/gmod-mcp/sitemap.xml

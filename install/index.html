@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Install gmod-mcp: Claude Code, MCP clients, srcds</title>
+<meta name="description" content="Install the Garry&#x27;s Mod MCP server: one command in Claude Code, by hand for any MCP client, or on a Windows or Linux dedicated server (srcds).">
+<meta name="theme-color" content="#0B0E12">
+<meta name="color-scheme" content="dark">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="gmod-mcp">
+<meta property="og:title" content="Install gmod-mcp: Claude Code, MCP clients, srcds">
+<meta property="og:description" content="Install the Garry&#x27;s Mod MCP server: one command in Claude Code, by hand for any MCP client, or on a Windows or Linux dedicated server (srcds).">
+<meta property="og:url" content="https://extremlapin.github.io/gmod-mcp/install/">
+<meta property="og:image" content="https://extremlapin.github.io/gmod-mcp/og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="gmod-mcp: the MCP server inside Garry's Mod, with its one-line install command">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="canonical" href="https://extremlapin.github.io/gmod-mcp/install/">
+<link rel="icon" href="../favicon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="../apple-touch-icon.png">
+<link rel="stylesheet" href="../style.css">
+<script src="../app.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="top">
+<nav class="wrap nav" aria-label="Main">
+<a class="brand" href="../"><span class="logo" aria-hidden="true">&gt;_</span>gmod-mcp</a>
+<ul>
+<li><a href="../install/" aria-current="page">Install</a></li>
+<li><a href="../mcp-support/">MCP support</a></li>
+<li><a href="../compare/">Compare</a></li>
+<li><a class="gh" href="https://github.com/ExtReMLapin/gmod-mcp">GitHub</a></li>
+</ul>
+</nav>
+</header>
+<main id="main">
+<section class="wrap page">
+<h1>Install gmod-mcp</h1>
+<p class="lead">You need Garry's Mod with its 64-bit binaries, the default on current Steam builds.</p>
+
+<h2 id="claude-code">Claude Code</h2>
+<ol>
+<li>In Claude Code, paste:
+<div class="cmd"><code>/plugin install gmod-mcp --marketplace ExtReMLapin/gmod-mcp</code></div>
+Claude Code shows the marketplace it found and asks you to confirm it once. From a shell instead: <code>claude plugin install gmod-mcp --marketplace ExtReMLapin/gmod-mcp</code>.</li>
+<li>Restart Claude Code.</li>
+<li>Ask Claude: <code>set up gmod-mcp</code>. It copies two files into the game (it asks first) and starts the game with <code>-mcp</code>.</li>
+</ol>
+<p>Older Claude Code (before 2.1.275) does not know <code>--marketplace</code>. Use two commands:</p>
+<pre><code>/plugin marketplace add ExtReMLapin/gmod-mcp
+/plugin install gmod-mcp@gmod-mcp</code></pre>
+<p>Claude Code stays connected while the game is closed: the tools say so, and Claude starts the game again instead of giving up.</p>
+
+<h3>Updates</h3>
+<p>Turn on auto-update once: <code>/plugin</code> → Marketplaces → gmod-mcp → Enable auto-update. Claude Code keeps it off for marketplaces other than Anthropic's. After a plugin update, quit Garry's Mod and ask Claude <code>update gmod-mcp</code>: the module loaded by the game does not update by itself, and until it does, tool results say which versions differ.</p>
+
+<h2 id="other-clients">Other MCP clients</h2>
+<ol>
+<li>Download <code>gmod-mcp-win64.zip</code> from the <a href="https://github.com/ExtReMLapin/gmod-mcp/releases/latest">latest release</a>. Drag the <code>garrysmod</code> folder from inside it onto your game folder (the one that already holds a <code>garrysmod</code> folder) and accept the merge. That adds two files: <code>garrysmod/lua/bin/gmsv_mcpagent_win64.dll</code> and <code>garrysmod/lua/autorun/server/mcpagent_boot.lua</code>.</li>
+<li>In Steam, Garry's Mod → Properties → Launch options, add <code>-mcp</code>. To keep the game at full speed in the background: <code>-mcp -windowed +engine_no_focus_sleep 0 +snd_mute_losefocus 0</code>.</li>
+<li>Start the game and load any map once. From then on the module starts at the main menu.</li>
+<li>Open the console and type <code>mcpagent_setup</code>. It prints the setup for your machine, token included: a command for Claude Code and a <code>.mcp.json</code> snippet for other clients (Streamable HTTP and a bearer token). Keep the token private.</li>
+</ol>
+<p>A client connected straight to the game only connects while the game runs. <code>gmod-mcp-bridge</code>, in the release zip, is a stdio server that stays up while the game is closed. The same bridge ships as an <a href="https://github.com/modelcontextprotocol/mcpb">MCP Bundle</a> (<code>gmod-mcp.mcpb</code>) and is listed in the <a href="https://registry.modelcontextprotocol.io">official MCP Registry</a> as <code>io.github.ExtReMLapin/gmod-mcp</code>. The game still needs the module from step 1.</p>
+
+<h2 id="dedicated-server">Dedicated server (srcds)</h2>
+<ol>
+<li>Download <code>gmod-mcp-win64.zip</code> or <code>gmod-mcp-linux64.zip</code> from the <a href="https://github.com/ExtReMLapin/gmod-mcp/releases/latest">latest release</a>.</li>
+<li>Drag its <code>garrysmod</code> folder into the server's folder (the one that holds <code>garrysmod</code> and the server binary).</li>
+<li>Start the 64-bit server with <code>-mcp</code>: <code>srcds_win64.exe</code> on Windows, <code>srcds_run_x64</code> on Linux. Only the server realm exists there.</li>
+</ol>
+<h3>Linux server branches</h3>
+<ul>
+<li><b>x86-64</b>: install it with <code>+app_update 4020 -beta x86-64</code>. Works on Ubuntu 22.04 and newer.</li>
+<li><b>dev</b> (64-bit <code>srcds_linux64</code>): needs glibc 2.38, so Ubuntu 24.04 or newer.</li>
+<li><b>public</b> (default): 32-bit only. The module is 64-bit and is not loaded there; the server starts normally without it.</li>
+</ul>
+<p><code>mcpagent_setup</code> works in the server console too. The plugin's skill can also set a server up for you.</p>
+
+<h2 id="security">Security</h2>
+<ul>
+<li>The module listens on 127.0.0.1 only, with a bearer token, and refuses requests from web pages.</li>
+<li>It is inactive unless the game starts with <code>-mcp</code>.</li>
+<li>It never touches the client realm while you are connected to someone else's server.</li>
+</ul>
+<p>Everything else (uninstall, configuration, what changes in your game folder): <a href="https://github.com/ExtReMLapin/gmod-mcp#readme">the README</a>.</p>
+</section>
+
+</main>
+<footer class="foot">
+<div class="wrap foot-row">
+<p>gmod-mcp 0.3.9 · MIT · listens on 127.0.0.1 only, token required</p>
+<ul>
+<li><a href="../install/">Install</a></li>
+<li><a href="../compare/">Compare</a></li>
+<li><a href="https://github.com/ExtReMLapin/gmod-mcp/blob/main/CHANGELOG.md">Changelog</a></li>
+<li><a href="https://github.com/ExtReMLapin/gmod-mcp">GitHub</a></li>
+</ul>
+<p>Not affiliated with Facepunch Studios.</p>
+</div>
+</footer>
+</body>
+</html>
