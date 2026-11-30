@@ -1128,6 +1128,16 @@ bool coordinator_changing_result(const json &result, double *retry_after) {
     return true;
 }
 
+// Issue #43: the same for a task request, which answers a JSON-RPC error (data.error is the relay's error).
+bool coordinator_changing_rpc(const json &error, double *retry_after) {
+    if (!error.is_object() || !error.contains("data") || !error["data"].is_object()) return false;
+    const json &e = error["data"].contains("error") ? error["data"]["error"] : json();
+    if (!e.is_object() || e.value("code", "") != "coordinator_changing") return false;
+    const json &d = e.contains("details") ? e["details"] : json();
+    if (retry_after) *retry_after = d.is_object() && d.contains("retry_after_s") && d["retry_after_s"].is_number() ? d["retry_after_s"].get<double>() : 1.0;
+    return true;
+}
+
 void learn_instance_tools(const json &tools) {
     if (!tools.is_array()) return;
     std::lock_guard<std::mutex> lk(g_itools_mu);
@@ -1525,13 +1535,15 @@ json not_running_error() {
 // listening on the base port while other instances live, or an answer that is coordinator_changing (nothing was
 // executed in either case, so repeating the call is safe). If nothing came back by then, an unreachable game becomes the
 // retryable coordinator_changing instead of game_not_running; an answer that is still coordinator_changing is returned as is.
-Relay ride_out_handover(Relay r, const std::function<Relay()> &again, const std::atomic<bool> *cancelled, const json &id) {
+// Issue #43: `idempotent` is for a task request (tasks/get, result, cancel, list, update): repeating it is always safe, so a
+// connection that broke in flight is waited out too, and the retryable answer at the end is a JSON-RPC error, not a tool result.
+Relay ride_out_handover(Relay r, const std::function<Relay()> &again, const std::atomic<bool> *cancelled, const json &id, bool idempotent = false) {
     auto t0 = std::chrono::steady_clock::now();
     auto waited = [&] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); };
     for (;;) {
         double retry = 1.0;
         bool wait = false;
-        if (!r.reached && r.lost && !r.lost_fresh && !r.refused && handover_expected()) {
+        if (!idempotent && !r.reached && r.lost && !r.lost_fresh && !r.refused && handover_expected()) {
             // Issue #6: the call was in flight when the coordinator went away while other games live. The target game may well
             // have run it (a map load, a Lua job): repeating it here could run it twice, and game_not_running would be a lie.
             json e{{"error", {{"code", "relay_lost"},
@@ -1545,8 +1557,9 @@ Relay ride_out_handover(Relay r, const std::function<Relay()> &again, const std:
             r.response = rpc_result(id, tool_text(e, true));
             return r;
         }
-        if (!r.reached) wait = (r.refused || r.lost_fresh) && handover_expected();
+        if (!r.reached) wait = (r.refused || r.lost_fresh || (idempotent && r.lost)) && handover_expected();
         else if (r.response.is_object() && r.response.contains("result")) wait = coordinator_changing_result(r.response["result"], &retry);
+        else if (idempotent && r.response.is_object() && r.response.contains("error")) wait = coordinator_changing_rpc(r.response["error"], &retry);
         if (!wait) return r;
         if (waited() >= g_handover_wait_s || (cancelled && cancelled->load())) {
             if (!r.reached) {
@@ -1557,7 +1570,13 @@ Relay ride_out_handover(Relay r, const std::function<Relay()> &again, const std:
                                   {"details", {{"retry_after_s", 3.0}, {"waited_s", std::round(waited() * 10) / 10}}}}}};
                 r.reached = true;
                 r.status = 200;
-                r.response = rpc_result(id, tool_text(e, true));
+                if (idempotent) {
+                    json err = rpc_error(id, mcpproto::err::kInternalError, "coordinator_changing: " + e["error"].value("message", std::string()));
+                    err["error"]["data"] = json{{"error", e["error"]}};
+                    r.response = err;
+                } else {
+                    r.response = rpc_result(id, tool_text(e, true));
+                }
             }
             return r;
         }
@@ -2820,7 +2839,9 @@ void fp7137_finish_map_load(fp7137::Gate &gate, Relay &r, const json &msg) {
         json p{{"taskId", id}};
         if (meta.is_object()) p["_meta"] = meta;
         json m{{"jsonrpc", "2.0"}, {"id", "gmod-mcp-bridge-fp7137"}, {"method", "tasks/get"}, {"params", p}};
-        Relay t = relay(m, 20);
+        Relay t = ride_out_handover(relay(m, 20), [&] { return relay(m, 20); }, nullptr, m["id"], true);  // issue #43: the task lives in the loading game, the coordinator may change meanwhile
+        double retry = 0;
+        if (t.reached && t.response.contains("error") && coordinator_changing_rpc(t.response["error"], &retry)) return true;  // still moving: keep the slot, ask again
         return t.reached && t.response.contains("result") && t.response["result"].value("status", "") == "working";
     });
 }
@@ -2988,7 +3009,9 @@ void handle_request(const json &msg) {
     if (method == "tools/call" && tool != "game_quit" && tool != "game_terminate") watch = std::make_unique<ProcessWatch>(fwd, cancel);  // issue #8: those two end the process on purpose
 #endif
     Relay r = do_relay();
-    if (method == "tools/call" && !cancel->cancelled && !r.aborted) r = ride_out_handover(std::move(r), do_relay, &cancel->cancelled, id);  // issue #6
+    const bool task_request = method.rfind("tasks/", 0) == 0;  // issue #43: the coordinator relays these to the game that owns the task
+    if ((method == "tools/call" || task_request) && !cancel->cancelled && !r.aborted)
+        r = ride_out_handover(std::move(r), do_relay, &cancel->cancelled, id, task_request);  // issue #6
 #ifdef _WIN32
     watch.reset();
 #endif
@@ -2996,6 +3019,10 @@ void handle_request(const json &msg) {
         std::lock_guard<std::mutex> lk(g_cancel_mu);
         g_cancel.erase(key);
     }
+    // Issue #43: a task answer the coordinator relayed from another game says so (`gmod-mcp/relayed_by`): several games live.
+    if ((task_request || method == "tools/call") && r.reached && r.response.is_object() && r.response.contains("result") && r.response["result"].is_object() &&
+        r.response["result"].contains("_meta") && r.response["result"]["_meta"].is_object() && r.response["result"]["_meta"].contains("gmod-mcp/relayed_by"))
+        g_multi_seen_ms = steady_ms();
     if (tool == "map_load") fp7137_finish_map_load(fp_gate, r, fwd);  // FP7137
     if (cancel->cancelled) return;  // cancelled by the client: no response (late answers are dropped too)
     if (r.aborted) {  // issue #8: the launched client this call waited on died

@@ -18,6 +18,7 @@
 #include "prompts.h"
 #include "reqctx.h"
 #include "resources.h"
+#include "taskroute.h"
 #include "tasks.h"
 #include "util.h"
 
@@ -676,7 +677,9 @@ static json handle_message(const json &msg, bool &is_notification, Ctx &c) {
         if (legacy_task || modern_task) {
             std::string verr = validate_tool(*t, a);
             if (!verr.empty()) return rpc_result(id, to_call_result(agent::err("invalid_params", verr)));
-            return unwrap_rpc(id, tasks::create_tool_task(name, a, params.value("task", json::object()), c.era));
+            // Issue #43: a call aimed at another instance becomes a task of that instance (the coordinator only relays).
+            std::string target = !t->local_only && a.contains("instance") && a["instance"].is_string() ? a["instance"].get<std::string>() : "";
+            return unwrap_rpc(id, taskroute::create(name, a, params.value("task", json::object()), c.era, target));
         }
         if (c.era == tasks::Era::Legacy && t->task_support == "required")
             return rpc_error(id, err::kInvalidRequest, "Task augmentation required for tools/call requests");
@@ -691,11 +694,9 @@ static json handle_message(const json &msg, bool &is_notification, Ctx &c) {
                          method + " needs the client capability extensions." + tasks::kExtensionId,
                          json{{"requiredCapabilities", {{"extensions", {{tasks::kExtensionId, json::object()}}}}}});
     }
-    if (method == "tasks/get") return unwrap_rpc(id, tasks::get(params, c.era));
-    if (method == "tasks/cancel") return unwrap_rpc(id, tasks::cancel(params, c.era));
-    if (c.era == tasks::Era::Legacy && method == "tasks/result") return unwrap_rpc(id, tasks::result(params));
-    if (c.era == tasks::Era::Legacy && method == "tasks/list") return unwrap_rpc(id, tasks::list(params));
-    if (c.era == tasks::Era::Modern && method == "tasks/update") return unwrap_rpc(id, tasks::update(params));
+    if (method == "tasks/get" || method == "tasks/cancel") return unwrap_rpc(id, taskroute::call(method, params, c.era));  // Issue #43: served here or by the task's owner
+    if (c.era == tasks::Era::Legacy && (method == "tasks/result" || method == "tasks/list")) return unwrap_rpc(id, taskroute::call(method, params, c.era));
+    if (c.era == tasks::Era::Modern && method == "tasks/update") return unwrap_rpc(id, taskroute::call(method, params, c.era));
     if (method == "resources/list")
         return rpc_result(id, json{{"resources", with_extra(method, resources::list())}, {"ttlMs", 0}, {"cacheScope", "private"}});
     if (method == "resources/templates/list")
@@ -729,7 +730,8 @@ static json handle_message(const json &msg, bool &is_notification, Ctx &c) {
 
 static json unwrap_rpc(const json &id, const json &r) {
     if (r.is_object() && r.contains("__rpc_error"))
-        return rpc_error(id, r["__rpc_error"]["code"].get<int>(), r["__rpc_error"]["message"].get<std::string>());
+        return rpc_error(id, r["__rpc_error"]["code"].get<int>(), r["__rpc_error"]["message"].get<std::string>(),
+                         r["__rpc_error"].contains("data") ? r["__rpc_error"]["data"] : json(nullptr));  // Issue #43: data.error.code of a relay failure
     return rpc_result(id, r);
 }
 

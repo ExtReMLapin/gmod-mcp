@@ -548,6 +548,13 @@ real size (no `w`/`h`) and crop in its pixels.
   thread forwards each call and the answer (a screenshot or a big result passes through it), a thread per call in flight. No Lua
   runs on its main thread for a relayed call (the target game runs it), so the load is the network thread, not the frame. The
   cost was not measured. If the coordinator game closes, calls answer `coordinator_changing` until another game takes the role.
+- **A task (a call that runs as an MCP task: `lua_job` with `timeout_s` >= 15, `lua_job_status` with `wait_s` >= 15, `map_load`...)
+  for another instance lives in that instance**, not in the coordinator: its id is `<instance id>.<hex>`, and `tasks/get`,
+  `tasks/result`, `tasks/cancel` and `tasks/list` go through whichever game is the coordinator to the game that runs it. So
+  the coordinator closing does not lose it while that game lives: during the hand-over (about 3 s) the request answers
+  `coordinator_changing` (the plugin retries it), and if the owner ended it answers `instance_gone` / `client_crashed` /
+  `instance_hung` with the reason (`error.data.error.code`), never "task not found". `async: true` is only needed to
+  poll a job's result yourself.
 
 ## Limits
 - No connection to remote servers; the client realm is refused outside singleplayer/listen/srcds loopback.

@@ -45,6 +45,7 @@
 #include "reqctx.h"
 #include "resources.h"
 #include "prompts.h"
+#include "taskroute.h"
 #include "tools.h"
 #include "platform/platform.h"
 #include "util.h"
@@ -3614,6 +3615,143 @@ static void test_issue9_mount_reload() {
 }
 
 
+
+// Issue #43: the ids of tasks tell which game owns them, so any coordinator can find a task again. Pure checks (no game, no network).
+static void test_task_ids() {
+    const std::string raw = "0123456789abcdef0123456789abcdef";
+    CHECK(taskroute::compose("client-123", raw) == "client-123." + raw);
+    CHECK(taskroute::compose("", raw) == raw);
+    std::string inst, got;
+    CHECK(taskroute::parse("client-123." + raw, inst, got) && inst == "client-123" && got == raw);
+    CHECK(taskroute::parse("a_B-9." + raw, inst, got) && inst == "a_B-9");
+    CHECK(!taskroute::parse(raw, inst, got));                        // a bare id (older client, test)
+    CHECK(!taskroute::parse("client-1.0123", inst, got));            // the tail is not a task id
+    CHECK(!taskroute::parse("client-1." + raw + "0", inst, got));    // 33 digits
+    CHECK(!taskroute::parse("client-1.0123456789ABCDEF0123456789ABCDEF", inst, got));  // upper case: not ours
+    CHECK(!taskroute::parse("." + raw, inst, got));                  // no instance
+    CHECK(!taskroute::parse("a b." + raw, inst, got));               // unsafe instance text
+    CHECK(!taskroute::parse("a/b." + raw, inst, got));
+    CHECK(!taskroute::parse("a.b." + raw, inst, got));               // instance ids have no dot
+    CHECK(!taskroute::parse("", inst, got));
+
+    // Every shape of a tasks answer gets namespaced ids.
+    json created = {{"task", {{"taskId", raw}, {"status", "working"}}},
+                    {"_meta", {{"io.modelcontextprotocol/model-immediate-response", "Task " + raw + " started for tool map_load; the result will be available when execution finishes."}}}};
+    taskroute::namespace_ids(created, "client-7");
+    CHECK(created["task"]["taskId"] == "client-7." + raw);
+    CHECK(created["_meta"]["io.modelcontextprotocol/model-immediate-response"].get<std::string>().find("Task client-7." + raw + " started") == 0);
+    json modern = {{"taskId", raw}, {"status", "working"}, {"resultType", "task"}};
+    taskroute::namespace_ids(modern, "client-7");
+    CHECK(modern["taskId"] == "client-7." + raw && modern["status"] == "working");
+    json list = {{"tasks", json::array({json{{"taskId", raw}}, json{{"taskId", "other-1." + raw}}})}};
+    taskroute::namespace_ids(list, "client-7");
+    CHECK(list["tasks"][0]["taskId"] == "client-7." + raw && list["tasks"][1]["taskId"] == "other-1." + raw);  // already namespaced: kept
+    json blocking = {{"content", json::array()}, {"_meta", {{"io.modelcontextprotocol/related-task", {{"taskId", raw}}}}}};
+    taskroute::namespace_ids(blocking, "client-7");
+    CHECK(blocking["_meta"]["io.modelcontextprotocol/related-task"]["taskId"] == "client-7." + raw);
+    json ack = json::object();
+    taskroute::namespace_ids(ack, "client-7");
+    CHECK(ack.is_object() && ack.empty());
+
+    // A relay failure becomes a JSON-RPC error that keeps the relay's code (never a bare "task not found").
+    json gone = {{"content", json::array()}, {"isError", true},
+                 {"structuredContent", {{"error", {{"code", "client_crashed"}, {"message", "instance client-7 (pid 12) crashed 3 s ago"}, {"details", {{"dump", "x.mdmp"}}}}}}}};
+    json e = taskroute::rpc_error_from_call_result(gone, "client-7." + raw);
+    CHECK(e.contains("__rpc_error"));
+    json er = e.value("__rpc_error", json::object());
+    CHECK(er.value("code", 0) == -32603);
+    std::string msg = er.value("message", "");
+    CHECK(msg.find("client_crashed") != std::string::npos && msg.find("crashed 3 s ago") != std::string::npos && msg.find(raw) != std::string::npos);
+    CHECK(msg.find("not found") == std::string::npos);
+    CHECK(er["data"]["error"]["code"] == "client_crashed" && er["data"]["error"]["details"]["dump"] == "x.mdmp" && er["data"]["task_id"] == "client-7." + raw);
+    json changing = {{"isError", true}, {"structuredContent", {{"error", {{"code", "coordinator_changing"}, {"message", "moving"}, {"details", {{"retry_after_s", 1.0}}}}}}}};
+    json ec = taskroute::rpc_error_from_call_result(changing, "client-7." + raw)["__rpc_error"];
+    CHECK(ec["data"]["error"]["code"] == "coordinator_changing" && ec["data"]["error"]["details"]["retry_after_s"] == 1.0);
+    json odd = taskroute::rpc_error_from_call_result(json::object(), "x")["__rpc_error"];  // a malformed relay answer still says something
+    CHECK(odd.contains("message") && !odd["message"].get<std::string>().empty());
+}
+
+// Issue #43: the routing itself, in one game, with a stand-in for the coordinator's relay: a task-mode call aimed at another
+// instance is created by that instance; the client's id names it; later requests for the id go to it (never to a local table).
+static void test_task_routing_remote() {
+    tools::register_core();
+    auto &cfg = agent::config();
+    std::string saved_id = cfg.instance_id;
+    cfg.instance_id = "route-self";
+    const std::string raw = "0123456789abcdef0123456789abcdef";
+    std::vector<json> seen;
+    taskroute::set_remote([&](const std::string &owner, const json &req) -> json {
+        seen.push_back(json{{"owner", owner}, {"req", req}});
+        std::string op = req.value("op", "");
+        if (owner == "route-dead") return json{{op == "create" ? "__unavailable" : "__call_error",
+                                                json{{"isError", true}, {"structuredContent", {{"error", {{"code", "instance_gone"}, {"message", "instance route-dead ended"}}}}}}}};
+        if (op == "create") {
+            if (req.value("era", "") == "modern") return json{{"taskId", raw}, {"status", "working"}, {"resultType", "task"}};
+            return json{{"task", {{"taskId", raw}, {"status", "working"}}}};
+        }
+        if (op == "get") return json{{"taskId", req["params"].value("taskId", "")}, {"status", "working"}};
+        if (op == "cancel") return json{{"taskId", req["params"].value("taskId", "")}, {"status", "cancelled"}};
+        if (op == "list") return json{{"lists", json::array({json{{"owner", "route-b"}, {"result", {{"tasks", json::array({json{{"taskId", raw}}})}}}}})}};
+        return json::object();
+    });
+    // Create: the target creates it, the client gets the namespaced id, and the call carried no `instance` any more.
+    json made = taskroute::create("console_wait", json{{"instance", "route-b"}, {"regex", "x"}, {"timeout_s", 60}}, json::object(), tasks::Era::Legacy, "route-b");
+    CHECK(made.contains("task") && made["task"].value("taskId", "") == "route-b." + raw);
+    CHECK(seen.size() == 1 && seen[0]["owner"] == "route-b" && seen[0]["req"]["op"] == "create" && seen[0]["req"]["tool"] == "console_wait" &&
+          !seen[0]["req"]["args"].contains("instance") && seen[0]["req"]["args"]["regex"] == "x" && seen[0]["req"]["era"] == "legacy");
+    json made_m = taskroute::create("console_wait", json{{"instance", "route-b"}, {"regex", "x"}}, json::object(), tasks::Era::Modern, "route-b");
+    CHECK(made_m.value("taskId", "") == "route-b." + raw && made_m.value("resultType", "") == "task");
+    // Get / cancel for that id go to the owner with the bare id; the answer says the namespaced one.
+    seen.clear();
+    json got = taskroute::call("tasks/get", json{{"taskId", "route-b." + raw}}, tasks::Era::Legacy);
+    CHECK(seen.size() == 1 && seen[0]["owner"] == "route-b" && seen[0]["req"]["op"] == "get" && seen[0]["req"]["params"]["taskId"] == raw);
+    CHECK(got.value("taskId", "") == "route-b." + raw && got.value("status", "") == "working");
+    json canc = taskroute::call("tasks/cancel", json{{"taskId", "route-b." + raw}}, tasks::Era::Legacy);
+    CHECK(canc.value("status", "") == "cancelled" && canc.value("taskId", "") == "route-b." + raw);
+    // The owner is gone: the error says so (the relay's code), and the task is not "not found".
+    json dead = taskroute::call("tasks/get", json{{"taskId", "route-dead." + raw}}, tasks::Era::Modern);
+    CHECK(dead.contains("__rpc_error") && dead["__rpc_error"]["data"]["error"]["code"] == "instance_gone" &&
+          dead["__rpc_error"]["message"].get<std::string>().find("Task not found") == std::string::npos);
+    // Creating for an owner that cannot be reached falls back to a local task (its result will be the relay's error).
+    json fb = taskroute::create("status", json{{"instance", "route-dead"}}, json::object(), tasks::Era::Legacy, "route-dead");
+    CHECK(fb.contains("task") && fb["task"].value("taskId", "").find("route-self.") == 0);
+    // A task of this very game: served here, never relayed, ids namespaced with this game.
+    seen.clear();
+    json mine = taskroute::create("status", json::object(), json::object(), tasks::Era::Modern, "");
+    std::string mine_id = mine.value("taskId", "");
+    CHECK(mine_id.find("route-self.") == 0 && seen.empty());
+    json mine_got;
+    for (int i = 0; i < 100; ++i) {
+        mine_got = taskroute::call("tasks/get", json{{"taskId", mine_id}}, tasks::Era::Modern);
+        if (mine_got.value("status", "") != "working") break;
+        plat::sleep_ms(50);
+    }
+    CHECK(seen.empty() && mine_got.value("status", "") == "completed" && mine_got.value("taskId", "") == mine_id);
+    // An id for this game's own name that it never made: the usual not found. A bare id keeps working locally.
+    json nf = taskroute::call("tasks/get", json{{"taskId", "route-self." + raw}}, tasks::Era::Modern);
+    CHECK(nf.contains("__rpc_error") && nf["__rpc_error"]["message"].get<std::string>().find("not found") != std::string::npos && seen.empty());
+    std::string bare = mine_id.substr(mine_id.find('.') + 1);
+    json bare_got = taskroute::call("tasks/get", json{{"taskId", bare}}, tasks::Era::Modern);
+    CHECK(bare_got.value("taskId", "") == bare && bare_got.value("status", "") == "completed");
+    // The list: this game's tasks, then the other instances' (ids namespaced by their owner).
+    json all = taskroute::call("tasks/list", json::object(), tasks::Era::Legacy);
+    bool has_mine = false, has_b = false;
+    for (const auto &t : all.value("tasks", json::array())) {
+        has_mine = has_mine || t.value("taskId", "") == mine_id;
+        has_b = has_b || t.value("taskId", "") == "route-b." + raw;
+    }
+    CHECK(has_mine && has_b);
+    // The owner's side, over the internal route: bare ids, the era given by the coordinator.
+    json lc = taskroute::local(json{{"op", "create"}, {"era", "legacy"}, {"tool", "status"}, {"args", json::object()}, {"task", json::object()}});
+    std::string lraw = lc.value("task", json::object()).value("taskId", "");
+    CHECK(lraw.size() == 32 && lraw.find('.') == std::string::npos);
+    json lg = taskroute::local(json{{"op", "get"}, {"era", "legacy"}, {"params", {{"taskId", lraw}}}});
+    CHECK(lg.value("taskId", "") == lraw);
+    CHECK(taskroute::local(json{{"op", "bogus"}}).contains("__rpc_error"));
+    taskroute::set_remote(nullptr);
+    cfg.instance_id = saved_id;
+}
+
 #ifdef _WIN32
 // Issue #6: a real cluster of three processes sharing a base port. Each runs the module's own server and coordinator code
 // (httpsrv + coordinator, no game): `gmod-mcp-coretests --cluster-node <base port> <id>`. The coordinator (first one) is
@@ -3630,6 +3768,7 @@ static int cluster_node(int base, const std::string &id) {
     tools::register_core();
     tools::register_instances();
     tools::register_session();  // game_terminate: the closing-coordinator test ends a node the way instances_close does
+    tools::register_console();  // console_wait: a task that runs as long as asked, no game needed (issue #43 test)
     cfg.port = httpsrv::start(base, 16, cfg.token);
     if (!cfg.port) return 2;
     coordinator::start();
@@ -3879,6 +4018,149 @@ static void cluster_closing_case(int base, bool on_purpose) {
     c.kill();
 }
 
+
+// A whole JSON-RPC exchange on a port (the answer with its "result" or "error"); null when nothing answered.
+static json cluster_rpc(int port, const std::string &method, const json &params, const httplib::Headers &extra = {}) {
+    httplib::Client cli("127.0.0.1", port);
+    cli.set_connection_timeout(1, 0);
+    cli.set_read_timeout(8, 0);
+    cli.set_bearer_token_auth(kClusterToken);
+    json req{{"jsonrpc", "2.0"}, {"id", 1}, {"method", method}, {"params", params}};
+    auto r = cli.Post("/mcp", extra, req.dump(), "application/json");
+    if (!r) return json();
+    try {
+        return json::parse(r->body);
+    } catch (...) {
+        return json();
+    }
+}
+
+// Issue #43: a task started for another instance belongs to that instance, so it survives the coordinator ending, and an owner
+// that ended answers with the reason (never "task not found"). Three real nodes (module server and coordinator, no game):
+// console_wait runs as a task of 60 s in node-b (legacy era) and node-c (2026-07-28 era), the coordinator node-a is killed, and the
+// survivors' tasks are read, listed and cancelled through whichever node took the base port. One of them is the new coordinator's
+// own task, the other is relayed: both ways are checked whoever wins the election.
+static void test_tasks_survive_coordinator_cluster() {
+    int base = 39800 + ((int)(GetCurrentProcessId() % 100) + 12) % 100 * 16;
+    Node a, b, c;
+    CHECK(a.start(base, "node-a"));
+    auto until = [](auto pred, double max_s) {
+        auto t0 = std::chrono::steady_clock::now();
+        while (std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() < max_s) {
+            if (pred()) return true;
+            plat::sleep_ms(50);
+        }
+        return pred();
+    };
+    CHECK(until([&] { return cluster_call(base, "instances_list", json::object()).is_object(); }, 15));
+    CHECK(b.start(base, "node-b"));
+    CHECK(c.start(base, "node-c"));
+    std::set<std::string> all{"node-a", "node-b", "node-c"};
+    CHECK(until([&] { return cluster_ids(cluster_call(base, "instances_list", json::object())) == all; }, 20));
+    plat::sleep_ms(4500);  // the members keep the directory the heartbeat answers carry
+
+    const json modern_meta = {{"io.modelcontextprotocol/protocolVersion", "2026-07-28"},
+                              {"io.modelcontextprotocol/clientCapabilities", {{"extensions", {{"io.modelcontextprotocol/tasks", json::object()}}}}}};
+    auto modern_headers = [](const std::string &method, const std::string &name = "", const std::string &instance = "") {
+        httplib::Headers h{{"MCP-Protocol-Version", "2026-07-28"}, {"Mcp-Method", method}};
+        if (!name.empty()) h.emplace("Mcp-Name", name);
+        if (!instance.empty()) h.emplace("Mcp-Param-Instance", instance);
+        return h;
+    };
+    auto start_legacy = [&](const std::string &instance) {
+        json r = cluster_rpc(base, "tools/call", json{{"name", "console_wait"}, {"arguments", {{"instance", instance}, {"regex", "^never-printed$"}, {"timeout_s", 60}}}, {"task", json::object()}});
+        return r.value("result", json::object()).value("task", json::object()).value("taskId", "");
+    };
+    auto start_modern = [&](const std::string &instance) {
+        json r = cluster_rpc(base, "tools/call",
+                             json{{"name", "console_wait"}, {"arguments", {{"instance", instance}, {"regex", "^never-printed$"}, {"timeout_s", 60}}}, {"_meta", modern_meta}},
+                             modern_headers("tools/call", "console_wait", instance));
+        return r.value("result", json::object()).value("taskId", "");
+    };
+    // The task is read the way its client created it.
+    auto get = [&](const std::string &id, bool modern) {
+        return modern ? cluster_rpc(base, "tasks/get", json{{"taskId", id}, {"_meta", modern_meta}}, modern_headers("tasks/get"))
+                      : cluster_rpc(base, "tasks/get", json{{"taskId", id}});
+    };
+    std::string id_b = start_legacy("node-b"), id_c = start_modern("node-c");
+    if (id_b.find("node-b.") != 0 || id_c.find("node-c.") != 0) std::printf("  task ids: '%s' '%s'\n", id_b.c_str(), id_c.c_str());
+    CHECK(id_b.find("node-b.") == 0 && id_c.find("node-c.") == 0);  // named after the game that runs the call
+    CHECK(get(id_b, false).value("result", json::object()).value("status", "") == "working");
+    CHECK(get(id_c, true).value("result", json::object()).value("status", "") == "working");
+    CHECK(get(id_b, false).value("result", json::object()).value("taskId", "") == id_b);  // the id given back is the one asked
+
+    a.kill();  // the coordinator ends: its task table (if the tasks lived there) goes with it
+
+    // Until the survivors' tasks answer again through the new coordinator, the only errors allowed are the retryable
+    // coordinator_changing ones: never "task not found" nor unknown_instance.
+    std::set<std::string> odd_errors;
+    auto wait_working = [&](const std::string &id, bool modern) {
+        return until([&] {
+            json r = get(id, modern);
+            if (r.contains("result")) return r["result"].value("status", "") == "working";
+            if (r.contains("error")) {
+                std::string code = r["error"].value("data", json::object()).value("error", json::object()).value("code", "");
+                if (code != "coordinator_changing") odd_errors.insert(r["error"].value("message", "?"));
+            }
+            return false;
+        }, 25);
+    };
+    bool b_ok = wait_working(id_b, false), c_ok = wait_working(id_c, true);
+    for (const auto &m : odd_errors) std::printf("  unexpected task error: %s\n", m.c_str());
+    CHECK(b_ok && c_ok);
+    CHECK(odd_errors.empty());
+
+    json l = cluster_call(base, "instances_list", json::object());
+    std::string coord = l.value("coordinator_id", "");
+    CHECK(coord == "node-b" || coord == "node-c");
+    std::printf("  new coordinator: %s (the task of the other one is relayed)\n", coord.c_str());
+
+    // tasks/list (legacy) shows the tasks of every instance; the owner's name leads each id.
+    json lst = cluster_rpc(base, "tasks/list", json::object());
+    bool has_b = false, has_c = false;
+    for (const auto &t : lst.value("result", json::object()).value("tasks", json::array())) {
+        has_b = has_b || t.value("taskId", "") == id_b;
+        has_c = has_c || t.value("taskId", "") == id_c;
+    }
+    CHECK(has_b && has_c);
+
+    // Cancel: the owner stops the wait (it polls its own flag), whoever relays the request.
+    json cb = cluster_rpc(base, "tasks/cancel", json{{"taskId", id_b}});
+    CHECK(cb.value("result", json::object()).value("status", "") == "cancelled" && cb["result"].value("taskId", "") == id_b);
+    json cc = cluster_rpc(base, "tasks/cancel", json{{"taskId", id_c}, {"_meta", modern_meta}}, modern_headers("tasks/cancel"));
+    CHECK(cc.contains("result"));
+    CHECK(get(id_c, true).value("result", json::object()).value("status", "") == "cancelled");
+    CHECK(get(id_b, false).value("result", json::object()).value("status", "") == "cancelled");
+
+    // A task whose owner is not in the cluster: unknown_instance, with the id in the answer. (Within the 8 s after a take-over it
+    // is coordinator_changing: wait that out.)
+    std::string stranger = "node-zzz.0123456789abcdef0123456789abcdef", code_stranger;
+    until([&] {
+        code_stranger = get(stranger, false).value("error", json::object()).value("data", json::object()).value("error", json::object()).value("code", "");
+        return code_stranger != "coordinator_changing" && !code_stranger.empty();
+    }, 12);
+    CHECK(code_stranger == "unknown_instance");
+
+    // The owner ends: its task answers with the reason (the owner crashed), not "task not found".
+    std::string victim = coord == "node-b" ? "node-c" : "node-b";  // not the coordinator: its tasks are relayed
+    std::string id_v = start_legacy(victim);
+    CHECK(id_v.find(victim + ".") == 0);
+    (victim == "node-b" ? b : c).kill();
+    std::string code_v, msg_v;
+    until([&] {
+        json r = get(id_v, false);
+        json e = r.value("error", json::object());
+        code_v = e.value("data", json::object()).value("error", json::object()).value("code", "");
+        msg_v = e.value("message", "");
+        return code_v != "coordinator_changing" && !code_v.empty();
+    }, 15);
+    std::printf("  owner killed: tasks/get answers '%s': %s\n", code_v.c_str(), msg_v.c_str());
+    CHECK(code_v == "client_crashed" || code_v == "server_crashed" || code_v == "instance_gone");
+    CHECK(msg_v.find("not found") == std::string::npos && msg_v.find(id_v) != std::string::npos);
+    b.kill();
+    c.kill();
+}
+
 static void test_coordinator_closed_cluster() {
     int base = 39800 + ((int)(GetCurrentProcessId() % 100) + 25) % 100 * 16;
     cluster_closing_case(base, true);
@@ -3951,8 +4233,11 @@ int main(int argc, char **argv) {
     test_coordinator_handover_cluster();  // Issue #6
     test_coordinator_tombstone_cluster();  // Issue #6
     test_coordinator_closed_cluster();  // Issue #6
+    test_tasks_survive_coordinator_cluster();  // Issue #43
 #endif
     test_loading_stuck_wording();
+    test_task_ids();  // Issue #43
+    test_task_routing_remote();  // Issue #43
     test_status_loading_agrees();  // Issue #8: sets the load flag (it stays on): keep it after the tests that read the flag
     fs::path root = fs::temp_directory_path() / "gmod-mcp-coretests" / "garrysmod";
     std::error_code ec;

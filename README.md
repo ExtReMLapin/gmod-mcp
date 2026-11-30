@@ -403,6 +403,13 @@ flowchart LR
   clients; `ignore_low_memory: true` overrides it.
 - If the game holding the base port exits, the others keep running; within a few seconds one of them takes the base port
   over and the rest register with it.
+- **A long call (an MCP task) lives in the game that runs it.** A `lua_job`, `map_load`, long `wait_for`... started as a task
+  for another instance is created by that instance, and its task id starts with that instance's id (`client-1234.<hex>`). The
+  coordinator only relays `tasks/get`, `tasks/result`, `tasks/cancel` and `tasks/list`, so whichever game holds the base port
+  later finds the task again: closing or losing the coordinator no longer loses it, as long as the game that runs it lives.
+  During the hand-over (about 3 s) a task request answers the retryable `coordinator_changing` (the plugin retries it for you);
+  if the owning game ended, it answers `instance_gone`, `client_crashed` or `instance_hung` with the reason, never "task not
+  found". `async: true` is still the way to keep a job's result in the game for a poll of your own.
 
 Several **clients** can run side by side too. With the Claude Code plugin, the `instances_launch` tool starts 1 to 8
 test clients (small, frame-capped, on a private desktop, Windows for now), `instances_close` closes them (by id, pid or owner label),
