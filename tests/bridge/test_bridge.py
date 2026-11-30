@@ -2194,6 +2194,16 @@ def case_retex():
     sc, err = call("lua_exec_file", {"realm": "server", "path": tmp, "chunkname": "@addons/x/lua/verdict.lua", "fields": ["pass", "fails", "src"]})
     v = (sc.get("values") or [{}])[0]
     check("RETEX lua_exec_file: absolute path, chunkname, fields", not err and v == {"pass": 3, "fails": 0, "src": "addons/x/lua/verdict.lua"}, sc)
+    # Issue #36: `fields` with no key of the returned table: the values come back whole (never {}), with a note; same for the three tools.
+    sc, err = ex("return { total = 5, failed = 2 }", fields=["pass", "fails"])
+    check("Issue #36 lua_exec: fields without a matching key returns the table whole", not err and sc.get("values") == [{"total": 5, "failed": 2}]
+          and "total" in sc.get("fields_note", ""), sc)
+    sc, err = call("lua_exec_file", {"realm": "server", "path": tmp, "fields": ["nothing", "here"]})
+    check("Issue #36 lua_exec_file: fields without a matching key returns the table whole", not err and (sc.get("values") or [{}])[0].get("pass") == 3
+          and "fields_note" in sc, sc)
+    sc, err = call("lua_job", {"realm": "server", "code": "return { total = 5, failed = 2 }", "fields": ["pass", "fails"]})
+    check("Issue #36 lua_job: fields without a matching key returns the table whole", not err and sc.get("values") == [{"total": 5, "failed": 2}]
+          and "fields_note" in sc, sc)
     # Errors of the current map only.
     ex("timer.Simple(0, function() error('retex current map error') end)")
     time.sleep(1)

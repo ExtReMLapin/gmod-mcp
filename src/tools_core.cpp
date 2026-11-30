@@ -265,13 +265,20 @@ std::string shared_reload_note(const std::string &file_name, const std::string &
 }
 
 // `fields`: keeps only these keys of each returned table (e.g. a test's verdict out of a large result).
+// Issue #36: a projection that would keep no key of any returned table is NOT applied (the result of a lua_job is delivered only
+// once: a wrong key must not turn a multi-minute run into {}); the values come back whole and `fields_note` names the keys the
+// tables had. When some keys are kept, the requested keys that no table had are named.
 json project_values(json r, const json &args) {
     if (!args.contains("fields") || !r.value("ok", false) || !r.contains("result")) return r;
     json &res = r["result"];
     if (!res.contains("values") || !res["values"].is_array()) return r;
+    std::vector<std::string> wanted;
+    for (const auto &f : args["fields"])
+        if (f.is_string()) wanted.push_back(f.get<std::string>());
     // Issue #11: say so when there was nothing to project (e.g. util.TableToJSON returns a string).
     size_t projected_tables = 0;
     std::string seen;
+    std::vector<std::string> table_keys, found;  // the keys the tables had (in order, once each), the requested keys some table had
     for (auto &v : res["values"]) {
         if (!v.is_object()) {
             const char *kind = v.is_string() ? "string" : v.is_array() ? "array" : v.is_null() ? "nil" : "number or boolean";
@@ -279,9 +286,27 @@ json project_values(json r, const json &args) {
             continue;
         }
         ++projected_tables;
+        for (auto it = v.begin(); it != v.end(); ++it)
+            if (std::find(table_keys.begin(), table_keys.end(), it.key()) == table_keys.end()) table_keys.push_back(it.key());
+        for (const auto &w : wanted)
+            if (v.contains(w) && std::find(found.begin(), found.end(), w) == found.end()) found.push_back(w);
+    }
+    auto list = [](const std::vector<std::string> &v, size_t max) {
+        std::string o;
+        for (size_t i = 0; i < v.size() && i < max; ++i) o += (i ? ", " : "") + v[i];
+        if (v.size() > max) o += ", ... (" + std::to_string(v.size()) + " keys in all)";
+        return o;
+    };
+    if (projected_tables > 0 && found.empty()) {
+        res["fields_note"] = "none of the `fields` (" + list(wanted, 20) + ") is a key of the returned table, so the values came back whole (a projection would have given {}). "
+                             "The table has: " + list(table_keys, 20) + ".";
+        return r;
+    }
+    for (auto &v : res["values"]) {
+        if (!v.is_object()) continue;
         json kept = json::object();
-        for (const auto &f : args["fields"])
-            if (f.is_string() && v.contains(f.get<std::string>())) kept[f.get<std::string>()] = v[f.get<std::string>()];
+        for (const auto &w : wanted)
+            if (v.contains(w)) kept[w] = v[w];
         v = std::move(kept);
     }
     res["projected"] = args["fields"];
@@ -291,6 +316,12 @@ json project_values(json r, const json &args) {
                              "), so the result came back whole. `fields` only keeps keys of returned tables: return the table itself, "
                              "or if the value is a JSON string (util.TableToJSON) return util.JSONToTable(it) instead, "
                              "or drop `fields`.";
+    else {
+        std::vector<std::string> missing;
+        for (const auto &w : wanted)
+            if (std::find(found.begin(), found.end(), w) == found.end() && std::find(missing.begin(), missing.end(), w) == missing.end()) missing.push_back(w);
+        if (!missing.empty()) res["fields_note"] = "not keys of the returned table(s), so not in the answer: " + list(missing, 20) + ".";
+    }
     return r;
 }
 
@@ -1084,9 +1115,8 @@ void register_core() {
                                                        "The hook keeps its identifier: hook.Remove(event, id) still works. The error is still reported as usual. "
                                                        "The registered function is the guard's wrapper, not the one passed to hook.Add: mcpagent.unwrap(fn) gives the original back."}}}};
     exec_props["fields"] = {{"type", "array"}, {"items", {{"type", "string"}}}, {"maxItems", 50},
-                            {"description", "Keep only these keys of each returned table (e.g. [\"pass\", \"fails\"]): the rest "
-                                            "of a large result is dropped before it reaches you. Only returned tables are projected: when none is "
-                                            "(a JSON string, a number), the result says so in fields_note."}};
+                            {"description", "Keep only these keys of each returned table (e.g. [\"pass\", \"fails\"]); the rest is dropped. "
+                                            "When no returned table has any of them (or none is a table), the values come back whole and fields_note says so."}};
     json exec_code = exec_props;
     exec_code["code"] = {{"type", "string"}, {"description", "Lua code. Use `return` to return values (several allowed)."}};
     mcp::register_tool({"lua_exec", "Execute Lua",

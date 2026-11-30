@@ -382,7 +382,7 @@ static void test_fields_note() {
     // A table was projected: no note. A mix: projected, no note.
     json tbl = run(json::array({json{{"pass", true}, {"fails", 0}, {"big", "x"}}}));
     CHECK(!tbl["result"].contains("fields_note") && tbl["result"]["values"][0].size() == 2);
-    CHECK(!run(json::array({"s", json{{"pass", true}}}))["result"].contains("fields_note"));
+    CHECK(!run(json::array({"s", json{{"pass", true}, {"fails", 0}}}))["result"].contains("fields_note"));
     // No `fields`: nothing added.
     json plain = tools::project_values(tools::ok(json{{"values", json::array({"s"})}, {"n", 1}}), json::object());
     CHECK(!plain["result"].contains("fields_note") && !plain["result"].contains("projected"));
@@ -4200,6 +4200,45 @@ int main(int argc, char **argv) {
     CHECK(tools::project_values(r, json::object()) == r);  // no fields: untouched
     json e{{"ok", false}, {"error", {{"code", "lua_error"}}}};
     CHECK(tools::project_values(e, json{{"fields", {"pass"}}}) == e);  // errors untouched
+
+    // Issue #36: `fields` that match no key of any returned table must not turn the result into {} (a lua_job result is delivered only
+    // once). The values come back whole and `fields_note` names the keys the table had; when some keys matched, the missing ones are named.
+    {
+        json args{{"fields", {"pass", "fails"}}};
+        auto shaped = [&](json values) {  // the shape of a lua_exec / lua_exec_file / lua_job answer
+            return json{{"ok", true}, {"result", {{"values", std::move(values)}, {"n", 1}, {"reports", json::array()}, {"output", ""}}}};
+        };
+        json keys_wrong = shaped(json::array({json{{"total", 5}, {"failed", 2}, {"big", "x"}}}));
+        json w = tools::project_values(keys_wrong, args);
+        CHECK(w["result"]["values"][0] == keys_wrong["result"]["values"][0]);  // whole, not {}
+        std::string note = w["result"].value("fields_note", "");
+        CHECK(note.find("total") != std::string::npos && note.find("failed") != std::string::npos && note.find("big") != std::string::npos);
+        CHECK(note.find("pass") != std::string::npos);  // says what was asked for
+        // Many keys: at most 20 are named.
+        json many = json::object();
+        for (int i = 0; i < 30; ++i) many["key_" + std::string(i < 10 ? "0" : "") + std::to_string(i)] = i;
+        json wm = tools::project_values(shaped(json::array({many})), args);
+        std::string nm = wm["result"].value("fields_note", "");
+        CHECK(wm["result"]["values"][0].size() == 30 && nm.find("key_19") != std::string::npos && nm.find("key_20") == std::string::npos && nm.find("30") != std::string::npos);
+        // Several tables, none matches: all whole. One matches: the others are projected as before.
+        json two = tools::project_values(shaped(json::array({json{{"a", 1}}, json{{"b", 2}}})), args);
+        CHECK(two["result"]["values"][0] == (json{{"a", 1}}) && two["result"]["values"][1] == (json{{"b", 2}}) && two["result"].contains("fields_note"));
+        json mix = tools::project_values(shaped(json::array({json{{"a", 1}}, json{{"pass", 2}, {"b", 3}}})), args);
+        CHECK(mix["result"]["values"][1] == (json{{"pass", 2}}));
+        // Some keys kept, some requested ones missing: projected, with a short note naming the missing keys.
+        json part = tools::project_values(shaped(json::array({json{{"pass", 3}, {"extra", 1}}})), args);
+        CHECK(part["result"]["values"][0] == (json{{"pass", 3}}));
+        std::string pn = part["result"].value("fields_note", "");
+        CHECK(pn.find("fails") != std::string::npos && pn.find("pass") == std::string::npos);
+        // Everything found: no note.
+        CHECK(!tools::project_values(shaped(json::array({json{{"pass", 3}, {"fails", 0}, {"x", 1}}})), args)["result"].contains("fields_note"));
+        // A key present with a nil-like null value counts as found.
+        CHECK(!tools::project_values(shaped(json::array({json{{"pass", nullptr}, {"fails", 0}}})), args)["result"].contains("fields_note"));
+        // The other tables of a mix keep their note-free path (a string next to a table with the key).
+        CHECK(!tools::project_values(shaped(json::array({"s", json{{"pass", 1}, {"fails", 2}}})), args)["result"].contains("fields_note"));
+        // The reports and the output of a job are not touched.
+        CHECK(w["result"]["reports"].is_array() && w["result"].contains("output"));
+    }
 
     fs::remove_all(root.parent_path(), ec);
     {
