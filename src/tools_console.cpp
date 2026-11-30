@@ -303,9 +303,10 @@ static json errors_since_tool(const json &args) {
     bool only_current = args.value("since_map_load", false);
     std::string realm = args.contains("realm") ? args["realm"].get<std::string>() : "";
     bool has_realm = args.contains("realm");
-    // Issue #11: group_by "message" reads everything kept from the cursor (the store holds at most 2000), then `limit` caps the groups.
-    bool grouped = args.value("group_by", "") == "message";
-    size_t limit = args.value("limit", 100);
+    // Issue #11: the answer is grouped by default ("none" gives the raw list). Grouping reads everything kept from the cursor (the
+    // store holds at most 2000), then `limit` caps the groups: 20 by default, so a flood costs a few lines instead of 2000.
+    bool grouped = args.value("group_by", "message") != "none";
+    size_t limit = args.value("limit", grouped ? 20 : 100);
     // Issue #24: filters on the place and the text of the error (all given filters must hold).
     auto norm = [](std::string v) {
         std::replace(v.begin(), v.end(), '\\', '/');
@@ -384,7 +385,18 @@ static json errors_since_tool(const json &args) {
         std::stable_sort(groups.begin(), groups.end(), [](const json &a, const json &b) { return a["count"].get<int>() > b["count"].get<int>(); });
         r.erase("errors");
         r["groups_total"] = groups.size();
-        if (groups.size() > limit) groups.resize(limit);
+        if (groups.size() > limit) {
+            size_t shown_errors = 0, all_errors = 0;
+            for (size_t i = 0; i < groups.size(); ++i) {
+                all_errors += groups[i]["count"].get<size_t>();
+                if (i < limit) shown_errors += groups[i]["count"].get<size_t>();
+            }
+            r["groups_omitted"] = groups.size() - limit;
+            r["errors_omitted"] = all_errors - shown_errors;
+            r["hint"] = "The least frequent groups were left out. Raise limit (max 2000), narrow with source / pattern / since_map_load, "
+                        "or pass group_by: \"none\" for the raw list.";
+            groups.resize(limit);
+        }
         r["groups"] = groups;
         r["map_load"] = cur_load;
         r["map"] = agent::map_of_load(cur_load);
@@ -406,7 +418,7 @@ static json errors_since_tool(const json &args) {
         if (best >= 20 && best * 2 >= r["errors"].size()) {
             json w{{"code", "repeated_errors"}, {"count", best}, {"message", best_msg},
                    {"text", std::to_string(best) + " of the " + std::to_string(r["errors"].size()) + " errors listed are the same message: "
-                            "group_by: \"message\" returns one entry per message and source with its count and first and last time."}};
+                            "the default (group_by \"message\") returns one entry per message and source with its count and first and last time."}};
             std::string hook = console::hook_of(best_msg);
             if (!hook.empty()) w["hook"] = hook;
             warnings.push_back(w);
@@ -572,22 +584,19 @@ void register_console() {
                         }});
     mcp::register_tool({"errors_since", "Read Lua errors",
                         "Lua errors of every realm of this game, as the game reports them (client mode: the menu's OnLuaError hook; "
-                        "srcds: parsed from the console). The game reports each distinct error as it happens. Cursor: 0 = from the "
-                        "oldest kept error; pass next_cursor to read only new ones. The last 2000 are kept and survive map loads: "
-                        "each error carries map_load (a number that grows with every map load) and map; since_map_load: true "
-                        "keeps only the current map's errors, including those raised while it loaded. Result: {errors: [{seq, "
-                        "realm, message, stack: [{file, line, function}], addon, addon_id, time, map_load, map, hook?}], next_cursor, "
-                        "lost, map_load, map, warnings?}. A game that several agents share, or a stuck loop, fills it with errors that "
-                        "are not yours or all the same: group_by: \"message\" returns one entry per message and source, "
-                        "{groups: [{message, source, count, first_seq, first_time, last_seq, last_time, realms, map, stack, hook?, addon}], "
-                        "groups_total, next_cursor, lost, map_load, map} instead, most frequent first; source / exclude_source keep or drop "
-                        "the errors raised under a file prefix (e.g. \"lua/my_addon/client/\"), pattern / exclude_pattern a regex on the message. "
-                        "warnings (only when there is something to say): errors_dropped (lost > 0: the oldest errors were dropped before "
-                        "you read them) and repeated_errors (most of the list is one message: group it). hook: the hook that raised it, "
-                        "when lua_exec / lua_job's hook guard removed or watched it. "
-                        "Example: {\"cursor\": 0, \"since_map_load\": true, \"group_by\": \"message\", \"source\": \"lua/my_addon/\"}.",
+                        "srcds: parsed from the console). Cursor: 0 = from the oldest kept error; pass next_cursor to read only new ones. "
+                        "The last 2000 are kept and survive map loads: each error carries map_load (grows with every map load) and map; "
+                        "since_map_load: true keeps only the current map's errors. Grouped by default, because a shared game or a stuck loop "
+                        "repeats the same error thousands of times: {groups: [{message, source, count, first_seq, first_time, last_seq, last_time, "
+                        "realms, map, stack, hook?, addon}], groups_total, groups_omitted?, errors_omitted?, hint?, next_cursor, lost, map_load, map, "
+                        "warnings?}, most frequent first, 20 groups unless limit says more. group_by: \"none\" gives the raw list {errors: [{seq, "
+                        "realm, message, stack: [{file, line, function}], addon, addon_id, time, map_load, map, hook?}], ...}. "
+                        "source / exclude_source keep or drop the errors raised under a file prefix (e.g. \"lua/my_addon/client/\"), "
+                        "pattern / exclude_pattern a regex on the message. warnings: errors_dropped (lost > 0: the oldest errors were dropped "
+                        "before you read them), repeated_errors (raw list mostly one message). hook: the hook lua_exec / lua_job's guard removed "
+                        "or watched. Example: {\"cursor\": 0, \"since_map_load\": true, \"source\": \"lua/my_addon/\"}.",
                         json{{"properties", {{"cursor", {{"type", "integer"}, {"minimum", 0}, {"description", "Start here (default 0 = the oldest kept error)."}}},
-                                             {"limit", {{"type", "integer"}, {"minimum", 1}, {"maximum", 2000}, {"description", "Max errors returned (default 100)."}}},
+                                             {"limit", {{"type", "integer"}, {"minimum", 1}, {"maximum", 2000}, {"description", "Max groups returned (default 20), or errors with group_by \"none\" (default 100)."}}},
                                              {"realm", realm_prop("Optional realm filter.")},
                                              {"since_map_load", {{"type", "boolean"}, {"description", "Only errors of the current map load (default false)."}}},
                                              {"source", {{"type", "string"}, {"maxLength", 260},
@@ -596,10 +605,10 @@ void register_console() {
                                              {"exclude_source", {{"type", "string"}, {"maxLength", 260}, {"description", "Drop the errors raised under this prefix (same form as source)."}}},
                                              {"pattern", {{"type", "string"}, {"maxLength", 500}, {"description", "Keep only errors whose message matches this regular expression (case-insensitive, ECMAScript, searched in the first 4000 characters of the message)."}}},
                                              {"exclude_pattern", {{"type", "string"}, {"maxLength", 500}, {"description", "Drop the errors whose message matches this regular expression."}}},
-                                             {"group_by", {{"type", "string"}, {"enum", json::array({"message"})},
-                                                           {"description", "\"message\": one entry per distinct message and source instead of the list of errors: {groups: [{message, source, count, first_seq, "
-                                                                           "first_time, last_seq, last_time, realms, map, stack (the first one's), hook?, addon}]} most frequent first (limit caps the groups, "
-                                                                           "groups_total counts them), next_cursor covers every error read. Default: the plain list."}}}}}},
+                                             {"group_by", {{"type", "string"}, {"enum", json::array({"message", "none"})},
+                                                           {"description", "\"message\" (default): one entry per distinct message and source, most frequent first (limit caps the groups, default 20; "
+                                                                           "groups_total, groups_omitted and errors_omitted count the rest), next_cursor covers every error read. "
+                                                                           "\"none\": the raw list of errors."}}}}}},
                         RO, errors_since_tool});
     mcp::register_tool({"errors_clear", "Clear errors", "Forgets the errors kept so far (errors_since then starts empty); cursors keep growing, so an old cursor stays "
                         "valid. Result: {cleared, next_cursor}.", json::object(),
