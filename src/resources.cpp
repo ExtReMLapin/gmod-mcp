@@ -369,7 +369,7 @@ the model only `structuredContent` on success and only the text on an error (`is
 of that JSON, never prose around it. Every tool declares an `outputSchema` for its success result (an error is not checked against
 it). Every successful result of the game has `answered_by` (the instance that answered). The hint
 fields, all plain sentences for you, present only when they apply:
-- `note`: how to read this result (a caveat, what a value means). `warning`: something is wrong or risky now and what to do.
+- `note`: how to read this result (a caveat, what a value means; also "`command` was read as `cmd`" when you wrote an argument under a known other name). `warning`: something is wrong or risky now and what to do.
 - `next`: the call that goes on, as a sentence (`lua_job` start: poll with `lua_job_status`; `instances_list`: how to pick an instance).
 - `next_call`: the same kind of hint as data, `{tool, arguments?, after_s?}`: the call to make next (wait `after_s` seconds first).
   In an error it is `error.next_call`. It is a suggestion, always next to its prose: check it fits what you are doing. Given for

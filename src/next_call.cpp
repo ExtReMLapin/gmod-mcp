@@ -82,6 +82,24 @@ void attach(json &r, const json &n) {
             }
 }
 
+void add_note(json &r, const std::string &note) {
+    if (note.empty() || !r.is_object() || !r.contains("structuredContent") || !r["structuredContent"].is_object()) return;
+    json &sc = r["structuredContent"];
+    json *target = &sc;
+    if (r.value("isError", false)) {
+        if (!sc.contains("error") || !sc["error"].is_object()) return;
+        target = &sc["error"];
+    }
+    if (target->contains("note") && (*target)["note"].is_string()) (*target)["note"] = note + " " + (*target)["note"].get<std::string>();
+    else (*target)["note"] = note;
+    if (r.contains("content") && r["content"].is_array())
+        for (json &c : r["content"])
+            if (c.is_object() && c.value("type", "") == "text") {
+                c["text"] = sc.dump(-1, ' ', false, json::error_handler_t::replace);
+                break;
+            }
+}
+
 void annotate(json &r, const std::string &tool, const json &args) {
     if (!r.is_object() || !r.contains("structuredContent") || !r["structuredContent"].is_object()) return;
     const json &sc = r["structuredContent"];

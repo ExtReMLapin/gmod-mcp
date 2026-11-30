@@ -11,6 +11,7 @@
 #include <thread>
 
 #include "agent.h"
+#include "argcheck.h"
 #include "imagecap.h"
 #include "call_shape.h"
 #include "mcp_protocol.h"
@@ -258,6 +259,17 @@ static std::string validate_tool(const Tool &t, const json &value) {
     return "";
 }
 
+// Fewer turns: renames the unknown arguments that are known aliases of the tool's own (argcheck::apply_aliases: `command` for `cmd`,
+// `timeout` for `timeout_s`...) and returns the note that says so. The change is kept only when the renamed call is valid: else
+// `args` is left alone and the caller's invalid_params names the problem with the arguments as they were sent.
+static std::string apply_arg_aliases(const Tool &t, json &args) {
+    json aliased = args;
+    std::vector<argcheck::Renamed> renamed = argcheck::apply_aliases(t.input_schema, aliased);
+    if (renamed.empty() || !validate_tool(t, aliased).empty()) return "";
+    args = std::move(aliased);
+    return argcheck::alias_note(renamed);
+}
+
 // --- Response building ---
 static json rpc_result(const json &id, json result) { return json{{"jsonrpc", "2.0"}, {"id", id}, {"result", std::move(result)}}; }
 
@@ -305,8 +317,12 @@ static json call_tool_raw(const std::string &name, const json &args_in);
 
 // The result of a tool call, with `next_call` where its hint names a next step (see next_call.h).
 json call_tool(const std::string &name, const json &args_in) {
-    json r = call_tool_raw(name, args_in);
-    next_call::annotate(r, name, args_in.is_null() ? json::object() : args_in);
+    json args = args_in.is_null() ? json::object() : args_in;
+    std::string alias_note;
+    if (const Tool *t = find_tool(name)) alias_note = apply_arg_aliases(*t, args);
+    json r = call_tool_raw(name, args);
+    next_call::add_note(r, alias_note);
+    next_call::annotate(r, name, args);
     // Issue #15: where this game's Lua errors stand, for the bridge (one per caller) to tell a caller that the game is flooded since
     // its last call. A relayed answer already carries the target game's own figures: those are the ones that count.
     if (r.is_object() && !r.contains("_meta")) {
@@ -675,6 +691,7 @@ static json handle_message(const json &msg, bool &is_notification, Ctx &c) {
         if (legacy_task && (t->task_support.empty() || t->task_support == "forbidden"))
             return rpc_error(id, err::kMethodNotFound, "tool " + name + " does not support task execution (execution.taskSupport absent)");
         if (legacy_task || modern_task) {
+            apply_arg_aliases(*t, a);  // a task has no place for the note: the arguments are renamed (`inst` still routes) and that is all
             std::string verr = validate_tool(*t, a);
             if (!verr.empty()) return rpc_result(id, to_call_result(agent::err("invalid_params", verr)));
             // Issue #43: a call aimed at another instance becomes a task of that instance (the coordinator only relays).

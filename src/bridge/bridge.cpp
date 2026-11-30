@@ -2923,9 +2923,21 @@ void handle_bridge_tool(const json &msg) {
     json token = p.value("_meta", json::object()).value("progressToken", json());
     // Arguments are checked against the tool's own schema first: an unchecked count 0, lua_mount 5 or preset "turbo" used
     // to be ignored or defaulted, and a launch went ahead anyway.
+    std::string alias_note;
     for (const auto &t : bridge_tools())
         if (t.value("name", "") == name) {
-            std::string e = argcheck::check(t.value("inputSchema", json::object()), p.contains("arguments") ? p["arguments"] : json::object());
+            json schema = t.value("inputSchema", json::object());
+            json given = p.contains("arguments") ? p["arguments"] : json::object();
+            // Fewer turns: a known alias of an argument (`inst` for `instance`, `name` for `map`...) is read as the real one when that
+            // makes the call valid, and the answer says so.
+            json aliased = given;
+            std::vector<argcheck::Renamed> renamed = argcheck::apply_aliases(schema, aliased);
+            if (!renamed.empty() && argcheck::check(schema, aliased).empty()) {
+                given = aliased;
+                args = aliased;
+                alias_note = argcheck::alias_note(renamed);
+            }
+            std::string e = argcheck::check(schema, given);
             if (!e.empty()) {
                 out(local_result(msg, tool_error("invalid_params", e)));
                 return;
@@ -2942,6 +2954,7 @@ void handle_bridge_tool(const json &msg) {
     } else {
         res = select_tool(args);
     }
+    next_call::add_note(res, alias_note);
     add_version_warning(res);
     out(local_result(msg, res));
 }
