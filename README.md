@@ -244,9 +244,9 @@ Repos: [ExtReMLapin/gmod-mcp](https://github.com/ExtReMLapin/gmod-mcp) · [AmyJe
 | Lua | `lua_exec`, `lua_exec_file`, `lua_reload` (run an addon file again from the disk, in its realms), `lua_check` (syntax and globals of a snippet, file or whole addon, without running it), `lua_job` (long work spread over frames, with progress; `async: true` with `lua_job_status` / `lua_job_cancel`), `lua_inspect`, `lua_function_source` (is a running function the code on disk?), `lua_mount` (this game loads Lua from your worktree first), `lua_file_write` / `_read` / `_list` / `_delete`, `tests_run` (GLuaTest format) |
 | Hooks | `hook_list`, `hook_trace`, `perf_hook_cost` |
 | Console | `console_exec` (`a 1; b 2` runs two commands like the console; an unknown command is an error; convars it sets are read back), `console_read`, `console_wait` (block until N lines match, e.g. the end of a batch), `console_buffer`, `convar_get`, `convar_set`, `concommand_list` |
-| Errors | `errors_since`, `errors_clear` (Lua errors from all three realms, with stack) |
+| Errors | `errors_since` (Lua errors from all three realms, with stack; grouped by message by default, at most 20 groups, `group_by: "none"` for the raw list), `errors_clear` |
 | World | `ents_find`, `ent_info`, `ent_spawn`, `ent_remove`, `ent_fire`, `players_list`, `player_set`, `bots_add`, `trace`, `trace_through` (every surface crossed, with thickness and material) |
-| Rendering | `screenshot` (works at the main menu, in a dialog and on a loading screen too, on Windows), `screenshot_from` (arbitrary camera), `debug_draw`, `debug_clear` |
+| Rendering | `screenshot` (works at the main menu, in a dialog and on a loading screen too, on Windows; at most 960 px wide as a JPEG by default, `full: true` for the full size), `screenshot_from` (arbitrary camera), `debug_draw`, `debug_clear` |
 | UI input | `ui_click` (click or scroll at a pixel of a `screenshot`), `ui_key` (keys and text; characters outside the machine's ANSI code page are refused, the engine would alter them): dialogs, Derma and menu buttons that have no console command. Windows test clients only; posted to the game's own window, your real mouse and focus are untouched |
 | Sound | `sound_emit`, `sound_trace` |
 | Performance | `perf_snapshot` |
@@ -597,7 +597,9 @@ tracebacks then point at the real file.
 - Without a loaded map, `screenshot` runs the engine's own `jpeg` command: the engine writes a file in `garrysmod/screenshots/`,
   the module reads exactly the file the engine names in its console and deletes it (nothing else is touched). It works while other
   windows cover the game, but not while the game is minimized or frozen (`capture_timeout`). The image is the engine's JPEG at the
-  game's screen size and quality: no HUD choice, no `w`/`h`, no PNG, no `crop`/`scale`. `screenshot_from` and the `render` source need a loaded map.
+  game's screen size (shrunk to 960 px wide like the render capture unless `full: true`): no HUD choice, no `w`/`h`, no PNG, no `crop`/`scale`. `screenshot_from` and the `render` source need a loaded map.
+- A `screenshot` or `screenshot_from` without `w`, `h`, `crop`, `scale` or `full: true` is shrunk to at most 960 px wide and sent as a JPEG (quality 80);
+  the result says `downscaled_from` and how to get the full size (`full: true`). A `crop` stays at native pixels.
 - An image is never returned above 8 MB encoded (a client drops the connection above 16 MB per message): a too big `png` comes back as a
   JPEG (`size_capped: true`) or fails with `result_too_large`. `screenshot {crop, scale}` crops and enlarges a small region (a HUD icon).
 - `hook_trace` adds a temporary hook: if another hook returns a value first, that call is not seen.

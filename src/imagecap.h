@@ -2,6 +2,8 @@
 //  - the size cap: an MCP client drops the whole connection when one message is too big (a full-window PNG once passed 16 MB
 //    in base64, Issue #17), so no image over kMaxBase64 characters is ever sent; capture_capped() retries a too-big capture
 //    in JPEG at lower quality and answers result_too_large when nothing fits;
+//  - the compact default of `screenshot` (Issue #40): a capture without any size option is shrunk to at most kCompactMaxWidth
+//    pixels wide and sent as a JPEG at a moderate quality (jpegcodec.cpp: baseline JPEG encoder and decoder, area-average reduction);
 //  - crop is done by the game (render.Capture takes a rectangle); scale is done here: a small PNG decoder, a nearest or
 //    bilinear enlargement and a PNG encoder (Issue #11, item 8).
 #pragma once
@@ -67,5 +69,36 @@ double clamp_scale(int w, int h, double factor, long long max_pixels);
 // encoded again as a PNG (a factor that ends at 1 keeps the capture's own PNG); result.w/h/bytes/format describe the new picture and result.scaled_from the old size. An error
 // result (or a picture that still cannot fit) is returned as an error with no image.
 json apply_scale(json out, double factor, bool smooth);
+
+// --- The compact default (Issue #40) ---
+
+// A capture asked with none of w, h, crop, scale and full: true gets the compact default; any of them keeps the old behaviour.
+constexpr int kCompactMaxWidth = 960;
+constexpr int kCompactQuality = 80;
+bool wants_compact(const json &args);
+struct CompactSize {
+    int w = 0, h = 0;
+    bool shrunk = false;
+};
+// The size returned for a native w x h: the same when w <= kCompactMaxWidth (never enlarged), else kCompactMaxWidth wide at the
+// same aspect ratio (height rounded, at least 1).
+CompactSize compact_size(int w, int h);
+
+// Baseline JPEG (jpegcodec.cpp). encode_jpeg: 4:2:0, quality 1-100 like libjpeg; "" when the picture cannot be encoded.
+// decode_jpeg: sequential Huffman, 8 bits, gray or YCbCr, any sampling up to 2x2, restart intervals; false with `err` for anything
+// else (progressive, arithmetic, 12 bits, truncated or corrupted data).
+std::string encode_jpeg(const Rgb &img, int quality);
+bool decode_jpeg(const std::string &bytes, Rgb &out, std::string &err);
+// Area-average reduction to new_w x new_h (never enlarges: a larger request returns the picture unchanged).
+Rgb downscale(const Rgb &src, int new_w, int new_h);
+
+// The compact step on a capture result {ok, result, image} whose image is a PNG (the render capture): decodes it, shrinks it to
+// compact_size, and encodes it as `format` ("jpeg" at `quality`, or "png"). result.w/h/bytes/format describe the picture sent;
+// when it was shrunk result.downscaled_from {w, h} and result.note say so and that `full: true` gives the full image. A picture
+// that cannot be decoded is returned as it is when it fits (result.note says why), else result_too_large. Errors pass through.
+json apply_compact(json out, const std::string &format, int quality);
+// The same for a capture whose image is the engine's own JPEG (source engine_jpeg): shrunk and re-encoded only when the picture is
+// wider than kCompactMaxWidth; otherwise (or when the JPEG cannot be decoded) it is returned as it is.
+json apply_compact_jpeg(json out, int quality);
 
 }  // namespace imagecap

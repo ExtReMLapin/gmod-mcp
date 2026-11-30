@@ -185,12 +185,12 @@ json post_steps(const Prepared &p, const std::vector<uiinput::Step> &steps, int 
     return nullptr;  // a wait that timed out is not an error: the input was posted
 }
 
-// The optional screenshot, after the wait. Same image as the `screenshot` tool without arguments: the game window as it is, by
-// the render capture when a map is loaded and by the engine's own jpeg command otherwise (main menu, a dialog, a loading screen), at
-// the size the coordinates of ui_click are read on.
+// The optional screenshot, after the wait. Same image as `screenshot {full: true}`: the game window as it is, by the render capture
+// when a map is loaded and by the engine's own jpeg command otherwise (main menu, a dialog, a loading screen), at the size the
+// coordinates of ui_click are read on (Issue #40: not the compact default, which would need screenshot_size on the next click).
 void attach_screenshot(const json &a, json &out) {
     if (!a.value("screenshot_after", false)) return;
-    json shot = take_screenshot(json::object());
+    json shot = take_screenshot(json{{"full", true}});
     if (shot.value("ok", false)) {
         out["image"] = shot["image"];
         out["result"]["screenshot"] = shot["result"];
@@ -306,7 +306,7 @@ void register_ui() {
         "first, e.g. console_exec gameui_activate); out_of_bounds (ui_click only: the point is outside the image or window). The "
         "input is posted to the game's own window (PostMessage): the user's real cursor does not move and no window takes the focus.";
     json wait_frames = {{"type", "integer"}, {"minimum", 0}, {"maximum", 600}, {"description", "Frames to wait after the last message so the UI reacts (default 5; a light test client runs at 20 fps)."}};
-    json shot_after = {{"type", "boolean"}, {"description", "Also return a screenshot after the wait (same image as `screenshot`: the render capture with a map loaded, the engine's own jpeg command at the main menu, in a dialog or on a loading screen)."}};
+    json shot_after = {{"type", "boolean"}, {"description", "Also return a screenshot after the wait (full size, like `screenshot {full: true}`: the render capture with a map loaded, the engine's own jpeg command at the main menu, in a dialog or on a loading screen)."}};
     json allow = {{"type", "boolean"}, {"description", "Post into a game that instances_launch did not start (the user's own). Default false."}};
 
     mcp::register_tool(
@@ -314,7 +314,7 @@ void register_ui() {
          "Clicks (or scrolls the wheel) at a point of the game window: use it for what has no console command, the buttons of VGUI2 "
          "dialogs (\"Disconnected by the server\" > Close), Derma panels and the menu's HTML. Take the coordinates from a `screenshot` "
          "(coords \"screenshot\", the default: pixels of that image, origin top-left; if the image you read has another size than the "
-         "game window's, e.g. a screenshot with w/h, pass screenshot_size [w, h] and the point is scaled) or give coords \"window\" "
+         "game window's, e.g. a default screenshot (shrunk to 960 px) or one with w/h, pass screenshot_size [w, h] and the point is scaled) or give coords \"window\" "
          "(pixels of the window's client area, title bar excluded). DPI scaling is handled: the result says the window size, DPI and "
          "the scale applied. Posts WM_MOUSEMOVE, then the button down and up (double: down, up, double-click, up) one frame apart, or "
          "WM_MOUSEMOVE and one WM_MOUSEWHEEL (wheel: notches, positive = up). Result: {sent: [messages], at: {x, y} (client pixels), "
