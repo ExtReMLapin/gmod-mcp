@@ -91,7 +91,7 @@ The agent runtime (global table `__mcpagent`) is re-injected automatically.
 1. `status`: available realms, map, fps, age of the main thread's last tick.
 2. `map_load {map:"gm_construct"}` waits until client AND server are ready (timeout).
 3. Iterate: `lua_check` (syntax and unknown globals before running anything; `path` takes a whole addon folder), `lua_reload` after editing an addon file (it runs the file again in every realm it belongs to; on a client connected to a separate server, include() would only find the copy that server sent), `lua_exec`, `lua_exec_file`, `ents_find`, `trace`, `trace_through`, `screenshot_from`, `debug_draw`...
-4. Check: `errors_since {cursor}` and `console_read {cursor}` (monotonic cursors; `lost` > 0 = lines lost).
+4. Check: `errors_since {cursor}` (grouped by message, 20 groups at most; `group_by: "none"` for the raw list) and `console_read {cursor}` (monotonic cursors; `lost` > 0 = lines lost).
 5. Test: `tests_run {realm, path}` (GLuaTest format: `return { groupName=..., cases={ {name=..., func=function() expect(1).to.equal(1) end} } }`).
 
 ## Temporary Lua files
@@ -385,7 +385,7 @@ fields, all plain sentences for you, present only when they apply:
   burst of Lua errors (20 or more in 5 s) since your last call; it names the message, its source, the hook when known and the count:
   a hook added by `lua_exec` that fails keeps failing until removed (`hook.Remove`), and floods the user's game. `errors_dropped`
   (`errors_since`, `instances_list`): the 2000 kept errors overflowed, the oldest were dropped. `repeated_errors` (`errors_since`): most of the
-  list is one message, use `group_by: "message"`. Only the plugin adds `lua_error_spam` (not a client that talks to the game's port directly).
+  list is one message (the default grouped answer already collapses it). Only the plugin adds `lua_error_spam` (not a client that talks to the game's port directly).
 - `waited_s` / `waited_reason`: the call waited for another launch or map load (see "Launches and map loads").
 A number the game cannot hold is `null`, never a string: JSON has no NaN or infinity, so a non-finite value (NaN, +-infinity,
 a coordinate or a "1e999" that overflows a double) reads `null` where a number is expected (`distance`, `pos`, `eye_ang`,
@@ -498,8 +498,8 @@ types text (only what the machine's ANSI code page keeps, see below). Click a te
   panel: `entry:SetText("...")` on a DTextEntry; `SetValue` does nothing while the entry has the focus a click gave it). A letter,
   a digit or space as `key` is typed as a character (`WM_CHAR`), not pressed.
 - `screenshot` works at the main menu, in a dialog and on a loading screen too (no client realm): it uses the engine's own
-  `jpeg` command (`source: "engine_jpeg"`, chosen by itself when no map is loaded), at the size ui_click's coordinates are read
-  on, so read the point on that image and click. `screenshot_after` does the same. See "Screenshots".
+  `jpeg` command (`source: "engine_jpeg"`, chosen by itself when no map is loaded), read the point on that image and click
+  (the default image is shrunk to 960 px: pass its size as `screenshot_size`, or take it with `full: true`). `screenshot_after` returns the full-size image. See "Screenshots".
 
 ## Screenshots
 `screenshot` has two sources (`source`, default `auto`; the result says which one it used). `render`: the engine's capture of
@@ -513,15 +513,21 @@ jpeg_quality, left alone): `format`, `w`, `h`, `quality`, `crop`, `scale` and `s
 `ignored`. No `Wrote` line within 4 s gives `capture_timeout` (game minimized or frozen); a file that cannot be taken gives
 `capture_failed` and is left in place.
 
-Size: no image over 8 MB once encoded is ever returned (an MCP client drops the whole connection above 16 MB per message, and the
-game tools are gone for the session). A `png` without `w`/`h` is a full window and can be that big: the module retakes it as a
+Default size: a `screenshot` (or `screenshot_from`) without `w`, `h`, `crop`, `scale` or `full: true` is shrunk to at most 960 px wide
+(same aspect ratio, never enlarged) and sent as a JPEG at quality 80; the result gives the size
+returned (`w`, `h`), `downscaled_from` and a note, and `full: true` returns the full window. A `crop` is taken at native pixels. The
+coordinates of `ui_click` are read on the image you got: for a shrunk one pass `screenshot_size: [w, h]` (`screenshot_after` returns the
+full-size image, so its coordinates need nothing). The engine_jpeg source is shrunk the same way.
+
+Size cap: no image over 8 MB once encoded is ever returned (an MCP client drops the whole connection above 16 MB per message, and the
+game tools are gone for the session). A `png` with `full: true` and without `w`/`h` is a full window and can be that big: the module retakes it as a
 JPEG (quality 90, then 70, 50, 30) and says so (`size_capped: true`, `requested_format`, `quality`); when nothing fits the call fails
 with `result_too_large` and no image. The bridge also never writes one message above 12 MB, whatever the tool.
 
 Small HUD elements: `crop {x, y, w, h}` captures only that rectangle of the picture, `scale` (1-16, `scale_filter` nearest or
 smooth) enlarges it as a PNG: `{crop: {x: 20, y: 280, w: 90, h: 60}, scale: 8}`. Without `w`/`h` the picture is the window with
-its HUD; with `w`/`h` the view is rendered again without the HUD, so use crop + scale to see the HUD larger. Take the window at its
-real size (no `w`/`h`) and crop in its pixels.
+its HUD; with `w`/`h` the view is rendered again without the HUD, so use crop + scale to see the HUD larger. Crop in the window's own
+pixels (no `w`/`h`); a crop is not shrunk.
 
 ## Small pitfalls
 - **Map load and InitPostEntity.** `InitPostEntity` and `Initialize` have already run when `map_load` returns. A hook added with

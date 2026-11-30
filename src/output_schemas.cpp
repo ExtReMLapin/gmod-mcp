@@ -171,8 +171,8 @@ json build(const std::string &tool) {
         s["console_read"] = obj({{"lines", arr(console_line())}, {"next_cursor", N}, {"lost", N}, {"oldest", N}, {"capture", S}},
                                 {"lines", "next_cursor"});
         s["console_buffer"] = obj({{"capacity", N}, {"cursor", N}}, {"capacity", "cursor"});
-        // `errors` in the default output, `groups` + `groups_total` with group_by (issue #11): neither is required.
-        s["errors_since"] = obj({{"errors", ANYS}, {"groups", ANYS}, {"groups_total", N}, {"next_cursor", N}, {"lost", N}, {"map_load", N}, {"map", ANY}},
+        // `groups` + `groups_total` in the default output, `errors` with group_by "none" (issue #11): neither is required.
+        s["errors_since"] = obj({{"errors", ANYS}, {"groups", ANYS}, {"groups_total", N}, {"groups_omitted", N}, {"errors_omitted", N}, {"hint", S}, {"next_cursor", N}, {"lost", N}, {"map_load", N}, {"map", ANY}},
                                 {"next_cursor"});
         s["errors_clear"] = obj({{"cleared", B}, {"next_cursor", N}}, {"cleared", "next_cursor"});
         json convar = obj({{"name", S}, {"flags", N}, {"flag_names", STRS}, {"help", S}, {"default", S}, {"value", NS}, {"number", N},
@@ -221,7 +221,7 @@ json build(const std::string &tool) {
         json shot = obj({{"format", S}, {"w", N}, {"h", N}, {"screen_w", N}, {"screen_h", N}, {"bytes", N}, {"method", S}, {"camera_restored", B},
                          {"source", S}, {"capture_ms", N}, {"file", S}, {"file_deleted", B}, {"ignored", STRS}, {"note", S}, {"warning", S},
                          {"size_capped", B}, {"requested_format", S}, {"quality", N}, {"scale", N}, {"scale_requested", N}, {"scale_filter", S},
-                         {"scaled_from", Obj}, {"crop", Obj}},
+                         {"scaled_from", Obj}, {"downscaled_from", Obj}, {"crop", Obj}},
                         {"bytes"});
         s["screenshot"] = shot;
         s["screenshot_from"] = shot;

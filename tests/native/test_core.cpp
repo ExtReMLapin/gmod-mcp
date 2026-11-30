@@ -158,11 +158,11 @@ static void test_errors_map_tags() {
     console::push_error(json{{"realm", "server"}, {"message", "old map error"}});
     agent::note_map_load_start("gm_new");
     console::push_error(json{{"realm", "client"}, {"message", "new map error"}});
-    json all = mcp::call_tool("errors_since", json{{"cursor", 0}}).value("structuredContent", json::object());
+    json all = mcp::call_tool("errors_since", json{{"group_by", "none"}, {"cursor", 0}}).value("structuredContent", json::object());
     CHECK(all["errors"].size() == 2);
     CHECK(all["errors"].size() == 2 && all["errors"][0].value("map", "") == "gm_old" && all["errors"][1].value("map", "") == "gm_new");
     CHECK(all["errors"].size() == 2 && all["errors"][1].value("map_load", 0) == all["errors"][0].value("map_load", 0) + 1);
-    json cur = mcp::call_tool("errors_since", json{{"cursor", 0}, {"since_map_load", true}}).value("structuredContent", json::object());
+    json cur = mcp::call_tool("errors_since", json{{"group_by", "none"}, {"cursor", 0}, {"since_map_load", true}}).value("structuredContent", json::object());
     CHECK(cur["errors"].size() == 1 && cur["errors"][0].value("message", "") == "new map error");
     CHECK(cur.value("map_load", 0) == all["errors"][1].value("map_load", -1));
 }
@@ -176,15 +176,15 @@ static void test_errors_filter_before_limit() {
     agent::note_map_load_start("gm_cur");
     console::push_error(json{{"realm", "server"}, {"message", "current 1"}});
     console::push_error(json{{"realm", "client"}, {"message", "current 2"}});
-    json r = mcp::call_tool("errors_since", json{{"cursor", 0}, {"limit", 100}, {"since_map_load", true}}).value("structuredContent", json::object());
+    json r = mcp::call_tool("errors_since", json{{"group_by", "none"}, {"cursor", 0}, {"limit", 100}, {"since_map_load", true}}).value("structuredContent", json::object());
     CHECK(r["errors"].size() == 2 && r["errors"][0].value("message", "") == "current 1");
     // The limit counts kept errors only, and next_cursor lets the caller continue exactly after the last one returned.
-    json r1 = mcp::call_tool("errors_since", json{{"cursor", 0}, {"limit", 1}, {"since_map_load", true}}).value("structuredContent", json::object());
+    json r1 = mcp::call_tool("errors_since", json{{"group_by", "none"}, {"cursor", 0}, {"limit", 1}, {"since_map_load", true}}).value("structuredContent", json::object());
     CHECK(r1["errors"].size() == 1 && r1["errors"][0].value("message", "") == "current 1");
-    json r2 = mcp::call_tool("errors_since", json{{"cursor", r1.value("next_cursor", 0)}, {"limit", 1}, {"since_map_load", true}}).value("structuredContent", json::object());
+    json r2 = mcp::call_tool("errors_since", json{{"group_by", "none"}, {"cursor", r1.value("next_cursor", 0)}, {"limit", 1}, {"since_map_load", true}}).value("structuredContent", json::object());
     CHECK(r2["errors"].size() == 1 && r2["errors"][0].value("message", "") == "current 2");
     // The realm filter too.
-    json rc = mcp::call_tool("errors_since", json{{"cursor", 0}, {"limit", 1}, {"realm", "client"}}).value("structuredContent", json::object());
+    json rc = mcp::call_tool("errors_since", json{{"group_by", "none"}, {"cursor", 0}, {"limit", 1}, {"realm", "client"}}).value("structuredContent", json::object());
     CHECK(rc["errors"].size() == 1 && rc["errors"][0].value("message", "") == "current 2");
 }
 
@@ -197,7 +197,7 @@ static void test_errors_group_by_message() {
     for (int i = 0; i < 5; ++i) console::push_error(json{{"realm", i == 4 ? "client" : "server"}, {"message", "spam"}, {"time", 2.0 + i}});
     console::push_error(json{{"realm", "server"}, {"message", "twice"}, {"time", 10.0}});
     console::push_error(json{{"realm", "server"}, {"message", "twice"}, {"time", 11.0}});
-    json plain = mcp::call_tool("errors_since", json{{"cursor", 0}}).value("structuredContent", json::object());
+    json plain = mcp::call_tool("errors_since", json{{"group_by", "none"}, {"cursor", 0}}).value("structuredContent", json::object());
     CHECK(plain["errors"].size() == 8 && !plain.contains("groups"));  // default output unchanged
     json r = mcp::call_tool("errors_since", json{{"cursor", 0}, {"group_by", "message"}});
     CHECK(!r.value("isError", true));
@@ -225,7 +225,43 @@ static void test_errors_group_by_message() {
     CHECK(bad.value("isError", false));
 }
 
+// Issue #11 (last comment): errors_since answers grouped by default, at most 20 groups (most frequent first: a flood is what
+// fills the answer, and the groups cut are the rare ones, counted); group_by "none" or any other explicit form gives the list.
+static void test_errors_default_grouped() {
+    console::errors_clear();
+    agent::note_map_load_start("gm_dg");
+    for (int i = 0; i < 30; ++i) console::push_error(json{{"realm", "server"}, {"message", "spam"}, {"time", 1.0 + i}});
+    for (int i = 0; i < 24; ++i) console::push_error(json{{"realm", "client"}, {"message", "distinct " + std::to_string(i)}, {"time", 50.0 + i}});
+    json d = mcp::call_tool("errors_since", json{{"cursor", 0}}).value("structuredContent", json::object());
+    CHECK(d.contains("groups") && !d.contains("errors"));
+    CHECK(d["groups"].size() == 20 && d.value("groups_total", 0) == 25);
+    CHECK(d["groups"].size() == 20 && d["groups"][0].value("message", "") == "spam" && d["groups"][0].value("count", 0) == 30);
+    CHECK(d.value("groups_omitted", 0) == 5 && d.value("errors_omitted", 0) == 5);
+    CHECK(d.contains("hint") && d["hint"].get<std::string>().find("group_by") != std::string::npos &&
+          d["hint"].get<std::string>().find("none") != std::string::npos && d["hint"].get<std::string>().find("limit") != std::string::npos);
+    CHECK(d.value("next_cursor", 0) > 0 && d.contains("map_load"));
+    // Nothing left out: no omitted figures, no hint.
+    json some = mcp::call_tool("errors_since", json{{"cursor", 0}, {"pattern", "distinct 1"}}).value("structuredContent", json::object());
+    CHECK(some["groups"].size() == 11 && !some.contains("groups_omitted") && !some.contains("hint"));
+    // An explicit limit still caps the groups.
+    json l = mcp::call_tool("errors_since", json{{"cursor", 0}, {"limit", 3}}).value("structuredContent", json::object());
+    CHECK(l["groups"].size() == 3 && l.value("groups_omitted", 0) == 22 && l.value("errors_omitted", 0) == 22);
+    // An explicit limit above the default shows more groups.
+    json big = mcp::call_tool("errors_since", json{{"cursor", 0}, {"limit", 100}}).value("structuredContent", json::object());
+    CHECK(big["groups"].size() == 25 && !big.contains("groups_omitted"));
+    // The raw list on request, with its own default limit of 100.
+    json raw = mcp::call_tool("errors_since", json{{"cursor", 0}, {"group_by", "none"}}).value("structuredContent", json::object());
+    CHECK(raw.contains("errors") && !raw.contains("groups") && raw["errors"].size() == 54);
+    json rawl = mcp::call_tool("errors_since", json{{"cursor", 0}, {"group_by", "none"}, {"limit", 2}}).value("structuredContent", json::object());
+    CHECK(rawl["errors"].size() == 2);
+    // An explicit "message" is the same as the default.
+    json m = mcp::call_tool("errors_since", json{{"cursor", 0}, {"group_by", "message"}}).value("structuredContent", json::object());
+    CHECK(m["groups"].size() == 20 && m.value("groups_omitted", 0) == 5);
+    console::errors_clear();
+}
+
 static json errs_call(json a) {
+    if (!a.contains("group_by")) a["group_by"] = "none";  // since the default is grouped, the list tests ask for the list
     json r = mcp::call_tool("errors_since", a);
     return r.value("structuredContent", json::object());
 }
@@ -542,7 +578,7 @@ static void test_frictions_small() {
 }
 
 static json errs_current(const char *realm = nullptr) {
-    json a{{"cursor", 0}, {"since_map_load", true}};
+    json a{{"cursor", 0}, {"since_map_load", true}, {"group_by", "none"}};
     if (realm) a["realm"] = realm;
     return mcp::call_tool("errors_since", a).value("structuredContent", json::object());
 }
@@ -608,7 +644,7 @@ static void test_errors_load_stamp_order() {
     }
     json d = errs_current();
     CHECK(d["errors"].size() == 2 && has_msg(d, "d3 early") && has_msg(d, "d3"));
-    json all = mcp::call_tool("errors_since", json{{"cursor", 0}}).value("structuredContent", json::object());
+    json all = mcp::call_tool("errors_since", json{{"group_by", "none"}, {"cursor", 0}}).value("structuredContent", json::object());
     CHECK(all["errors"].size() == 5);
 }
 
@@ -3297,6 +3333,36 @@ static void test_screenshot_engine_jpeg() {
         CHECK(!r.value("isError", false));
         if (!r.value("isError", false)) CHECK(r["structuredContent"].value("ignored", json::array()) == json::array({"crop", "scale", "scale_filter"}));
     }
+    // Issue #40: the engine's JPEG of a wide screen is shrunk to 960 px by default, and kept as it is with full: true (or when small).
+    {
+        imagecap::Rgb wide;
+        wide.w = 1920;
+        wide.h = 1080;
+        wide.px.resize((size_t)wide.w * wide.h * 3);
+        for (int y = 0; y < wide.h; ++y)
+            for (int x = 0; x < wide.w; ++x) {
+                unsigned char *p = &wide.px[((size_t)y * wide.w + x) * 3];
+                p[0] = (unsigned char)(x * 255 / wide.w);
+                p[1] = (unsigned char)(y * 255 / wide.h);
+                p[2] = (unsigned char)(((x / 64) + (y / 64)) % 2 ? 200 : 40);
+            }
+        std::string normal = picture;
+        picture = imagecap::encode_jpeg(wide, 90);
+        CHECK(!picture.empty());
+        json r = mcp::call_tool("screenshot", json{{"source", "engine_jpeg"}});
+        CHECK(!r.value("isError", false));
+        if (!r.value("isError", false)) {
+            const json &sc = r["structuredContent"];
+            CHECK(sc.value("w", 0) == 960 && sc.value("h", 0) == 540 && sc.value("screen_w", 0) == 1920 && sc.value("screen_h", 0) == 1080);
+            CHECK(sc["downscaled_from"] == json({{"w", 1920}, {"h", 1080}}) && contains(sc.value("note", ""), "full: true"));
+            CHECK(image_of(r).value("mimeType", "") == "image/jpeg" && util::base64_decode(image_of(r).value("data", "")).size() < picture.size());
+        }
+        json full = mcp::call_tool("screenshot", json{{"source", "engine_jpeg"}, {"full", true}});
+        CHECK(!full.value("isError", false));
+        if (!full.value("isError", false))
+            CHECK(full["structuredContent"].value("w", 0) == 1920 && !full["structuredContent"].contains("downscaled_from") && util::base64_decode(image_of(full).value("data", "")) == picture);
+        picture = normal;
+    }
     // Issue #17: an image over the cap is never sent (a client drops the whole connection above 16 MB per message): the engine's
     // JPEG cannot be made smaller here, so the answer is result_too_large with no image, and the file is still deleted.
     {
@@ -3349,7 +3415,7 @@ static void test_screenshot_engine_jpeg() {
             json en = shot->input_schema["properties"]["source"]["enum"];
             CHECK(en == json::array({"auto", "render", "engine_jpeg"}));
         }
-        for (const char *part : {"engine_jpeg", "main menu", "jpeg", "source", "capture_timeout", "capture_failed", "deletes it", "cover", "ignored", "jpeg_quality"})
+        for (const char *part : {"engine_jpeg", "main menu", "jpeg", "source", "capture_timeout", "capture_failed", "deletes it", "cover", "ignored", "full: true", "960"})
             CHECK(contains(shot->description, part));
         CHECK(!contains(shot->description, "Windows Graphics Capture") && !contains(shot->description, "window_capture"));
         CHECK(!contains(shot->description, "writes no file"));
@@ -3923,6 +3989,7 @@ int main(int argc, char **argv) {
     test_errors_map_tags();
     test_errors_filter_before_limit();
     test_errors_group_by_message();
+    test_errors_default_grouped();
     test_errors_source_and_pattern_filters();
     test_errors_group_source_and_hook();
     test_errors_warnings();

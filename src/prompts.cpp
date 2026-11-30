@@ -77,9 +77,9 @@ static std::string body(const std::string &name, const json &a) {
     if (name == "debug-errors") {
         std::string realm = arg(a, "realm");
         return "Debug the recent Lua errors of the running Garry's Mod instance" + (realm.empty() ? "" : " (realm " + realm + ")") +
-               ".\n\n1. Call errors_since with cursor 0 and group_by \"message\" to list them" +
+               ".\n\n1. Call errors_since with cursor 0 to list them" +
                (realm.empty() ? std::string() : std::string(" (pass realm \"") + realm + "\")") +
-               " (one entry per message and source; note counts and realms; `source` or `pattern` keep only your addon's errors).\n"
+               " (grouped by default: one entry per message and source, 20 at most; note counts and realms; `source` or `pattern` keep only your addon's errors).\n"
                "2. For each distinct error, read the stack, open the source file (lua_file_read for the temporary directory, or the "
                "addon file on disk) and find the root cause.\n"
                "3. Check any API you suspect with api_search / wiki_page.\n"

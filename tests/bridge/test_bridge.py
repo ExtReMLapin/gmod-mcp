@@ -2207,7 +2207,7 @@ def case_retex():
     # Errors of the current map only.
     ex("timer.Simple(0, function() error('retex current map error') end)")
     time.sleep(1)
-    sc, err = call("errors_since", {"cursor": 0, "since_map_load": True})
+    sc, err = call("errors_since", {"cursor": 0, "since_map_load": True, "group_by": "none"})
     errs = sc.get("errors", [])
     check("RETEX errors_since since_map_load: current map's errors, tagged", errs and all(e.get("map_load") == sc.get("map_load") for e in errs)
           and any("retex current map error" in e.get("message", "") for e in errs), sc)
@@ -2869,13 +2869,13 @@ def case_fixes_live():
     call("map_load", dict(I, map="gm_construct", timeout_s=120), 180)
     con, _ = call("console_read", dict(I, regex="mcp .*autorun|not loaded|mcpagent", limit=40))
     print("   console:", [l.get("text") for l in con.get("lines", [])][-12:], flush=True)
-    sc, err = call("errors_since", dict(I, cursor=0, since_map_load=True))
+    sc, err = call("errors_since", dict(I, cursor=0, since_map_load=True, group_by="none"))
     msgs = [e.get("message", "") for e in sc.get("errors", [])]
     cur = sc.get("map_load")
     check("FIXES since_map_load lists the autorun errors raised while this map loaded",
           all(any(t in m for m in msgs) for t in ("mcp shared autorun error", "mcp server autorun error", "mcp early server autorun error"))
           and all(e.get("map_load") == cur for e in sc.get("errors", [])), {"map_load": cur, "messages": msgs})
-    sc_all, _ = call("errors_since", dict(I, cursor=0))
+    sc_all, _ = call("errors_since", dict(I, cursor=0, group_by="none"))
     n_all = len([e for e in sc_all.get("errors", []) if "mcp server autorun error" in e.get("message", "")])
     n_cur = len([m for m in msgs if "mcp server autorun error" in m])
     check("FIXES the previous map's copy of the error is not in since_map_load", n_all >= 2 and n_cur == 1, {"all": n_all, "current": n_cur})

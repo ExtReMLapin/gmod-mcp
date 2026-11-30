@@ -30,6 +30,23 @@
 - **`tests_run {path: [...], exclude: [...]}`** (issue #36): `path` may be an array of files and globs (each file runs once, in
   order), and `exclude` an array of globs to leave out (`cl_slow*.lua` matches a file name, `old/**` the end of a path); the answer
   says how many files it removed (`excluded`). A path of the array that matches nothing is named in the `not_found` error.
+Built from agent feedback on token cost: the default answer of a tool is the compact one, the long form is one argument away.
+
+### Changed defaults
+
+- **Changed default: `errors_since` is grouped by message** (issue #11, last comment). Without `group_by` the answer is
+  `{groups, groups_total, next_cursor, ...}`: one entry per message and source with its count, first and last time, source and hook,
+  most frequent first (a flood is what fills the answer; the groups cut are the rare ones, and they are counted), at most 20
+  groups (`limit` changes it). When groups are left out the answer says `groups_omitted`, `errors_omitted` and a one-line `hint`.
+  The raw list is `group_by: "none"` (its `limit` still defaults to 100); `group_by: "message"` is the same as the default. A script
+  that read `errors` without `group_by` must now pass `group_by: "none"`. The plugin's own `lua_error_spam` check is unchanged.
+- **Changed default: `screenshot` and `screenshot_from` are smaller** (issue #40). Without `w`, `h`, `crop`, `scale` or `full: true`,
+  the window is captured losslessly, shrunk to at most 960 px wide (same aspect ratio, never enlarged) and sent as a JPEG at quality
+  80 (the `format` and `quality` you name are kept; a JPEG encoder and decoder were written for this, no new dependency). The
+  result says its size (`w`, `h`), `downscaled_from` and a note; `full: true` returns the full window as before. A `crop` is still taken
+  at native pixels. The engine's own JPEG (`source: "engine_jpeg"`, the main menu) is shrunk the same way. `ui_click` needs
+  `screenshot_size: [w, h]` for a point read on a shrunk image (the result's note says so); `screenshot_after` of `ui_click` / `ui_key`
+  stays at the full size, so its coordinates need nothing.
 
 ## 0.3.8
 

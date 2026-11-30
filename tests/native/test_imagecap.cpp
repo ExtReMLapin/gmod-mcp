@@ -1,5 +1,6 @@
 // Issue #17 and Issue #11 (item 8): the size cap of the images a tool returns, and the PNG decode / scale / encode behind
 // `screenshot {crop, scale}` (src/imagecap.cpp). No game, no Lua.
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -10,6 +11,8 @@
 #include "imagecap.h"
 #include "util.h"
 #include "png_fixtures.h"
+#include "jpeg_fixtures.h"
+#include "enginejpeg.h"
 
 using namespace imagecap;
 
@@ -271,7 +274,248 @@ static void test_apply_scale() {
     CHECK(!r.value("ok", true) && r["error"].value("code", "") == "capture_failed");
 }
 
+// --- Issue #40: the compact default of screenshot ---
+
+// The pixel formula of tests/native/tools/gen_jpeg_fixtures.py (smooth, so a lossy codec stays close to it).
+static void fixture_px(int x, int y, int out[3]) {
+    out[0] = (x * 7 + y * 2) % 256;
+    out[1] = (y * 5 + x) % 256;
+    out[2] = (x * 3 + y * 3) % 256;
+}
+static Rgb fixture_rgb(int w, int h) {
+    Rgb r;
+    r.w = w;
+    r.h = h;
+    r.px.resize((size_t)w * h * 3);
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x) {
+            int p[3];
+            fixture_px(x, y, p);
+            for (int k = 0; k < 3; ++k) r.px[((size_t)y * w + x) * 3 + k] = (unsigned char)p[k];
+        }
+    return r;
+}
+// A picture with soft gradients and a few hard edges, any size: stands for a game frame.
+static Rgb scene(int w, int h) {
+    Rgb r;
+    r.w = w;
+    r.h = h;
+    r.px.resize((size_t)w * h * 3);
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x) {
+            bool box = x > w / 4 && x < w / 2 && y > h / 3 && y < 2 * h / 3;
+            unsigned char *p = &r.px[((size_t)y * w + x) * 3];
+            p[0] = (unsigned char)(box ? 230 : 40 + x * 150 / w);
+            p[1] = (unsigned char)(box ? 60 : 30 + y * 180 / h);
+            p[2] = (unsigned char)(box ? 20 : 90 + (x + y) * 60 / (w + h));
+        }
+    return r;
+}
+// Mean absolute error per channel between two pictures of the same size.
+static double mean_abs_err(const Rgb &a, const Rgb &b) {
+    if (a.w != b.w || a.h != b.h) return 1e9;
+    double sum = 0;
+    for (size_t i = 0; i < a.px.size(); ++i) sum += std::abs((int)a.px[i] - (int)b.px[i]);
+    return sum / (double)a.px.size();
+}
+
+static json png_capture(const Rgb &img) {
+    std::string png = encode_png(img);
+    json res = {{"format", "png"}, {"w", img.w}, {"h", img.h}, {"screen_w", img.w}, {"screen_h", img.h}, {"bytes", png.size()}, {"method", "backbuffer"}};
+    return json{{"ok", true}, {"result", res}, {"image", {{"data", util::base64_encode(png)}, {"mimeType", "image/png"}}}};
+}
+
+static void test_compact_decision() {
+    // Which calls get the compact default: only those without any size option.
+    CHECK(wants_compact(json::object()));
+    CHECK(wants_compact(json{{"format", "png"}, {"quality", 50}, {"source", "render"}}));
+    CHECK(wants_compact(json{{"full", false}}));
+    CHECK(!wants_compact(json{{"full", true}}));
+    CHECK(!wants_compact(json{{"w", 800}}) && !wants_compact(json{{"h", 600}}));
+    CHECK(!wants_compact(json{{"crop", {{"x", 0}, {"y", 0}, {"w", 10}, {"h", 10}}}}));  // a crop stays at native pixels
+    CHECK(!wants_compact(json{{"scale", 4}}));
+    // The size: at most 960 wide, same aspect ratio, never enlarged.
+    CompactSize a = compact_size(1920, 1080);
+    CHECK(a.shrunk && a.w == 960 && a.h == 540);
+    a = compact_size(2560, 1440);
+    CHECK(a.shrunk && a.w == 960 && a.h == 540);
+    a = compact_size(1280, 1024);
+    CHECK(a.shrunk && a.w == 960 && a.h == 768);
+    a = compact_size(961, 600);
+    CHECK(a.shrunk && a.w == 960 && a.h == 599);
+    a = compact_size(960, 540);
+    CHECK(!a.shrunk && a.w == 960 && a.h == 540);
+    a = compact_size(640, 360);
+    CHECK(!a.shrunk && a.w == 640 && a.h == 360);
+    a = compact_size(5000, 1);
+    CHECK(a.shrunk && a.w == 960 && a.h == 1);  // never a zero height
+}
+
+static void test_downscale() {
+    Rgb flat;
+    flat.w = 8;
+    flat.h = 6;
+    flat.px.assign(8 * 6 * 3, 0);
+    for (size_t i = 0; i < flat.px.size(); i += 3) {
+        flat.px[i] = 10;
+        flat.px[i + 1] = 200;
+        flat.px[i + 2] = 77;
+    }
+    Rgb f = downscale(flat, 3, 2);
+    bool same = f.w == 3 && f.h == 2;
+    for (size_t i = 0; i < f.px.size(); i += 3) same = same && f.px[i] == 10 && f.px[i + 1] == 200 && f.px[i + 2] == 77;
+    CHECK(same);  // a flat picture stays flat, whatever the (non-integer) ratio
+    // 2x2 blocks average exactly.
+    Rgb q;
+    q.w = 4;
+    q.h = 2;
+    q.px = {0, 0, 0, 100, 100, 100, 10, 20, 30, 10, 20, 30, 100, 100, 100, 0, 0, 0, 10, 20, 30, 10, 20, 30};
+    Rgb d = downscale(q, 2, 1);
+    CHECK(d.w == 2 && d.h == 1 && d.px[0] == 50 && d.px[1] == 50 && d.px[2] == 50 && d.px[3] == 10 && d.px[4] == 20 && d.px[5] == 30);
+    // A fractional ratio (5 -> 2) weighs the shared pixel: [0,2.5) and [2.5,5): the middle sample counts half in each.
+    Rgb row;
+    row.w = 5;
+    row.h = 1;
+    row.px = {0, 0, 0, 0, 0, 0, 100, 100, 100, 200, 200, 200, 200, 200, 200};
+    Rgb r2 = downscale(row, 2, 1);
+    CHECK(r2.w == 2 && r2.px[0] == 20 && r2.px[3] == 180);  // (0+0+50)/2.5 = 20; (50+200+200)/2.5 = 180
+    // Never enlarges.
+    Rgb big = downscale(q, 40, 20);
+    CHECK(big.w == 4 && big.h == 2 && big.px == q.px);
+    Rgb nothing = downscale(Rgb(), 2, 2);
+    CHECK(nothing.w == 0 && nothing.px.empty());
+}
+
+static void test_jpeg_codec() {
+    // Round trip of our own encoder through our own decoder: sizes and quality.
+    Rgb src = scene(100, 61);  // not a multiple of 8 or 16
+    std::string j = encode_jpeg(src, 90);
+    CHECK(j.size() > 4 && (unsigned char)j[0] == 0xff && (unsigned char)j[1] == 0xd8 && (unsigned char)j[j.size() - 2] == 0xff && (unsigned char)j[j.size() - 1] == 0xd9);
+    int w = 0, h = 0;
+    CHECK(enginejpeg::jpeg_size(j, w, h) && w == 100 && h == 61);
+    Rgb back;
+    std::string err;
+    CHECK(decode_jpeg(j, back, err) && back.w == 100 && back.h == 61);
+    CHECK(mean_abs_err(src, back) < 4.0);
+    std::string lo = encode_jpeg(src, 30);
+    CHECK(lo.size() < j.size());  // a lower quality is smaller
+    Rgb back_lo;
+    CHECK(decode_jpeg(lo, back_lo, err) && mean_abs_err(src, back_lo) < 10.0 && mean_abs_err(src, back_lo) >= mean_abs_err(src, back) - 0.01);
+    // Noise exercises every Huffman symbol (long runs, large coefficients): it must encode and decode.
+    Rgb noise = make_rgb(64, 48, 11);
+    std::string jn = encode_jpeg(noise, 95);
+    Rgb noise_back;
+    CHECK(!jn.empty() && decode_jpeg(jn, noise_back, err) && noise_back.w == 64 && noise_back.h == 48);
+    // One pixel, and a picture that cannot be encoded.
+    Rgb one;
+    one.w = 1;
+    one.h = 1;
+    one.px = {200, 100, 50};
+    Rgb one_back;
+    CHECK(decode_jpeg(encode_jpeg(one, 90), one_back, err) && one_back.w == 1 && std::abs((int)one_back.px[0] - 200) < 8 && std::abs((int)one_back.px[1] - 100) < 8);
+    CHECK(encode_jpeg(Rgb(), 90).empty());
+    // For a cross-check with another JPEG reader (see TESTS.md): GMCP_JPEG_DUMP names a file that receives the 100x61 picture
+    // and GMCP_JPEG_DUMP_NOISE (if set) the noisy one.
+    if (const char *dump = std::getenv("GMCP_JPEG_DUMP")) std::ofstream(dump, std::ios::binary).write(j.data(), (std::streamsize)j.size());
+    if (const char *dump = std::getenv("GMCP_JPEG_DUMP_NOISE")) std::ofstream(dump, std::ios::binary).write(jn.data(), (std::streamsize)jn.size());
+    // The decoder reads what libjpeg (Pillow) wrote: 4:2:0, 4:4:4, 4:2:2, gray, with restart markers.
+    struct Fx {
+        const unsigned char *d;
+        size_t n;
+        int w, h;
+        bool gray;
+    } fx[] = {{kJpeg420, sizeof kJpeg420, 37, 21, false}, {kJpeg444, sizeof kJpeg444, 24, 16, false}, {kJpeg422, sizeof kJpeg422, 40, 18, false},
+              {kJpegGray, sizeof kJpegGray, 19, 11, true},  {kJpegRestart, sizeof kJpegRestart, 64, 40, false}};
+    for (const Fx &f : fx) {
+        Rgb got;
+        std::string e;
+        bool ok = decode_jpeg(bytes_of(f.d, f.n), got, e);
+        CHECK(ok && got.w == f.w && got.h == f.h);
+        if (!ok) continue;
+        Rgb want = fixture_rgb(f.w, f.h);
+        if (f.gray)  // the generator converted the picture to gray (ITU-R 601 luma)
+            for (size_t i = 0; i < want.px.size(); i += 3) {
+                unsigned char l = (unsigned char)std::lround(0.299 * want.px[i] + 0.587 * want.px[i + 1] + 0.114 * want.px[i + 2]);
+                want.px[i] = want.px[i + 1] = want.px[i + 2] = l;
+            }
+        CHECK(mean_abs_err(want, got) < 12.0);  // lossy, and chroma subsampling blurs the sharp wraps of the formula
+    }
+    // Refused, never a crash: progressive, not a JPEG, truncated, corrupted.
+    Rgb none;
+    CHECK(!decode_jpeg(bytes_of(kJpegProgressive, sizeof kJpegProgressive), none, err) && err.find("progressive") != std::string::npos);
+    CHECK(!decode_jpeg("not a jpeg at all", none, err) && !err.empty());
+    CHECK(!decode_jpeg("", none, err));
+    CHECK(!decode_jpeg(j.substr(0, j.size() / 2), none, err) || none.w == 100);  // cut data: refused or decoded with what there is, never a crash
+    std::string bad = j;
+    for (size_t i = j.size() / 2; i < j.size() / 2 + 40 && i < bad.size(); ++i) bad[i] = (char)(bad[i] ^ 0x5a);
+    decode_jpeg(bad, none, err);
+    CHECK(true);
+    CHECK(!decode_jpeg(j.substr(0, 10), none, err));  // cut inside the headers: refused
+}
+
+static void test_apply_compact() {
+    // A 1920x1080 window: shrunk to 960x540 JPEG, says so and how to get the full size.
+    Rgb win = scene(1920, 1080);
+    json r = apply_compact(png_capture(win), "jpeg", kCompactQuality);
+    CHECK(r.value("ok", false) && r["result"].value("w", 0) == 960 && r["result"].value("h", 0) == 540 && r["result"].value("format", "") == "jpeg");
+    CHECK(r["image"].value("mimeType", "") == "image/jpeg" && r["result"].value("quality", 0) == kCompactQuality);
+    CHECK(r["result"]["downscaled_from"] == json({{"w", 1920}, {"h", 1080}}) && r["result"].value("screen_w", 0) == 1920);
+    std::string note = r["result"].value("note", "");
+    CHECK(note.find("full: true") != std::string::npos && note.find("960x540") != std::string::npos && note.find("screenshot_size [960, 540]") != std::string::npos);
+    std::string jpg = util::base64_decode(r["image"]["data"].get<std::string>());
+    int w = 0, h = 0;
+    CHECK(enginejpeg::jpeg_size(jpg, w, h) && w == 960 && h == 540 && (size_t)r["result"].value("bytes", 0) == jpg.size());
+    Rgb got;
+    std::string err;
+    CHECK(decode_jpeg(jpg, got, err) && mean_abs_err(downscale(win, 960, 540), got) < 3.0);  // the picture is the window, reduced
+    CHECK(jpg.size() < 150000);                                                              // a game-like frame is small: the point of the default
+    // A window that is already small is not touched in size or enlarged, and there is no downscale note.
+    json small = apply_compact(png_capture(scene(640, 360)), "jpeg", kCompactQuality);
+    CHECK(small.value("ok", false) && small["result"].value("w", 0) == 640 && small["result"].value("h", 0) == 360 && !small["result"].contains("downscaled_from"));
+    CHECK(small["result"].value("format", "") == "jpeg" && !small["result"].contains("note"));
+    // The caller's own format and quality are kept.
+    json png = apply_compact(png_capture(win), "png", 90);
+    CHECK(png.value("ok", false) && png["result"].value("format", "") == "png" && png["image"].value("mimeType", "") == "image/png" && png["result"].value("w", 0) == 960);
+    Rgb pdec;
+    CHECK(decode_png(util::base64_decode(png["image"]["data"].get<std::string>()), pdec, err) && pdec.w == 960 && pdec.h == 540);
+    json q20 = apply_compact(png_capture(win), "jpeg", 20);
+    CHECK(q20["result"].value("quality", 0) == 20 && q20["result"].value("bytes", 0) < r["result"].value("bytes", 1 << 30));
+    // Errors pass through; a picture that cannot be read comes back as it is, with the reason.
+    json e = json{{"ok", false}, {"error", {{"code", "timeout"}, {"message", "x"}}}};
+    CHECK(apply_compact(e, "jpeg", 80) == e);
+    json junk = png_capture(win);
+    junk["image"]["data"] = util::base64_encode("this is not a png");
+    json jr = apply_compact(junk, "jpeg", 80);
+    CHECK(jr.value("ok", false) && jr["result"].value("note", "").find("could not be shrunk") != std::string::npos && jr.contains("image"));
+
+    // The engine's own JPEG (source engine_jpeg): shrunk when wide, kept as it is when small or unreadable.
+    auto jpeg_capture = [&](const std::string &data, int ww, int hh) {
+        json res = {{"format", "jpeg"}, {"w", ww}, {"h", hh}, {"screen_w", ww}, {"screen_h", hh}, {"method", "engine_jpeg"}, {"bytes", data.size()}};
+        return json{{"ok", true}, {"result", res}, {"image", {{"data", util::base64_encode(data)}, {"mimeType", "image/jpeg"}}}};
+    };
+    json ej = apply_compact_jpeg(jpeg_capture(encode_jpeg(win, 90), 1920, 1080), kCompactQuality);
+    CHECK(ej.value("ok", false) && ej["result"].value("w", 0) == 960 && ej["result"].value("h", 0) == 540 && ej["result"].value("screen_w", 0) == 1920);
+    CHECK(ej["result"]["downscaled_from"] == json({{"w", 1920}, {"h", 1080}}) && ej["result"].value("note", "").find("full: true") != std::string::npos);
+    std::string ejd = util::base64_decode(ej["image"]["data"].get<std::string>());
+    CHECK(enginejpeg::jpeg_size(ejd, w, h) && w == 960 && h == 540);
+    std::string sj = encode_jpeg(scene(640, 360), 90);
+    json es = apply_compact_jpeg(jpeg_capture(sj, 640, 360), kCompactQuality);
+    CHECK(es.value("ok", false) && util::base64_decode(es["image"]["data"].get<std::string>()) == sj && !es["result"].contains("downscaled_from"));
+    std::string prog = bytes_of(kJpegProgressive, sizeof kJpegProgressive);
+    json ep = apply_compact_jpeg(jpeg_capture(prog, 1920, 1080), kCompactQuality);
+    CHECK(ep.value("ok", false) && util::base64_decode(ep["image"]["data"].get<std::string>()) == prog && ep["result"].value("note", "").find("progressive") != std::string::npos);
+    // An existing note (the ignored arguments of engine_jpeg) is kept next to the new one.
+    json withnote = jpeg_capture(encode_jpeg(win, 90), 1920, 1080);
+    withnote["result"]["note"] = "w was not applied";
+    json wn = apply_compact_jpeg(withnote, kCompactQuality);
+    CHECK(wn["result"].value("note", "").find("w was not applied") == 0 && wn["result"].value("note", "").find("full: true") != std::string::npos);
+}
+
 void test_imagecap() {
+    test_compact_decision();
+    test_downscale();
+    test_jpeg_codec();
+    test_apply_compact();
     test_apply_scale();
     test_fits_and_ladder();
     test_capture_capped();

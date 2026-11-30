@@ -59,6 +59,15 @@ static json capture_once(int realm, const json &req) {
 // above 16 MB per message): a PNG that is too big is taken again as a JPEG, at lower qualities, or the call fails with
 // result_too_large. Issue #11 (item 8): `scale` enlarges the (cropped) picture here, from a lossless PNG.
 static json capture(int realm, const json &req) {
+    if (req.value("compact", false)) {
+        // Issue #40: no size option given: the window is captured losslessly, shrunk to at most 960 px wide and sent as a JPEG
+        // at a moderate quality (the format and quality the caller named are kept). `full: true` skips this.
+        json r = req;
+        r.erase("compact");
+        r.erase("quality");
+        r["format"] = "png";
+        return imagecap::apply_compact(capture_once(realm, r), req.value("format", "jpeg"), req.value("quality", imagecap::kCompactQuality));
+    }
     if (req.contains("scale")) {
         json r = req;
         r.erase("scale");
@@ -123,11 +132,12 @@ static json engine_jpeg_shot(const json &a) {
         if (a.contains(k)) ignored.push_back(k);
     if (!ignored.empty()) {
         res["ignored"] = ignored;
-        res["note"] = "source engine_jpeg returns the engine's own JPEG at the game's screen size and quality (jpeg_quality); these arguments were not applied";
+        res["note"] = "source engine_jpeg returns the engine's own JPEG at the game's screen size; these arguments were not applied";
     }
     if (!c.warning.empty()) res["warning"] = c.warning;
     json out = {{"ok", true}, {"result", res}};
     out["image"] = json{{"data", util::base64_encode(c.data)}, {"mimeType", "image/jpeg"}};
+    if (imagecap::wants_compact(a)) return imagecap::apply_compact_jpeg(std::move(out), imagecap::kCompactQuality);  // Issue #40
     return out;
 }
 
@@ -139,7 +149,9 @@ json take_screenshot(const json &a) {
     f.client_allowed = agent::lock_status().value("client_allowed", false);
     enginejpeg::SourceChoice c = enginejpeg::choose_source(f);
     if (!c.code.empty()) return agent::err(c.code, c.message);
-    json r = c.source == enginejpeg::Source::Render ? capture(realms::CLIENT, pass(a, {"w", "h", "format", "quality", "crop", "scale", "scale_filter"})) : engine_jpeg_shot(a);
+    json req = pass(a, {"w", "h", "format", "quality", "crop", "scale", "scale_filter"});
+    if (imagecap::wants_compact(a)) req["compact"] = true;
+    json r = c.source == enginejpeg::Source::Render ? capture(realms::CLIENT, req) : engine_jpeg_shot(a);
     if (r.value("ok", false)) r["result"]["source"] = enginejpeg::source_name(c.source);
     return r;
 }
@@ -170,6 +182,7 @@ static json screenshot_from_tool(const json &a) {
     if (!s.value("ok", false)) return s;
     json req = pass(a, {"format", "quality"});
     req["wait_frames"] = 3;
+    if (imagecap::wants_compact(a)) req["compact"] = true;  // Issue #40: the window's size is the default; full: true keeps it
     json r = capture(realms::CLIENT, req);
     json c = agent::rt(realms::CLIENT, "view_clear", json::object());
     if (r.value("ok", false)) {
@@ -332,9 +345,10 @@ void register_world() {
 void register_render() {
     json realm_sv = realm_prop("Realm (default server).", false);
     json img ={{"format", {{"type", "string"}, {"enum", {"jpeg", "png"}}, {"description", "Default jpeg."}}},
-                {"quality", {{"type", "integer"}, {"minimum", 1}, {"maximum", 100}, {"description", "JPEG quality (default 90)."}}},
-                {"w", {{"type", "integer"}, {"minimum", 16}, {"maximum", 3840}, {"description", "Width in pixels (default: the game window's)."}}},
-                {"h", {{"type", "integer"}, {"minimum", 16}, {"maximum", 2160}, {"description", "Height in pixels (default: the game window's)."}}}};
+                {"quality", {{"type", "integer"}, {"minimum", 1}, {"maximum", 100}, {"description", "JPEG quality (default 90; 80 when the picture is shrunk by default)."}}},
+                {"w", {{"type", "integer"}, {"minimum", 16}, {"maximum", 3840}, {"description", "Width in pixels (default: the window's, at most 960 without full)."}}},
+                {"h", {{"type", "integer"}, {"minimum", 16}, {"maximum", 2160}, {"description", "Height in pixels (default: the window's, scaled with the width)."}}},
+                {"full", {{"type", "boolean"}, {"description", "Return the window's full size (default false: at most 960 px wide). Ignored with w, h, crop or scale."}}}};
     json shot_args = img;
     shot_args["crop"] = {{"type", "object"},
                          {"properties", {{"x", {{"type", "integer"}, {"minimum", 0}}}, {"y", {{"type", "integer"}, {"minimum", 0}}},
@@ -354,10 +368,9 @@ void register_render() {
                                            "without a map (format, w, h and quality do not apply to it)."}};
     mcp::register_tool({"screenshot", "Take a screenshot",
                         "Client only (unsupported on srcds). Captures what the game shows and returns it as an MCP image (plus {source, format, w, h, screen_w, screen_h, "
-                        "method, bytes}). Size: an image over 8 MB once encoded is never sent (a client drops the whole connection above 16 MB). A png "
-                        "without w/h can be that big (a full window): it is retaken as a JPEG at lower quality and the result says size_capped: true "
-                        "(requested_format, quality); if nothing fits the call fails with result_too_large and no image. Ask for jpeg, a smaller w/h or "
-                        "a crop to avoid it. crop {x, y, w, h} captures only that rectangle (result crop); scale 1-16 enlarges the picture as a PNG "
+                        "method, bytes}). Size: with none of w, h, crop, scale and full, the picture is shrunk to at most 960 px wide and sent as a JPEG "
+                        "(quality 80); the result says downscaled_from and full: true gives the full size. An image over 8 MB once encoded is never "
+                        "sent: it is retaken as a JPEG at lower quality (size_capped: true) or the call fails with result_too_large. crop {x, y, w, h} captures only that rectangle (result crop); scale 1-16 enlarges the picture as a PNG "
                         "(scale_filter nearest or smooth; result scale, scaled_from): to read a small HUD element, crop it and scale 8 (not w/h: "
                         "that renders the view again without the HUD). Two sources, chosen by `source` (auto by default). render: what the local player sees, "
                         "drawn by the engine; needs a loaded map (client realm); without w/h it is the game window as it is, HUD "
@@ -369,7 +382,7 @@ void register_render() {
                         "engine writes the picture to garrysmod/screenshots/<name>.jpg and prints the name in its console; the module "
                         "reads exactly that file and deletes it (and nothing else; result file, file_deleted, and a warning with the "
                         "path if the file could not be deleted). The image is the game's screen size (the space ui_click coordinates "
-                        "are read on) as a JPEG at the engine's own quality (convar jpeg_quality, not changed): format, w, h and quality "
+                        "are read on; shrunk to 960 px like the above unless full: true, then pass screenshot_size to ui_click) as a JPEG: format, w, h and quality "
                         "are not applied (nor crop, scale and scale_filter) and, when given, are listed in `ignored`. A picture the user takes with their own jpeg command "
                         "in the same instant can be mistaken for it. One capture at a time. Errors: realm_unavailable (source render "
                         "without a map), unsupported (srcds), client_locked, capture_timeout (no `Wrote` line from the engine within "
@@ -384,7 +397,7 @@ void register_render() {
     mcp::register_tool({"screenshot_from", "Screenshot from a viewpoint",
                         "Captures the scene from an arbitrary camera (pos, ang, fov) and returns it as an MCP image; the player does "
                         "not move. Client only (unsupported on srcds), with a loaded map. Without w/h: a temporary CalcView hook moves the view for 3 "
-                        "frames, the window is captured, then the hook is removed (result method calcview, camera_restored: true "
+                        "frames, the window is captured (shrunk to 960 px wide like screenshot; full: true for the full size), then the hook is removed (result method calcview, camera_restored: true "
                         "when the player's view is back). With w/h: rendered into an off-screen target of that size (method "
                         "render_target), the view is not touched. The local player's body is drawn (it is not the camera). "
                         "debug_draw primitives are visible. Example: {\"pos\": [0, -300, 200], \"ang\": [30, 90, 0], "

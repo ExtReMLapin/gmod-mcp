@@ -686,4 +686,88 @@ json apply_scale(json out, double factor, bool smooth) {
     return out;
 }
 
+// --- The compact default (Issue #40) ---
+
+bool wants_compact(const json &args) {
+    for (const char *k : {"w", "h", "crop", "scale"})
+        if (args.contains(k)) return false;
+    return !args.value("full", false);
+}
+
+CompactSize compact_size(int w, int h) {
+    CompactSize c;
+    c.w = w;
+    c.h = h;
+    if (w > kCompactMaxWidth) {
+        c.w = kCompactMaxWidth;
+        c.h = std::max(1, (int)std::lround((double)h * kCompactMaxWidth / w));
+        c.shrunk = true;
+    }
+    return c;
+}
+
+static const char *kFullHint = "pass full: true for the full-size image";
+
+// Shared end of the two compact paths: sends `img` as `format` and fills the result.
+static json send_compact(json out, const Rgb &native, const Rgb &img, bool shrunk, const std::string &format, int quality) {
+    std::string bytes, mime = "image/png", fmt = "png";
+    if (format == "jpeg") {
+        bytes = encode_jpeg(img, quality);
+        if (!bytes.empty()) {
+            mime = "image/jpeg";
+            fmt = "jpeg";
+        }
+    }
+    if (bytes.empty()) bytes = encode_png(img);
+    if (!fits(bytes.size())) return too_large_error(bytes.size() / 3 * 4);
+    json &r = out["result"];
+    r["w"] = img.w;
+    r["h"] = img.h;
+    r["format"] = fmt;
+    r["bytes"] = bytes.size();
+    if (fmt == "jpeg") r["quality"] = quality;
+    if (shrunk) {
+        r["downscaled_from"] = json{{"w", native.w}, {"h", native.h}};
+        std::string before = r.value("note", "");
+        r["note"] = (before.empty() ? "" : before + "; ") + "returned at " + std::to_string(img.w) + "x" + std::to_string(img.h) + " (the window is " + std::to_string(native.w) + "x" +
+                    std::to_string(native.h) + "); " + kFullHint + ". ui_click on this image: pass screenshot_size [" + std::to_string(img.w) + ", " +
+                    std::to_string(img.h) + "]";
+    }
+    out["image"] = json{{"data", util::base64_encode(bytes)}, {"mimeType", mime}};
+    return out;
+}
+
+json apply_compact(json out, const std::string &format, int quality) {
+    if (!out.value("ok", false) || !out.contains("image")) return out;
+    Rgb src;
+    std::string err;
+    std::string png = util::base64_decode(out["image"].value("data", ""));
+    if (out["image"].value("mimeType", "") != "image/png" || !decode_png(png, src, err)) {
+        if (!fits(png.size())) return too_large_error(png.size() / 3 * 4);
+        out["result"]["note"] = "the picture could not be shrunk (" + (err.empty() ? std::string("not a PNG") : err) + "), so it is returned at full size";
+        return out;
+    }
+    CompactSize c = compact_size(src.w, src.h);
+    if (!c.shrunk) return send_compact(std::move(out), src, src, false, format, quality);
+    return send_compact(std::move(out), src, downscale(src, c.w, c.h), true, format, quality);
+}
+
+json apply_compact_jpeg(json out, int quality) {
+    if (!out.value("ok", false) || !out.contains("image")) return out;
+    // The capture already says its size: a small picture is not even decoded.
+    if (out["result"].value("w", 0) > 0 && !compact_size(out["result"].value("w", 0), std::max(1, out["result"].value("h", 1))).shrunk) return out;
+    Rgb src;
+    std::string err;
+    std::string jpg = util::base64_decode(out["image"].value("data", ""));
+    if (out["image"].value("mimeType", "") != "image/jpeg" || !decode_jpeg(jpg, src, err)) {
+        if (!err.empty()) out["result"]["note"] = "the picture could not be shrunk (" + err + "), so it is returned at full size";
+        return out;
+    }
+    CompactSize c = compact_size(src.w, src.h);
+    if (!c.shrunk) return out;  // already small: the engine's own JPEG is kept untouched
+    json shrunk = send_compact(out, src, downscale(src, c.w, c.h), true, "jpeg", quality);
+    if (!shrunk.value("ok", true) && fits(jpg.size())) return out;  // nothing better to send than the engine's own file
+    return shrunk;
+}
+
 }  // namespace imagecap
