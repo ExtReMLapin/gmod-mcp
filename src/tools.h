@@ -39,6 +39,10 @@ json take_screenshot(const json &a);
 // it sent it, else the reason with the error code in its argument. An empty function restores the real one.
 void set_engine_jpeg_sender_for_tests(std::function<std::string(std::string &code)> fn);
 json ok(json result);
+// Fewer turns: the Lua errors recorded since `from` (a console::errors_cursor() taken before a call) as {count, groups: [{message, count,
+// source?, realm}] (3 at most), more_groups, cursor}, or null when there were none. mcp::call_tool adds it as `new_errors` to the result
+// of the tools marked with mcp::set_reports_new_errors.
+json new_errors_since(uint64_t from);
 json realm_prop(const std::string &desc, bool with_menu = true);
 // The realm the module itself lives in: menu in client mode, server on srcds (a dedicated server has no menu). The default realm of
 // the Lua tools.

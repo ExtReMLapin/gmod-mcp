@@ -91,7 +91,7 @@ The agent runtime (global table `__mcpagent`) is re-injected automatically.
 1. `status`: available realms, map, fps, age of the main thread's last tick.
 2. `map_load {map:"gm_construct"}` waits until client AND server are ready (timeout).
 3. Iterate: `lua_check` (syntax and unknown globals before running anything; `path` takes a whole addon folder), `lua_reload` after editing an addon file (it runs the file again in every realm it belongs to; on a client connected to a separate server, include() would only find the copy that server sent), `lua_exec`, `lua_exec_file`, `ents_find`, `trace`, `trace_through`, `screenshot_from`, `debug_draw`...
-4. Check: `errors_since {cursor}` (grouped by message, 20 groups at most; `group_by: "none"` for the raw list) and `console_read {cursor}` (monotonic cursors; `lost` > 0 = lines lost).
+4. Check: the results of `lua_exec`, `lua_exec_file`, `lua_reload`, `lua_job`, `tests_run` and `map_load` carry `new_errors` (3 groups at most, with `cursor`) when Lua errors happened during the call: `errors_since {cursor}` only to dig deeper. `errors_since {cursor}` (grouped by message, 20 groups at most; `group_by: "none"` for the raw list) and `console_read {cursor}` (monotonic cursors; `lost` > 0 = lines lost).
 5. Test: `tests_run {realm, path}` (GLuaTest format: `return { groupName=..., cases={ {name=..., func=function() expect(1).to.equal(1) end} } }`).
 
 ## Temporary Lua files

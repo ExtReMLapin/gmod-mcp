@@ -76,6 +76,12 @@ json surface() {
 json console_line() { return obj({{"seq", N}, {"t", N}, {"level", S}, {"text", S}}); }
 // What lua_exec and lua_job return for the values.
 json values_props_note() { return S; }
+// Fewer turns: `new_errors`, the summary of the Lua errors recorded during a call (tools::new_errors_since); only present when there were some.
+json new_errors() {
+    return obj({{"count", N}, {"groups", arr(obj({{"message", S}, {"count", N}, {"source", S}, {"realm", S}}, {"message", "count", "realm"}))},
+                {"more_groups", N}, {"cursor", N}},
+               {"count", "groups", "more_groups", "cursor"});
+}
 
 // status.layout_check (src/layout.h): one verdict per interface the module calls into by fixed slot or offset.
 json layout_check() {
@@ -110,13 +116,13 @@ json build(const std::string &tool) {
         json exec = obj({{"values", ANYS}, {"n", N}, {"output", S}, {"duration_ms", N}, {"chunk_bytes", N}, {"chunkname", S},
                          {"budget_s", N}, {"generation", N}, {"truncated", N}, {"projected", STRS}, {"fields_note", S}, {"file", S},
                          {"blocked_console_commands", STRS}, {"compile_ms", N}, {"include_failed", STRS}, {"assigned_to", S},
-                         {"assigned_type", S}, {"from_mount", B}, {"other_matches", STRS}},
+                         {"assigned_type", S}, {"from_mount", B}, {"other_matches", STRS}, {"new_errors", new_errors()}},
                         {"values", "n"});
         s["lua_exec"] = exec;
         s["lua_exec_file"] = exec;
         // Two shapes: {path} runs one file; {mounted_changed} (issue #9) runs the changed files of the mounted folder.
         s["lua_reload"] = obj({{"ok", B}, {"file", S}, {"chunkname", S}, {"realms", Obj}, {"other_matches", STRS}, {"from_mount", B},
-                               {"mode", S}, {"path", S}, {"reloaded", ANYS}, {"skipped", ANYS}, {"realms_without_mount", ANYS}},
+                               {"mode", S}, {"path", S}, {"reloaded", ANYS}, {"skipped", ANYS}, {"realms_without_mount", ANYS}, {"new_errors", new_errors()}},
                               {"ok"});
         s["lua_check"] = obj({{"ok", B}, {"realm", S}, {"checked", N}, {"errors", ANYS}, {"unknown_globals", ANYS},
                               {"globals_written", ANYS}, {"truncated", B}, {"notes", STRS}, {"path", S}},
@@ -144,7 +150,7 @@ json build(const std::string &tool) {
         // --- jobs
         s["lua_job"] = obj({{"job_id", S}, {"state", S}, {"realm", S}, {"generation", N}, {"concurrent_jobs", ANYS}, {"values", ANYS},
                             {"n", N}, {"reports", ANYS}, {"output", S}, {"frames", N}, {"resumes", N}, {"cpu_ms", N}, {"elapsed_s", N},
-                            {"truncated", N}, {"reports_dropped", N}, {"reports_truncated", N}, {"projected", STRS}, {"fields_note", S}, {"blocked_console_commands", STRS}, {"include_failed", STRS}},
+                            {"truncated", N}, {"reports_dropped", N}, {"reports_truncated", N}, {"projected", STRS}, {"fields_note", S}, {"blocked_console_commands", STRS}, {"include_failed", STRS}, {"new_errors", new_errors()}},
                            {"job_id"});
         s["lua_job_status"] = obj({{"job_id", S}, {"state", S}, {"frames", N}, {"elapsed_s", N}, {"jobs", ANYS}, {"generation", N},
                                    {"values", ANYS}, {"n", N}, {"reports", ANYS}, {"output", S}, {"resumes", N}, {"cpu_ms", N},
@@ -154,7 +160,7 @@ json build(const std::string &tool) {
         // --- session
         s["map_list"] = obj({{"maps", STRS}, {"count", N}, {"truncated", B}, {"filter", S}}, {"maps", "count", "truncated"});
         s["map_load"] = obj({{"map", S}, {"gamemode", ANY}, {"maxplayers", ANY}, {"requested_map", S}, {"duration_s", N}, {"load_s", N},
-                             {"waited_s", N}, {"waited_reason", ANY}, {"server_generation", N}, {"client_generation", N}, {"lua_mount", Obj}, {"lua_cache_emptied", B}},
+                             {"waited_s", N}, {"waited_reason", ANY}, {"server_generation", N}, {"client_generation", N}, {"lua_mount", Obj}, {"lua_cache_emptied", B}, {"new_errors", new_errors()}},
                             {"requested_map", "duration_s"});
         s["disconnect"] = obj({{"disconnected", B}, {"was_in_game", B}, {"duration_s", N}, {"realms", Obj}},
                               {"disconnected", "was_in_game", "duration_s", "realms"});
@@ -256,7 +262,7 @@ json build(const std::string &tool) {
         s["reports_clear"] = obj({{"cleared", ANY}}, {"cleared"});
         s["hook_list"] = obj({{"hooks", Obj}, {"count", N}, {"now", N}, {"event", S}, {"known", B}, {"gamemode_function", ANY}}, {"hooks", "count"});
         s["perf_hook_cost"] = obj({{"event", S}, {"duration_s", N}, {"functions", ANYS}, {"restored", ANY}}, {"event", "functions"});
-        s["tests_run"] = obj({{"files", ANYS}, {"files_ok", N}, {"totals", Obj}, {"ok", B}, {"excluded", N}, {"realms", Obj}, {"projected", STRS}}, {});
+        s["tests_run"] = obj({{"files", ANYS}, {"files_ok", N}, {"totals", Obj}, {"ok", B}, {"excluded", N}, {"realms", Obj}, {"projected", STRS}, {"new_errors", new_errors()}}, {});
         // --- instances
         // silent_s: seconds since the instance's last heartbeat, on every entry (0 for this game), as in the instance_hung error.
         s["instances_list"] = obj({{"instances", arr(obj({{"state", S}, {"heartbeat_age_s", N}, {"silent_s", N}, {"stalled_s", N}, {"fps_low_s", N}, {"loading", B}}))},

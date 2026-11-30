@@ -31,11 +31,14 @@ struct Tool {
     std::string task_support;  // "" (= forbidden), "optional" or "required" (MCP Tasks)
     std::shared_ptr<nlohmann::json_schema::json_validator> validator;  // compiled at registration
     json output_schema;  // structuredContent schema (a permissive default is set at registration)
+    bool reports_new_errors = false;  // a success result carries `new_errors` when Lua errors were recorded during the call
 };
 
 void register_tool(Tool t);
 // Declares a tool as runnable as an MCP task ("optional").
 void set_task_support(const std::string &name, const std::string &mode);
+// Declares a tool whose success result gets a `new_errors` summary (tools::new_errors_since) of the Lua errors that happened during the call.
+void set_reports_new_errors(const std::string &name);
 const std::vector<Tool> &tools();
 // What the bridge serves while the game has never answered: server info, instructions, capabilities and versions,
 // tool lists of both eras, prompts, resources, templates and the subscribable resources.

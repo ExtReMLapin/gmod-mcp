@@ -298,6 +298,44 @@ static std::string error_source(const json &e) {
     return src;
 }
 
+// Issue #11: one group per message and source (count, first and last occurrence, realms), most frequent first. `errors` is the list
+// console::errors_since returns. Shared by errors_since and the `new_errors` summary of the tools that run code.
+static std::vector<json> group_errors(const json &errors) {
+    std::vector<json> groups;
+    std::map<std::string, size_t> index;
+    for (const auto &e : errors) {
+        std::string msg = e.value("message", "");
+        std::string src = error_source(e);
+        std::string key = msg + "\n" + src;  // the same text raised from two places is two groups
+        auto it = index.find(key);
+        if (it == index.end()) {
+            index[key] = groups.size();
+            groups.push_back(json{{"message", msg}, {"count", 0}, {"first_seq", e.value("seq", 0)}, {"first_time", e.value("time", 0.0)},
+                                  {"realms", json::array()}, {"stack", e.value("stack", json::array())}});
+            it = index.find(key);
+            if (!src.empty()) groups[it->second]["source"] = src;
+            std::string hook = console::hook_of(msg);
+            if (!hook.empty()) groups[it->second]["hook"] = hook;
+            json hs = console::hook_stack_of(msg);
+            if (hs.is_array() && !hs.empty()) groups[it->second]["stack"] = hs;
+            if (e.contains("addon")) groups[it->second]["addon"] = e["addon"];
+            if (e.contains("addon_id")) groups[it->second]["addon_id"] = e["addon_id"];
+        }
+        json &g = groups[it->second];
+        g["count"] = g["count"].get<int>() + 1;
+        g["last_seq"] = e.value("seq", 0);
+        g["last_time"] = e.value("time", 0.0);
+        std::string m = agent::map_of_load(e.value("map_load", (uint64_t)0));
+        if (!m.empty()) g["map"] = m;
+        std::string realm_e = e.value("realm", "");
+        bool seen = false;
+        for (const auto &x : g["realms"]) seen = seen || x == realm_e;
+        if (!seen) g["realms"].push_back(realm_e);
+    }
+    std::stable_sort(groups.begin(), groups.end(), [](const json &a, const json &b) { return a["count"].get<int>() > b["count"].get<int>(); });
+    return groups;
+}
+
 static json errors_since_tool(const json &args) {
     uint64_t cur_load = agent::map_load_seq();
     bool only_current = args.value("since_map_load", false);
@@ -351,38 +389,7 @@ static json errors_since_tool(const json &args) {
     json warnings = json::array();
     if (r.value("lost", (uint64_t)0) > 0) warnings.push_back(console::errors_lost_warning(r["lost"].get<uint64_t>()));
     if (grouped) {
-        std::vector<json> groups;
-        std::map<std::string, size_t> index;
-        for (const auto &e : r["errors"]) {
-            std::string msg = e.value("message", "");
-            std::string src = error_source(e);
-            std::string key = msg + "\n" + src;  // the same text raised from two places is two groups
-            auto it = index.find(key);
-            if (it == index.end()) {
-                index[key] = groups.size();
-                groups.push_back(json{{"message", msg}, {"count", 0}, {"first_seq", e.value("seq", 0)}, {"first_time", e.value("time", 0.0)},
-                                      {"realms", json::array()}, {"stack", e.value("stack", json::array())}});
-                it = index.find(key);
-                if (!src.empty()) groups[it->second]["source"] = src;
-                std::string hook = console::hook_of(msg);
-                if (!hook.empty()) groups[it->second]["hook"] = hook;
-                json hs = console::hook_stack_of(msg);
-                if (hs.is_array() && !hs.empty()) groups[it->second]["stack"] = hs;
-                if (e.contains("addon")) groups[it->second]["addon"] = e["addon"];
-                if (e.contains("addon_id")) groups[it->second]["addon_id"] = e["addon_id"];
-            }
-            json &g = groups[it->second];
-            g["count"] = g["count"].get<int>() + 1;
-            g["last_seq"] = e.value("seq", 0);
-            g["last_time"] = e.value("time", 0.0);
-            std::string m = agent::map_of_load(e.value("map_load", (uint64_t)0));
-            if (!m.empty()) g["map"] = m;
-            std::string realm_e = e.value("realm", "");
-            bool seen = false;
-            for (const auto &x : g["realms"]) seen = seen || x == realm_e;
-            if (!seen) g["realms"].push_back(realm_e);
-        }
-        std::stable_sort(groups.begin(), groups.end(), [](const json &a, const json &b) { return a["count"].get<int>() > b["count"].get<int>(); });
+        std::vector<json> groups = group_errors(r["errors"]);
         r.erase("errors");
         r["groups_total"] = groups.size();
         if (groups.size() > limit) {
@@ -436,6 +443,34 @@ static json errors_since_tool(const json &args) {
     r["map"] = agent::map_of_load(cur_load);
     if (!warnings.empty()) r["warnings"] = warnings;
     return ok(r);
+}
+
+// Fewer turns: the Lua errors recorded since `from` (a console::errors_cursor() taken before a call), summed up for the result of the
+// tools that run code (see mcp::set_reports_new_errors). null when there were none, so the normal case costs nothing.
+json new_errors_since(uint64_t from) {
+    if (console::errors_cursor() <= from) return nullptr;
+    json r = console::errors_since(from, (size_t)1 << 30);
+    const json &errs = r["errors"];
+    if (!errs.is_array() || errs.empty()) return nullptr;
+    std::vector<json> groups = group_errors(errs);
+    const size_t kMaxGroups = 3, kMaxMessage = 200;
+    json out = json::array();
+    for (size_t i = 0; i < groups.size() && i < kMaxGroups; ++i) {
+        const json &g = groups[i];
+        std::string msg = g.value("message", "");
+        if (msg.size() > kMaxMessage) {
+            size_t n = kMaxMessage;
+            while (n > 0 && (static_cast<unsigned char>(msg[n]) & 0xC0) == 0x80) --n;  // never cut a UTF-8 sequence in two
+            msg = msg.substr(0, n) + "...";
+        }
+        std::string realm;
+        for (const auto &x : g["realms"]) realm += (realm.empty() ? "" : "+") + x.get<std::string>();
+        json e{{"message", msg}, {"count", g["count"]}, {"realm", realm}};
+        if (g.contains("source")) e["source"] = g["source"];
+        out.push_back(std::move(e));
+    }
+    return json{{"count", errs.size()}, {"groups", out}, {"more_groups", groups.size() > kMaxGroups ? groups.size() - kMaxGroups : 0},
+                {"cursor", from}};
 }
 
 static json convar_set_tool(const json &args) {
@@ -584,7 +619,8 @@ void register_console() {
                         }});
     mcp::register_tool({"errors_since", "Read Lua errors",
                         "Lua errors of every realm of this game, as the game reports them (client mode: the menu's OnLuaError hook; "
-                        "srcds: parsed from the console). Cursor: 0 = from the oldest kept error; pass next_cursor to read only new ones. "
+                        "srcds: parsed from the console). Cursor: 0 = from the oldest kept error; pass next_cursor to read only new ones "
+                        "(the results of lua_exec, lua_job, tests_run, map_load... already carry new_errors with such a cursor). "
                         "The last 2000 are kept and survive map loads: each error carries map_load (grows with every map load) and map; "
                         "since_map_load: true keeps only the current map's errors. Grouped by default, because a shared game or a stuck loop "
                         "repeats the same error thousands of times: {groups: [{message, source, count, first_seq, first_time, last_seq, last_time, "

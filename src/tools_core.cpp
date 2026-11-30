@@ -1331,6 +1331,8 @@ void register_all() {
     register_lua_mount();
     // Long-running tools executable as MCP tasks (declared after all tools are registered).
     for (const char *n : {"events_wait", "reports_read"}) mcp::set_task_support(n, "optional");
+    // Fewer turns: the tools after which agents used to call errors_since get a `new_errors` summary in their result.
+    for (const char *n : {"lua_job", "tests_run", "lua_exec", "lua_exec_file", "lua_reload", "map_load"}) mcp::set_reports_new_errors(n);
 }
 
 }  // namespace tools

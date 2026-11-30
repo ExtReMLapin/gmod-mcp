@@ -267,6 +267,66 @@ static json errs_call(json a) {
     return r.value("structuredContent", json::object());
 }
 
+// Fewer turns: the tools that run code (lua_exec, lua_exec_file, lua_reload, lua_job, tests_run, map_load) carry `new_errors` in their
+// result when Lua errors were recorded during the call, so the agent needs errors_since only to dig deeper. A probe tool that
+// pushes errors stands for them (they are marked with mcp::set_reports_new_errors, which tools::register_all does for the real ones).
+static json new_errors_probe(const json &push) {
+    static bool registered = false;
+    if (!registered) {
+        registered = true;
+        mcp::register_tool({"zz_probe_new_errors", "Probe", "Test only: pushes the errors it is given.",
+                            json::parse(R"({"properties": {"push": {"type": "array"}}})"), json::object(), [](const json &a) {
+                                for (const auto &m : a.value("push", json::array()))
+                                    console::push_error(json{{"realm", m.value("realm", "server")}, {"message", m.value("message", "")}});
+                                return tools::ok(json{{"done", true}});
+                            }});
+        mcp::set_reports_new_errors("zz_probe_new_errors");
+    }
+    return mcp::call_tool("zz_probe_new_errors", json{{"push", push}});
+}
+
+static void test_new_errors_in_results() {
+    if (mcp::tools().empty()) tools::register_all();
+    console::errors_clear();
+    agent::note_map_load_start("gm_ne");
+    // Errors that were there before the call are not its errors.
+    console::push_error(json{{"realm", "server"}, {"message", "before the call"}});
+    json none = new_errors_probe(json::array());
+    CHECK(!none.value("isError", true) && none["structuredContent"].value("done", false));
+    CHECK(!none["structuredContent"].contains("new_errors"));  // no error: no field, nothing to read
+    // One group.
+    uint64_t c1 = console::errors_cursor();
+    json one = new_errors_probe(json::array({json{{"message", "lua/a.lua:3: boom"}, {"realm", "server"}}, json{{"message", "lua/a.lua:3: boom"}, {"realm", "client"}}}));
+    const json &sc1 = one["structuredContent"];
+    CHECK(sc1.contains("new_errors") && sc1["new_errors"].value("count", 0) == 2 && sc1["new_errors"]["groups"].size() == 1);
+    CHECK(sc1["new_errors"].value("more_groups", -1) == 0 && sc1["new_errors"].value("cursor", (uint64_t)0) == c1);
+    if (sc1.contains("new_errors") && sc1["new_errors"]["groups"].size() == 1) {
+        const json &g = sc1["new_errors"]["groups"][0];
+        CHECK(g.value("message", "") == "lua/a.lua:3: boom" && g.value("count", 0) == 2 && g.value("source", "") == "lua/a.lua:3");
+        CHECK(g.value("realm", "") == "server+client");
+    }
+    // The text twin is the same JSON as the structured result.
+    CHECK(json::parse(one["content"][0].value("text", "null")) == sc1);
+    // Five groups: three shown, most frequent first, two counted; the cursor lists exactly the call's errors.
+    uint64_t c5 = console::errors_cursor();
+    json push = json::array();
+    for (int g = 0; g < 5; ++g)
+        for (int i = 0; i <= g; ++i) push.push_back(json{{"message", "group " + std::to_string(g)}, {"realm", "server"}});
+    json five = new_errors_probe(push);
+    const json &ne = five["structuredContent"]["new_errors"];
+    CHECK(ne.value("count", 0) == 15 && ne["groups"].size() == 3 && ne.value("more_groups", 0) == 2);
+    CHECK(ne["groups"][0].value("message", "") == "group 4" && ne["groups"][0].value("count", 0) == 5);
+    CHECK(ne["groups"][2].value("message", "") == "group 2" && ne.value("cursor", (uint64_t)0) == c5);
+    json listed = mcp::call_tool("errors_since", json{{"cursor", c5}, {"group_by", "none"}}).value("structuredContent", json::object());
+    CHECK(listed["errors"].size() == 15 && listed["errors"][0].value("message", "") == "group 0");
+    // The same call with the same cursor of the summary must not list the earlier errors (cursor is exact).
+    CHECK(mcp::call_tool("errors_since", json{{"cursor", c1}, {"group_by", "none"}})["structuredContent"]["errors"].size() == 17);
+    // A long message is cut.
+    json lng = new_errors_probe(json::array({json{{"message", std::string(500, 'x')}}}));
+    CHECK(lng["structuredContent"]["new_errors"]["groups"][0].value("message", "").size() <= 203);
+    console::errors_clear();
+}
+
 // Issue #24: errors_since filters by source (prefix of the file of the error: the place named in the message, else the first
 // stack frame) and by message pattern, with their exclude counterparts. They apply before `limit`, like realm.
 static void test_errors_source_and_pattern_filters() {
@@ -4647,6 +4707,7 @@ int main(int argc, char **argv) {
         CHECK(w["result"]["reports"].is_array() && w["result"].contains("output"));
     }
 
+    test_new_errors_in_results();  // last: it registers a probe tool, which the tests that walk mcp::tools() must not see
     fs::remove_all(root.parent_path(), ec);
     {
         int p = 0, f = 0;

@@ -19,6 +19,7 @@
 #include "reqctx.h"
 #include "resources.h"
 #include "taskroute.h"
+#include "tools.h"
 #include "tasks.h"
 #include "util.h"
 
@@ -85,6 +86,11 @@ const std::vector<Tool> &tools() { return g_tools; }
 void set_task_support(const std::string &name, const std::string &mode) {
     auto it = g_index.find(name);
     if (it != g_index.end()) g_tools[it->second].task_support = mode;
+}
+
+void set_reports_new_errors(const std::string &name) {
+    auto it = g_index.find(name);
+    if (it != g_index.end()) g_tools[it->second].reports_new_errors = true;
 }
 
 static json unwrap_rpc(const json &id, const json &r);
@@ -347,10 +353,17 @@ static json call_tool_raw(const std::string &name, const json &args_in) {
         }
     }
     json r;
+    // Fewer turns: the error log is the module's own (it survives the re-creation of the realms by a map load), so a cursor taken
+    // here still names the first error of the call when the call ends.
+    uint64_t errors_before = t->reports_new_errors ? console::errors_cursor() : 0;
     try {
         r = t->handler(args);
     } catch (const std::exception &e) {
         r = agent::err("internal", std::string("exception: ") + e.what());
+    }
+    if (t->reports_new_errors && r.is_object() && r.value("ok", false) && r.contains("result") && r["result"].is_object()) {
+        json ne = tools::new_errors_since(errors_before);
+        if (!ne.is_null()) r["result"]["new_errors"] = std::move(ne);
     }
     return to_call_result(std::move(r));
 }

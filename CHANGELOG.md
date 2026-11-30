@@ -48,6 +48,14 @@
   ("waited 0 s ..." when there was none). Keys of a JSON object are sorted alphabetically, so "at the top" means the top level, not the first key.
 ### Features
 
+- **`new_errors` in the result of the tools that run code** (fewer turns: agents called `errors_since` in the turn right after one of
+  them, 801 times in 15 days). `lua_exec`, `lua_exec_file`, `lua_reload`, `lua_job`, `tests_run` and `map_load` add `new_errors:
+  {count, groups: [{message, count, source?, realm}], more_groups, cursor}` to a success result when at least one Lua error was
+  recorded (any realm of that game) while the call ran: the 3 most frequent messages (cut at about 200 characters), the number of
+  groups left out, and `cursor`, from which `errors_since {cursor}` lists exactly these errors (the log belongs to the module, so
+  the cursor survives the realms a map load re-creates). No error: no field. An error that makes the call fail (`lua_error` of
+  `lua_exec`) is the call's own error and carries no `new_errors`.
+
 - **`tests_run {path: [...], exclude: [...]}`** (issue #36): `path` may be an array of files and globs (each file runs once, in
   order), and `exclude` an array of globs to leave out (`cl_slow*.lua` matches a file name, `old/**` the end of a path); the answer
   says how many files it removed (`excluded`). A path of the array that matches nothing is named in the `not_found` error.
