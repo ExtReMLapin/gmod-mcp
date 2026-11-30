@@ -16,6 +16,7 @@
 #include <functional>
 #include <iostream>
 #include <iterator>
+#include <deque>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -1259,8 +1260,8 @@ json bridge_tools() {
          "map, and with `map` the maps load after a 15 s settle delay, 2 at a time across every session (a map_load of another session counts). \"Any game\" includes loads the bridge did "
          "not start (console `map`, changelevel, Lua RunConsoleCommand, a script talking to the game): every game reports "
          "when it is loading a map (instances_list `loading`), and waited_reason then starts with map_load_outside_bridge. "
-         "A call that waited reports waited_s and "
-         "waited_reason (and progress when your client sent a progress token). If the wait would exceed timeout_s it fails "
+         "Every result reports waited_s (0 if none), "
+         "waited_reason (null), duration_s and load_s (process start to ready; per instance with map). If the wait would exceed timeout_s it fails "
          "with error map_load_in_progress and starts nothing: retry later, or with a larger timeout_s. Not covered: a game "
          "started by hand (not by this call) and a load that begins while a launch is already creating its processes "
          "(only launches and map_load calls of the bridge wait, a load started by other means is never held back).\n"
@@ -1980,6 +1981,7 @@ json launch_tool(const json &args, const json &token) {
     (void)token;
     return tool_error("unsupported", "instances_launch is Windows only for now: on Linux start the client with steam -applaunch 4000 -mcp -multirun ...");
 #else
+    const auto t_call = std::chrono::steady_clock::now();  // issue #41: duration_s of the whole call
     int count = args.value("count", 1);
     std::string preset = args.value("preset", "light");
     // Issue #14: by default the clients run on a private desktop of this session; there nobody sees them, so they are silent unless asked.
@@ -2141,6 +2143,11 @@ json launch_tool(const json &args, const json &token) {
     fp_gate.enter(fp7137::Kind::Launch, "launch", timeout, 60, nullptr, [&](double w, const std::string &why) { progress(token, w, 0, why); }, [] { return fp7137_loading_games(); });  // FP7137 (issue #7: also waits for loads no bridge saw)
     if (!fp_gate.ok()) return retry_later(fp_gate.error_result(), "instances_launch", args, 180.0);  // FP7137
     if (fp_gate.waited_s() > 0) g_fp7137_progress_offset = fp_gate.waited_s() + 1;  // FP7137
+    // Issue #41: every answer from here on says what the call waited (waited_s 0 / waited_reason null when nothing).
+    auto with_wait = [&fp_gate](json r) {
+        fp_gate.annotate(r);
+        return r;
+    };
     std::vector<Launched> started;
     // A launch that fails half way: the clients it already started are ended and their handles and early_lua folders released (they are
     // not in g_launched yet, so nothing else would ever close them).
@@ -2166,7 +2173,7 @@ json launch_tool(const json &args, const json &token) {
         std::string derr;
         if (!private_desktop(desk_name, desk_station, derr)) {
             fp_gate.release();
-            return tool_error("launch_failed", "could not create the private desktop for the clients: " + derr + ". Nothing was started. Pass desktop: \"shared\" to start them on the user's desktop.");
+            return with_wait(tool_error("launch_failed", "could not create the private desktop for the clients: " + derr + ". Nothing was started. Pass desktop: \"shared\" to start them on the user's desktop."));
         }
     }
     std::wstring wdesk = utf8_to_wide(desk_station + "\\" + desk_name);
@@ -2177,6 +2184,7 @@ json launch_tool(const json &args, const json &token) {
         std::error_code rec;
         std::filesystem::remove_all(std::filesystem::u8path(dir), rec);
     };
+    const auto t_procs = std::chrono::steady_clock::now();  // issue #41: load_s counts from the first process creation
     for (int i = 0; i < count; ++i) {
         // A test client takes the foreground window when it starts: tell it which window had it, so it hands it back once its own window is up.
         // The foreground window of a client this launch just started (it has not handed it back yet) is not a target: keep the earlier one.
@@ -2198,7 +2206,7 @@ json launch_tool(const json &args, const json &token) {
             std::string du8 = d.u8string();
             if (fec || du8.find_first_of("\";\r\n\t") != std::string::npos) {
                 abort_started();
-                return tool_error("launch_failed", "the temporary folder path cannot be passed on a command line (it contains a quote, a ';' or a control character): " + du8);
+                return with_wait(tool_error("launch_failed", "the temporary folder path cannot be passed on a command line (it contains a quote, a ';' or a control character): " + du8));
             }
             std::filesystem::create_directories(d, fec);
             bool wrote = !fec;
@@ -2211,7 +2219,7 @@ json launch_tool(const json &args, const json &token) {
             if (!wrote) {  // without early.lua the client would start and silently run nothing
                 drop_early_dir(du8);
                 abort_started();
-                return tool_error("launch_failed", "could not write the early_lua file under " + du8 + ". Nothing was started.");
+                return with_wait(tool_error("launch_failed", "could not write the early_lua file under " + du8 + ". Nothing was started."));
             }
             early_dir = du8;
             client_opts += " -mcp_early_dir \"" + early_dir + "\"";
@@ -2230,8 +2238,8 @@ json launch_tool(const json &args, const json &token) {
             abort_started();
             drop_early_dir(early_dir);
             fp_gate.release();
-            return tool_error("launch_failed", "CreateProcess failed (error " + std::to_string(cpe) + ") for " + exe +
-                                                   (private_desk ? " on the private desktop " + desk_name + ": pass desktop: \"shared\" to start the clients on the user's desktop" : ""));
+            return with_wait(tool_error("launch_failed", "CreateProcess failed (error " + std::to_string(cpe) + ") for " + exe +
+                                                             (private_desk ? " on the private desktop " + desk_name + ": pass desktop: \"shared\" to start the clients on the user's desktop" : "")));
         }
         if (job) {
             AssignProcessToJobObject(job, pi.hProcess);  // a failure (a parent job that forbids nesting): the client just runs without the guard
@@ -2307,10 +2315,11 @@ json launch_tool(const json &args, const json &token) {
                                          ". Close them with instances_close {pids: [...]}" + (owner.empty() ? "" : " or instances_close {owner: \"" + owner + "\"}") +
                                          " (or use them), or they leak.";
                 }
-                return tool_text(res_err, true);
+                return with_wait(tool_text(res_err, true));
             }
         if ((int)found.size() < count) std::this_thread::sleep_for(std::chrono::seconds(1));
     }
+    const double ready_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_procs).count();  // issue #41: process start to every client answering
     {
         std::lock_guard<std::mutex> lk(g_launch_mu);
         for (auto &g : g_launched)
@@ -2334,13 +2343,13 @@ json launch_tool(const json &args, const json &token) {
                                   "the silent ones with instances_close {pids}." + stuck_note +
                                   (g_conflict ? " port_conflict: " + port_conflict_text() + " The silent clients may be running fine on another port; this bridge cannot see them until the port is sorted out." : "")}};
         if (!stuck.empty()) terr["details"] = json{{"unhealthy_peers", stuck}};
-        return tool_text(json{{"error", terr},
+        return with_wait(tool_text(json{{"error", terr},
                               {"silent_pids", silent}, {"answered", answered},
                               {"lua_mount", mount_root.empty() ? json(nullptr) : json(mount_root)},
                               {"lua_mount_note", mount_root.empty() ? json(nullptr)
                                                                     : json("the clients that did not answer keep running with -mcp_lua_mount; none was checked or loaded a map. Once one answers "
                                                                            "(instances_list), check it with lua_mount {instance} before map_load, or close it (instances_close {pids})")}},
-                         true);
+                         true));
     }
     // The requested mount is only a request: ask each engine what it really has (the module logs and ignores a folder it
     // cannot apply) BEFORE any map loads, and apply it again where it is missing. A client that still has none gets no map
@@ -2395,6 +2404,8 @@ json launch_tool(const json &args, const json &token) {
     // Maps: at most 2 at a time (per call here, and across every bridge through the gate), after the settle delay (FP7137: was all at once).
     json results = json::array();
     std::vector<json> map_res(started.size());
+    std::vector<double> map_wait_s(started.size(), 0);  // issue #41: what each map load waited at the gate
+    std::vector<std::string> map_wait_why(started.size());
     if (!map.empty()) {
         progress(token, 0, count, "loading " + map);
         fp7137::for_each_limited(started.size(), [&](size_t i) {  // FP7137: at most 2 at a time (was one thread per client, all at once)
@@ -2406,6 +2417,8 @@ json launch_tool(const json &args, const json &token) {
                 }
                 fp7137::Gate fp_map;  // FP7137: after the settle delay, never while another launch starts a game
                 fp_map.enter(fp7137::Kind::MapLoad, "map:" + map, std::max(30.0, timeout - elapsed()), timeout + 10, nullptr, nullptr);  // FP7137
+                map_wait_s[i] = fp_map.waited_s();
+                map_wait_why[i] = fp_map.reason();
                 if (!fp_map.ok()) {  // FP7137
                     map_res[i] = fp_map.error_result()["structuredContent"];  // FP7137
                     return;  // FP7137
@@ -2413,7 +2426,6 @@ json launch_tool(const json &args, const json &token) {
                 json a{{"map", map}, {"instance", started[i].id}, {"timeout_s", std::max(30.0, timeout - elapsed())}};
                 if (args.contains("maxplayers")) a["maxplayers"] = args["maxplayers"];
                 map_res[i] = game_call("map_load", a, std::max(40.0, timeout - elapsed() + 10));
-                if (fp_map.waited_s() >= 0.05) map_res[i]["fp7137_waited"] = json{{"waited_s", std::round(fp_map.waited_s() * 10) / 10}, {"waited_reason", fp_map.reason()}};  // FP7137
         });  // FP7137
         // A client that died during its load: say it crashed (the game's answer is only that nothing answers).
         // Issue #8: when the answer says nothing answers (the connection broke), the process object may be signalled a moment
@@ -2468,7 +2480,15 @@ json launch_tool(const json &args, const json &token) {
             all_ok = all_ok && ok;
             e["map"] = ok ? json(map) : json(nullptr);
             if (!ok) e["map_error"] = map_res[i]["error"];
-            if (map_res[i].contains("fp7137_waited")) e.update(map_res[i]["fp7137_waited"]);  // FP7137
+            // Issue #41: this client's own queue wait and load time, always there with a map (0 / null when it did not wait).
+            bool waited_here = map_wait_s[i] >= 0.05;
+            e["waited_s"] = waited_here ? std::round(map_wait_s[i] * 10) / 10 : 0;
+            e["waited_reason"] = waited_here && !map_wait_why[i].empty() ? json(map_wait_why[i]) : json(nullptr);
+            if (ok) {
+                const json &mr = map_res[i];
+                if (mr.contains("load_s") && mr["load_s"].is_number()) e["load_s"] = mr["load_s"];
+                else if (mr.contains("duration_s") && mr["duration_s"].is_number()) e["load_s"] = mr["duration_s"];
+            }
             if (ok && map_res[i].contains("note")) e["map_note"] = map_res[i]["note"];  // issue #6: the answer was lost, the client has the map
         }
         results.push_back(e);
@@ -2488,6 +2508,10 @@ json launch_tool(const json &args, const json &token) {
              {"fps_note", fps_note},
              {"next", "Pass `instance` to target one, or instance_select to make one the default; instances_close when done."}};
     if (!extra_args.empty()) res["launch_args"] = extra_args;  // Issue #10
+    // Issue #41: the whole call, and the part that was the games' own start (first process creation to every client answering;
+    // the map loads are in instances[].load_s). waited_s / waited_reason (this call's wait before the first start) come from annotate.
+    res["duration_s"] = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_call).count();
+    res["load_s"] = ready_s;
     // Issue #14: where the clients run, and what that changes for the caller.
     res["desktop"] = private_desk ? "private" : "shared";
     res["sound"] = sound;
@@ -2801,20 +2825,65 @@ void fp7137_gate_map_load(fp7137::Gate &gate, const json &msg, const std::atomic
 
 // FP7137: after the game answered: say how long the call waited, and keep the slot until a background task ends.
 // The slot is given back before the answer goes out, so a client that reads the answer never sees it still held.
+// Issue #41: what each map_load task waited before its load started. The game builds the task's answers (tasks/get, tasks/result)
+// and knows nothing of the wait: the bridge adds it to those answers. Bounded: the oldest entries go first.
+struct TaskWait {
+    double waited_s = 0;
+    std::string reason;
+    std::vector<std::string> other_loads;
+};
+std::mutex g_task_wait_mu;
+std::map<std::string, TaskWait> g_task_waits;
+std::deque<std::string> g_task_wait_order;
+
+void fp7137_remember_task(const std::string &id, const fp7137::Gate &gate) {
+    std::lock_guard<std::mutex> lk(g_task_wait_mu);
+    if (!g_task_waits.count(id)) g_task_wait_order.push_back(id);
+    g_task_waits[id] = TaskWait{gate.waited_s(), gate.reason(), gate.other_loads()};
+    while (g_task_wait_order.size() > 256) {
+        g_task_waits.erase(g_task_wait_order.front());
+        g_task_wait_order.pop_front();
+    }
+}
+
+// The answer to tasks/get (modern: the result is inside) or tasks/result (the result itself) of a map_load task this bridge started.
+void fp7137_annotate_task_reply(const std::string &method, const json &params, json &response) {
+    if ((method != "tasks/get" && method != "tasks/result") || !params.is_object() || !params.contains("taskId") || !params["taskId"].is_string() ||
+        !response.is_object() || !response.contains("result") || !response["result"].is_object())
+        return;
+    TaskWait w;
+    {
+        std::lock_guard<std::mutex> lk(g_task_wait_mu);
+        auto it = g_task_waits.find(params["taskId"].get<std::string>());
+        if (it == g_task_waits.end()) return;
+        w = it->second;
+    }
+    json &res = response["result"];
+    if (method == "tasks/result") {
+        fp7137::annotate_result(res, w.waited_s, w.reason, w.other_loads, true);
+        return;
+    }
+    if (res.contains("result") && res["result"].is_object()) fp7137::annotate_result(res["result"], w.waited_s, w.reason, w.other_loads, true);
+    if (w.waited_s >= 0.05 && res.contains("statusMessage") && res["statusMessage"].is_string())  // the game's own message replaced the one set at creation
+        res["statusMessage"] = "waited " + std::to_string((int)w.waited_s) + " s before the load started: " + w.reason + "; " + res["statusMessage"].get<std::string>();
+}
+
 void fp7137_finish_map_load(fp7137::Gate &gate, Relay &r, const json &msg) {
     if (!r.reached || !r.response.is_object() || !r.response.contains("result") || !r.response["result"].is_object()) {
         gate.release();
         return;
     }
     json &res = r.response["result"];
-    gate.annotate(res);
+    gate.annotate(res, true);
     json &task = res.contains("task") && res["task"].is_object() ? res["task"] : res;  // legacy: result.task, modern: the result
     if (!task.contains("taskId") || !task["taskId"].is_string()) {
         gate.release();
         return;
     }
     std::string id = task["taskId"].get<std::string>();
-    if (gate.waited_s() >= 0.05) task["statusMessage"] = "waited " + std::to_string((int)gate.waited_s()) + " s before the load started: " + gate.reason();
+    fp7137_remember_task(id, gate);
+    task["statusMessage"] = gate.waited_s() >= 0.05 ? "waited " + std::to_string((int)gate.waited_s()) + " s before the load started: " + gate.reason()
+                                                     : std::string("waited 0 s before the load started");
     json meta = params_of(msg).value("_meta", json());
     gate.release_when_done([id, meta] {
         json p{{"taskId", id}};
@@ -3094,6 +3163,7 @@ void handle_request(const json &msg) {
             json &res = r.response["result"];
             res = tool_text(annotate_instances(res.value("structuredContent", json::object()), params_of(msg).value("arguments", json::object())), false);
         }
+        fp7137_annotate_task_reply(method, params_of(fwd), r.response);  // issue #41: the wait of a map_load task, in its answers
         if (!tool.empty() && r.response.contains("result")) add_lua_error_warnings(r.response["result"], tool);  // issue #15
         if (!tool.empty() && r.response.contains("result")) add_version_warning(r.response["result"]);
         // Remember where the game is (instances_launch can then start more without asking).

@@ -371,19 +371,24 @@ void Gate::release_when_done(std::function<bool()> running) {
     }).detach();
 }
 
-void Gate::annotate(json &res) const {
-    bool waited = waited_s_ >= 0.05;
-    if ((!waited && other_loads_.empty()) || !res.is_object() || !res.contains("structuredContent") || !res["structuredContent"].is_object()) return;
+void annotate_result(json &res, double waited_s, const std::string &reason, const std::vector<std::string> &other_loads, bool timing) {
+    if (!res.is_object() || !res.contains("structuredContent") || !res["structuredContent"].is_object()) return;
     json &sc = res["structuredContent"];
-    if (waited) {
-        sc["waited_s"] = std::round(waited_s_ * 10) / 10;
-        sc["waited_reason"] = reason_;
+    bool waited = waited_s >= 0.05;
+    sc["waited_s"] = waited ? std::round(waited_s * 10) / 10 : 0;
+    sc["waited_reason"] = waited && !reason.empty() ? json(reason) : json(nullptr);
+    if (!other_loads.empty()) sc["other_games_loading"] = other_loads;
+    if (timing && sc.contains("duration_s") && sc["duration_s"].is_number()) {
+        double d = sc["duration_s"].get<double>();
+        if (!sc.contains("load_s")) sc["load_s"] = d;
+        sc["duration_s"] = d + (waited ? waited_s : 0);
     }
-    if (!other_loads_.empty()) sc["other_games_loading"] = other_loads_;
     // The text content is the JSON of the structured one in the bridge's and the game's answers: keep them equal.
     if (res.contains("content") && res["content"].is_array() && !res["content"].empty() && res["content"][0].is_object())
         res["content"][0]["text"] = sc.dump(-1, ' ', false, json::error_handler_t::replace);
 }
+
+void Gate::annotate(json &res, bool timing) const { annotate_result(res, waited_s_, reason_, other_loads_, timing); }
 
 json Gate::error_result() const {
     json sc{{"error", {{"code", code_},

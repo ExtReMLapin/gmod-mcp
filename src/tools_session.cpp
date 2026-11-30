@@ -94,6 +94,7 @@ static json map_load_impl(const json &args) {
     json p{{"map", map}};
     if (args.contains("gamemode")) p["gamemode"] = args["gamemode"];
     if (args.contains("maxplayers")) p["maxplayers"] = args["maxplayers"];
+    auto t_load = Clock::now();  // issue #41: load_s counts from the engine's load command
     json st = agent::rt(host(), "map_start", p);
     if (!st.value("ok", false)) return st;
     reqctx::progress(since(t0), 0, "loading " + map);
@@ -120,6 +121,7 @@ static json map_load_impl(const json &args) {
             if (new_sv && new_cl) {
                 json r = d;
                 r["duration_s"] = since(t0);
+                r["load_s"] = since(t_load);  // issue #41: the part of duration_s that was the game loading (not the wait for the menu)
                 r["requested_map"] = map;
                 if (d.value("map", "") != map) r["warning"] = "the loaded map does not match the requested map";
                 // Issue #9: a mounted folder whose files changed since the realms loaded them (edited during the load), or a
@@ -259,7 +261,7 @@ void register_session() {
                         "state. To test code that reacts to them, put it in a file loaded at map load (an addon autorun, or a lua_mount "
                         "folder) and map_load, or call your init function by hand (guide: \"Map load and InitPostEntity\"). "
                         "Changing maxplayers on a running "
-                        "game disconnects first (client mode only). Result: {map, gamemode, maxplayers, requested_map, duration_s, "
+                        "game disconnects first (client mode only). Result: {map, gamemode, maxplayers, requested_map, duration_s, load_s, "
                         "server_generation, client_generation, warning?, lua_mount?, lua_cache_emptied?}. With a mounted Lua folder (lua_mount) "
                         "it empties the engine's Lua file cache before loading (lua_cache_emptied), and when the load ends it checks the "
                         "folder: if its files changed since the realms loaded them (edited during the load) or a realm did not get the folder, "
@@ -273,8 +275,8 @@ void register_session() {
                         "Starting a game makes every other running Garry's Mod release its GPU resources for 2-10 s, and a map load "
                         "ending in that window crashes that game (engine bug, Facepunch garrysmod-issues #7137). So a map_load that goes "
                         "through the bridge (any session, any target instance) first waits while a game is being started "
-                        "(instances_launch) and for 15 s after the last start. A call that waited carries waited_s and waited_reason "
-                        "(and progress; as a task, in statusMessage). If the wait would exceed timeout_s it fails with error "
+                        "(instances_launch) and for 15 s after the last start. Every result carries waited_s (0 if none), "
+                        "waited_reason (null); load_s is the game's own part of duration_s. If the wait would exceed timeout_s it fails with error "
                         "launch_in_progress and sends nothing to the game: retry later, or with a larger timeout_s. When another game "
                         "was loading a map at that moment (started by anything: console, Lua, a script, another session), the result "
                         "lists it as other_games_loading; it does not delay the load. A launch, however, waits for loads like that. "

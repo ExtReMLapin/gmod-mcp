@@ -47,6 +47,14 @@ Built from agent feedback on token cost: the default answer of a tool is the com
   at native pixels. The engine's own JPEG (`source: "engine_jpeg"`, the main menu) is shrunk the same way. `ui_click` needs
   `screenshot_size: [w, h]` for a point read on a shrunk image (the result's note says so); `screenshot_after` of `ui_click` / `ui_key`
   stays at the full size, so its coordinates need nothing.
+- **`map_load` and `instances_launch` always report the queue wait and the games' own time** (Issue #41). Every result carries `waited_s`
+  (0 when nothing was waited) and `waited_reason` (null then), `duration_s` and `load_s` (the part of `duration_s` that was the game's own
+  work), at the same level, in `structuredContent` and its text twin. Before, the wait was only there from 0.05 s on, and `instances_launch`
+  had no `duration_s`. Changed default: `map_load`'s `duration_s` is now the whole call (the game's time plus the wait), `load_s` is the game's
+  part (from the engine's load command to `map_loaded`); `instances_launch` gets `duration_s` (whole call) and `load_s` (first process creation to
+  every client answering), and with `map` each `instances[i]` has `waited_s`, `waited_reason` and `load_s` of its own map load. A map load run as
+  an MCP task carries the fields in its final result (`tasks/result`, inline result of `tasks/get`) and its `statusMessage` says the wait
+  ("waited 0 s ..." when there was none). Keys of a JSON object are sorted alphabetically, so "at the top" means the top level, not the first key.
 
 ## 0.3.8
 

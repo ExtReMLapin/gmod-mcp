@@ -126,7 +126,7 @@ that connects, map changes (use `map`) and what gmod-mcp sets itself (`-multirun
   map load ending in that window crashes that game (engine bug, Facepunch garrysmod-issues #7137). The bridge therefore
   serialises `instances_launch` and `map_load` for every session using it: `map_load` waits while a game is being started
   and for 15 s after the last start, `instances_launch` waits while any game loads a map, and `instances_launch {map}`
-  loads its maps after that delay, and at most 2 maps load at a time across every session (`instances_launch {map}` and `map_load` alike: a third waits). A call that waited carries `waited_s` and `waited_reason` (and progress). If the
+  loads its maps after that delay, and at most 2 maps load at a time across every session (`instances_launch {map}` and `map_load` alike: a third waits). Every result carries `waited_s` (0 when nothing waited), `waited_reason` (null then), `duration_s` and `load_s` (the games' own time; per instance with `map`); a wait also reports progress. If the
   wait would exceed `timeout_s`, it fails with `launch_in_progress` (map_load) or `map_load_in_progress` (launch) and
   nothing was started: retry later or with a larger `timeout_s`. `instances_launch` also waits for a map load the bridge did
   not start (console `map` / `changelevel`, Lua, a script talking to the game: every game reports `loading` in

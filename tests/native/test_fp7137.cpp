@@ -353,7 +353,31 @@ static void test_stale_and_switch() {
         json copy = plain;
         free.enter(Kind::MapLoad, "map:a", 5, 30, &no, nullptr);
         free.annotate(plain);
-        CHECK(plain == copy);
+        // Issue #41: nothing waited: the fields are still there (0 and null), in the text twin too, and nothing else changed.
+        CHECK(plain["structuredContent"]["waited_s"] == 0 && plain["structuredContent"]["waited_reason"].is_null());
+        CHECK(json::parse(plain["content"][0]["text"].get<std::string>()) == plain["structuredContent"]);
+        plain["structuredContent"].erase("waited_s");
+        plain["structuredContent"].erase("waited_reason");
+        CHECK(plain["structuredContent"] == copy["structuredContent"]);
+    }
+    // Issue #41: timing. duration_s of a map_load answered by the game is the game's own time: with the wait it becomes the whole
+    // call, and load_s keeps the game's part (a load_s the game gave is kept).
+    {
+        json r{{"structuredContent", {{"map", "a"}, {"duration_s", 4.0}}}};
+        annotate_result(r, 2.5, "a launch is in progress", {}, true);
+        CHECK(r["structuredContent"]["waited_s"] == 2.5 && r["structuredContent"]["waited_reason"] == "a launch is in progress");
+        CHECK(r["structuredContent"]["duration_s"] == 6.5 && r["structuredContent"]["load_s"] == 4.0);
+        json g{{"structuredContent", {{"duration_s", 5.0}, {"load_s", 3.0}}}};
+        annotate_result(g, 0, "", {}, true);
+        CHECK(g["structuredContent"]["duration_s"] == 5.0 && g["structuredContent"]["load_s"] == 3.0 &&
+              g["structuredContent"]["waited_s"] == 0 && g["structuredContent"]["waited_reason"].is_null());
+        json e{{"structuredContent", {{"error", {{"code", "not_found"}}}}}};  // an error has no duration: none is invented
+        annotate_result(e, 1.0, "x", {}, true);
+        CHECK(!e["structuredContent"].contains("duration_s") && !e["structuredContent"].contains("load_s") && e["structuredContent"]["waited_s"] == 1.0);
+        json notres{{"content", json::array()}};  // no structuredContent: left alone
+        json before = notres;
+        annotate_result(notres, 1.0, "x", {}, true);
+        CHECK(notres == before);
     }
 }
 
