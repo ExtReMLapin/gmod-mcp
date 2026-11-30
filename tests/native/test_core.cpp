@@ -41,6 +41,7 @@
 #include "next_call.h"
 #include "output_schemas.h"
 #include "lua_mount.h"
+#include "map_then.h"
 #include "realms.h"
 #include "reqctx.h"
 #include "resources.h"
@@ -464,6 +465,83 @@ static void test_long_waits() {
         CHECK(hint.find("server-g3-1") != std::string::npos && hint.find("wait_s: 15 or more") != std::string::npos);
         CHECK(hint.find(std::string(1, char(10))) == std::string::npos && hint.size() < 140);  // one short line
     }
+}
+
+// Fewer turns: map_load {then: {tool, args}} and screenshot {wait_frames} (written without running them). The `then` checks run before
+// anything is loaded, so they need no game; the follow-up itself (after a real load) is a live check.
+static void test_map_load_then_and_screenshot_wait() {
+    if (mcp::tools().empty()) tools::register_all();
+    auto err_of = [](const json &r) { return r.value("error", json::object()); };
+    // The allowed tools, all registered.
+    CHECK(map_then::allowed_list() == "tests_run, lua_job, lua_exec, lua_exec_file, lua_reload");
+    for (const auto &n : map_then::allowed()) CHECK(mcp::find_tool(n) != nullptr);
+    // Good follow-ups pass the check.
+    CHECK(map_then::check(json{{"tool", "lua_exec"}, {"args", {{"code", "return 1"}, {"realm", "server"}}}}).is_null());
+    CHECK(map_then::check(json{{"tool", "lua_job"}, {"args", {{"code", "return 1"}, {"realm", "server"}, {"async", true}}}}).is_null());
+    CHECK(map_then::check(json{{"tool", "lua_exec_file"}, {"args", {{"path", "a.lua"}}}}).is_null());
+    CHECK(map_then::check(json{{"tool", "lua_reload"}, {"args", {{"path", "a.lua"}}}}).is_null());
+    CHECK(map_then::check(json{{"tool", "tests_run"}, {"args", {{"path", "tests/*.lua"}}}}).is_null());
+    // A tool that is not allowed: invalid_params naming the list.
+    json bad = map_then::check(json{{"tool", "screenshot"}});
+    CHECK(!bad.is_null() && err_of(bad).value("code", "") == "invalid_params");
+    CHECK(err_of(bad).value("message", "").find("tests_run, lua_job, lua_exec, lua_exec_file, lua_reload") != std::string::npos);
+    CHECK(map_then::check(json{{"tool", "map_load"}, {"args", {{"map", "gm_construct"}}}})["error"]["code"] == "invalid_params");  // no nesting
+    // An instance inside args: refused (the follow-up runs on the game that loaded the map).
+    json inst = map_then::check(json{{"tool", "lua_exec"}, {"args", {{"code", "return 1"}, {"instance", "client-2"}}}});
+    CHECK(err_of(inst).value("code", "") == "invalid_params" && err_of(inst).value("message", "").find("instance") != std::string::npos);
+    // Bad args: the same invalid_params text as the direct call.
+    json direct = mcp::call_tool("lua_exec", json{{"realm", "server"}});
+    CHECK(direct.value("isError", false));
+    std::string direct_text = direct["structuredContent"]["error"].value("message", "");
+    json via_then = map_then::check(json{{"tool", "lua_exec"}, {"args", {{"realm", "server"}}}});
+    CHECK(!direct_text.empty() && err_of(via_then).value("code", "") == "invalid_params" && err_of(via_then).value("message", "") == direct_text);
+    json unknown_arg = map_then::check(json{{"tool", "lua_exec"}, {"args", {{"code", "x"}, {"nope", 1}}}});
+    CHECK(err_of(unknown_arg).value("message", "").find("nope") != std::string::npos);
+    // Through map_load itself: refused before the load (no map, no game needed), and the schema refuses a malformed `then`.
+    json ml = mcp::call_tool("map_load", json{{"map", "gm_construct"}, {"then", {{"tool", "screenshot"}}}});
+    CHECK(ml.value("isError", false) && ml.dump().find("invalid_params") != std::string::npos && ml.dump().find("lua_reload") != std::string::npos);
+    json ml_inst = mcp::call_tool("map_load", json{{"map", "gm_construct"}, {"then", {{"tool", "lua_exec"}, {"args", {{"code", "x"}, {"instance", "a"}}}}}});
+    CHECK(ml_inst.value("isError", false) && ml_inst.dump().find("invalid_params") != std::string::npos);
+    json ml_notool = mcp::call_tool("map_load", json{{"map", "gm_construct"}, {"then", {{"args", {{"code", "x"}}}}}});
+    CHECK(ml_notool.value("isError", false) && ml_notool.dump().find("invalid_params") != std::string::npos);
+    json ml_extra = mcp::call_tool("map_load", json{{"map", "gm_construct"}, {"then", {{"tool", "lua_exec"}, {"code", "x"}}}});
+    CHECK(ml_extra.value("isError", false) && ml_extra.dump().find("invalid_params") != std::string::npos);
+    // The time left: an explicit or default wait longer than what is left is cut to it (at least 1 s); a shorter one stays.
+    CHECK(map_then::with_time_left("lua_exec", json::object(), 30.0)["timeout_s"] == 30.0);   // default 60 > 30
+    CHECK(!map_then::with_time_left("lua_exec", json::object(), 100.0).contains("timeout_s"));
+    CHECK(map_then::with_time_left("lua_exec", json{{"timeout_s", 500}}, 20.0)["timeout_s"] == 20.0);
+    CHECK(map_then::with_time_left("lua_exec", json{{"timeout_s", 5}}, 20.0)["timeout_s"] == 5);
+    CHECK(map_then::with_time_left("lua_exec", json::object(), 0.2)["timeout_s"] == 1.0);
+    CHECK(!map_then::with_time_left("lua_exec", json{{"budget", 5}}, 100.0).contains("timeout_s"));  // budget + 10 = 15
+    CHECK(map_then::with_time_left("lua_job", json::object(), 100.0)["timeout_s"] == 100.0);         // default 300
+    CHECK(map_then::with_time_left("tests_run", json{{"path", "t"}}, 100.0)["timeout_s"] == 100.0);
+    // `then` in the answer: a result without answered_by, or the error with its code.
+    json okc = {{"content", json::array()}, {"structuredContent", {{"values", json::array({1})}, {"generation", 3}, {"answered_by", "client-1"}}}, {"isError", false}};
+    json t_ok = map_then::from_call_result("lua_exec", okc);
+    CHECK(t_ok["tool"] == "lua_exec" && t_ok["ok"] == true && t_ok["result"]["generation"] == 3 && !t_ok["result"].contains("answered_by"));
+    json errc = {{"content", json::array()}, {"structuredContent", {{"error", {{"code", "lua_error"}, {"message", "boom"}}}, {"answered_by", "client-1"}}}, {"isError", true}};
+    json t_err = map_then::from_call_result("lua_job", errc);
+    CHECK(t_err["ok"] == false && t_err["error"]["code"] == "lua_error" && !t_err.contains("result"));
+    CHECK(map_then::from_call_result("lua_exec", json())["ok"] == false);  // never throws on a malformed result
+    CHECK(map_then::not_run("lua_exec", "timeout", "m")["error"]["code"] == "timeout");
+    // The map_load schema and its output schema know `then`.
+    const mcp::Tool *ml_tool = mcp::find_tool("map_load");
+    CHECK(ml_tool && ml_tool->input_schema["properties"].contains("then"));
+    CHECK(ml_tool && ml_tool->output_schema["properties"].contains("then"));
+    // screenshot / screenshot_from: wait_frames 1..120 (it reuses the wait_frames tool), refused outside.
+    for (const char *tool : {"screenshot", "screenshot_from"}) {
+        const mcp::Tool *t = mcp::find_tool(tool);
+        CHECK(t != nullptr);
+        if (!t) continue;
+        const json &wf = t->input_schema["properties"]["wait_frames"];
+        CHECK(wf.value("type", "") == "integer" && wf.value("minimum", 0) == 1 && wf.value("maximum", 0) == 120);
+    }
+    json too_many = mcp::call_tool("screenshot", json{{"wait_frames", 121}});
+    CHECK(too_many.value("isError", false) && too_many.dump().find("invalid_params") != std::string::npos);
+    json zero = mcp::call_tool("screenshot", json{{"wait_frames", 0}});
+    CHECK(zero.value("isError", false) && zero.dump().find("invalid_params") != std::string::npos);
+    json from_many = mcp::call_tool("screenshot_from", json{{"pos", {0, 0, 0}}, {"ang", {0, 0, 0}}, {"wait_frames", 500}});
+    CHECK(from_many.value("isError", false) && from_many.dump().find("invalid_params") != std::string::npos);
 }
 
 // Issue #35 (written without running it): JSON-RPC ids are only unique per client and several bridges talk to one game, so a
@@ -4278,6 +4356,7 @@ int main(int argc, char **argv) {
     test_errors_meta_for_the_bridge();
     test_fields_note();
     test_long_waits();
+    test_map_load_then_and_screenshot_wait();
     test_cancel_is_per_client();
     test_frictions_small();
     test_errors_load_stamp_order();

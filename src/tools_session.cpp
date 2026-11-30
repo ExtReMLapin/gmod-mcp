@@ -9,6 +9,7 @@
 #include "jobs.h"
 #include "log.h"
 #include "lua_mount.h"
+#include "map_then.h"
 #include "mcp.h"
 #include "platform/platform.h"
 #include "realms.h"
@@ -36,10 +37,49 @@ static std::mutex g_lifecycle;
 static json map_load_impl(const json &args);
 static json disconnect_impl(const json &args);
 
+// Fewer turns: runs map_load's `then` (one follow-up tool, already checked by map_then::check) once the realms of the new map exist.
+// The call counts in the time of the whole map_load (`left_s`), its progress carries on the load's (seconds since the call began),
+// and the cancellation of the call reaches it. A failing follow-up is reported in `then`, never as an error of the load.
+static json run_then(const json &then, double left_s, Clock::time_point t0) {
+    std::string tool = then["tool"].get<std::string>();
+    if (reqctx::cancelled()) return map_then::not_run(tool, "cancelled", "map_load was cancelled after the load: the follow-up did not run");
+    if (left_s < 1.0)
+        return map_then::not_run(tool, "timeout", "the map took the whole timeout_s: no time was left for the follow-up (timeout_s of map_load counts for both)");
+    json fargs = map_then::with_time_left(tool, then.contains("args") ? then["args"] : json::object(), left_s);
+    // The follow-up always runs on this game: `instance` is this instance's own id (call_tool removes it and calls the handler),
+    // which also keeps the "several instances share this endpoint" refusal away from a coordinator that has peers.
+    fargs["instance"] = agent::config().instance_id;
+    reqctx::Ctx *outer = reqctx::current();
+    reqctx::Ctx inner;
+    std::unique_ptr<reqctx::Scope> scope;
+    if (outer) {
+        reqctx::ProgressFn up = outer->progress;  // copied: inside the scope, reqctx::progress would call the inner one
+        inner.cancel = outer->cancel;
+        if (up) inner.progress = [up, t0, tool](double, double, const std::string &msg) { up(since(t0), 0, "then " + tool + ": " + msg); };
+        scope = std::make_unique<reqctx::Scope>(&inner);
+    }
+    reqctx::progress(since(t0), 0, "starting");
+    json call = mcp::call_tool(tool, fargs);
+    return map_then::from_call_result(tool, call);
+}
+
 static json map_load_tool(const json &args) {
-    std::unique_lock<std::mutex> lk(g_lifecycle, std::try_to_lock);
-    if (!lk.owns_lock()) return agent::err("busy", "another map_load/disconnect is in progress");
-    return map_load_impl(args);
+    // Fewer turns: a bad `then` is refused before anything is loaded.
+    json then = args.contains("then") ? args["then"] : json();
+    if (!then.is_null()) {
+        json bad = map_then::check(then);
+        if (!bad.is_null()) return bad;
+    }
+    auto t0 = Clock::now();
+    json res;
+    {
+        std::unique_lock<std::mutex> lk(g_lifecycle, std::try_to_lock);
+        if (!lk.owns_lock()) return agent::err("busy", "another map_load/disconnect is in progress");
+        res = map_load_impl(args);
+    }  // the lifecycle lock and the "load in progress" flag end here: a follow-up (lua_job, tests_run) can take long
+    if (then.is_null() || !res.value("ok", false) || !res.contains("result")) return res;
+    res["result"]["then"] = run_then(then, args.value("timeout_s", 180.0) - since(t0), t0);
+    return res;
 }
 
 static json disconnect_tool(const json &args) {
@@ -223,7 +263,7 @@ static json wait_for_tool(const json &args) {
     }
 }
 
-static json wait_frames_tool(const json &args) {
+json wait_frames_tool(const json &args) {
     auto t0 = Clock::now();
     uint64_t n = args["n"].get<uint64_t>();
     double timeout = args.value("timeout_s", 30.0);
@@ -262,7 +302,8 @@ void register_session() {
                         "folder) and map_load, or call your init function by hand (guide: \"Map load and InitPostEntity\"). "
                         "Changing maxplayers on a running "
                         "game disconnects first (client mode only). Result: {map, gamemode, maxplayers, requested_map, duration_s, load_s, "
-                        "server_generation, client_generation, warning?, lua_mount?, lua_cache_emptied?}. With a mounted Lua folder (lua_mount) "
+                        "server_generation, client_generation, warning?, lua_mount?, lua_cache_emptied?, then?}. `then` {tool, args} runs one follow-up "
+                        "tool after the load (answer: then {tool, ok, result | error}; its failure is not the load's). With a mounted Lua folder (lua_mount) "
                         "it empties the engine's Lua file cache before loading (lua_cache_emptied), and when the load ends it checks the "
                         "folder: if its files changed since the realms loaded them (edited during the load) or a realm did not get the folder, "
                         "`warning` says so and `lua_mount` is the status.lua_mount object. Errors: not_found (no maps/<map>.bsp), busy (another "
@@ -288,7 +329,13 @@ void register_session() {
                               {{"map", {{"type", "string"}, {"minLength", 1}, {"description", "Name without extension, e.g. gm_construct."}}},
                                {"gamemode", {{"type", "string"}, {"description", "Gamemode (e.g. sandbox). Default: unchanged."}}},
                                {"maxplayers", {{"type", "integer"}, {"minimum", 1}, {"maximum", 128}, {"description", "1 = singleplayer, >1 = listen server (needed for bots_add). Default: unchanged."}}},
-                               {"timeout_s", {{"type", "number"}, {"minimum", 5}, {"maximum", 900}, {"description", "Max wait in seconds (default 180)."}}}}},
+                               {"timeout_s", {{"type", "number"}, {"minimum", 5}, {"maximum", 900}, {"description", "Max wait in seconds (default 180); the follow-up `then` counts in it."}}},
+                               {"then", {{"type", "object"},
+                                         {"properties", {{"tool", {{"type", "string"}, {"description", "tests_run, lua_job, lua_exec, lua_exec_file or lua_reload."}}},
+                                                         {"args", {{"type", "object"}, {"description", "The tool's arguments, checked before the load; no `instance`."}}}}},
+                                         {"required", {"tool"}},
+                                         {"additionalProperties", false},
+                                         {"description", "One follow-up tool run once the map is loaded (same call, saves a turn)."}}}}},
                              {"required", {"map"}}},
                         json{{"destructiveHint", true}}, map_load_tool});
     mcp::set_task_support("map_load", "optional");

@@ -89,7 +89,10 @@ The agent runtime (global table `__mcpagent`) is re-injected automatically.
 
 ## Workflow
 1. `status`: available realms, map, fps, age of the main thread's last tick.
-2. `map_load {map:"gm_construct"}` waits until client AND server are ready (timeout).
+2. `map_load {map:"gm_construct"}` waits until client AND server are ready (timeout). `then: {tool, args}` runs your first command in the same call
+   (one of `tests_run`, `lua_job`, `lua_exec`, `lua_exec_file`, `lua_reload`; no `instance` in `args`, it runs on the game that loaded the map): the answer
+   gets `then: {tool, ok, result}` or `then: {tool, ok: false, error: {code, message}}`. It runs on the NEW map's state, after InitPostEntity, its time counts in
+   `timeout_s` (give a long test run a larger one), a bad `then` is refused before the map is loaded, and a failing follow-up does not turn the load into an error.
 3. Iterate: `lua_check` (syntax and unknown globals before running anything; `path` takes a whole addon folder), `lua_reload` after editing an addon file (it runs the file again in every realm it belongs to; on a client connected to a separate server, include() would only find the copy that server sent), `lua_exec`, `lua_exec_file`, `ents_find`, `trace`, `trace_through`, `screenshot_from`, `debug_draw`...
 4. Check: `errors_since {cursor}` (grouped by message, 20 groups at most; `group_by: "none"` for the raw list) and `console_read {cursor}` (monotonic cursors; `lost` > 0 = lines lost).
 5. Test: `tests_run {realm, path}` (GLuaTest format: `return { groupName=..., cases={ {name=..., func=function() expect(1).to.equal(1) end} } }`).
@@ -519,6 +522,10 @@ Default size: a `screenshot` (or `screenshot_from`) without `w`, `h`, `crop`, `s
 returned (`w`, `h`), `downscaled_from` and a note, and `full: true` returns the full window. A `crop` is taken at native pixels. The
 coordinates of `ui_click` are read on the image you got: for a shrunk one pass `screenshot_size: [w, h]` (`screenshot_after` returns the
 full-size image, so its coordinates need nothing). The engine_jpeg source is shrunk the same way.
+
+`wait_frames: N` (1..120) on `screenshot` and `screenshot_from` waits N frames of the game's main loop before capturing (the wait_frames tool's code): `lua_exec`
+then `screenshot {wait_frames: 2}` replaces lua_exec, wait_frames, screenshot. A light test client runs at 20 fps, so 20 frames is one second.
+`ui_click` and `ui_key` already have their own `wait_frames` (default 5) before `screenshot_after`.
 
 Size cap: no image over 8 MB once encoded is ever returned (an MCP client drops the whole connection above 16 MB per message, and the
 game tools are gone for the session). A `png` with `full: true` and without `w`/`h` is a full window and can be that big: the module retakes it as a

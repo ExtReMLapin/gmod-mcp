@@ -240,13 +240,13 @@ Repos: [ExtReMLapin/gmod-mcp](https://github.com/ExtReMLapin/gmod-mcp) · [AmyJe
 
 | Area | Tools |
 |---|---|
-| Session | `status`, `map_list`, `map_load`, `disconnect`, `game_quit`, `game_terminate`, `wait_for`, `wait_frames` |
+| Session | `status`, `map_list`, `map_load` (`then: {tool, args}` runs one follow-up, e.g. `lua_exec` or `tests_run`, in the same call once the map is loaded), `disconnect`, `game_quit`, `game_terminate`, `wait_for`, `wait_frames` |
 | Lua | `lua_exec`, `lua_exec_file`, `lua_reload` (run an addon file again from the disk, in its realms), `lua_check` (syntax and globals of a snippet, file or whole addon, without running it), `lua_job` (long work spread over frames, with progress; `async: true` with `lua_job_status` / `lua_job_cancel`), `lua_inspect`, `lua_function_source` (is a running function the code on disk?), `lua_mount` (this game loads Lua from your worktree first), `lua_file_write` / `_read` / `_list` / `_delete`, `tests_run` (GLuaTest format; compact answer by default, `path` may be an array of globs, `exclude` leaves files out) |
 | Hooks | `hook_list`, `hook_trace`, `perf_hook_cost` |
 | Console | `console_exec` (`a 1; b 2` runs two commands like the console; an unknown command is an error; convars it sets are read back), `console_read`, `console_wait` (block until N lines match, e.g. the end of a batch), `console_buffer`, `convar_get`, `convar_set`, `concommand_list` |
 | Errors | `errors_since` (Lua errors from all three realms, with stack; grouped by message by default, at most 20 groups, `group_by: "none"` for the raw list), `errors_clear` |
 | World | `ents_find`, `ent_info`, `ent_spawn`, `ent_remove`, `ent_fire`, `players_list`, `player_set`, `bots_add`, `trace`, `trace_through` (every surface crossed, with thickness and material) |
-| Rendering | `screenshot` (works at the main menu, in a dialog and on a loading screen too, on Windows; at most 960 px wide as a JPEG by default, `full: true` for the full size), `screenshot_from` (arbitrary camera), `debug_draw`, `debug_clear` |
+| Rendering | `screenshot` (works at the main menu, in a dialog and on a loading screen too, on Windows; at most 960 px wide as a JPEG by default, `full: true` for the full size; `wait_frames: N` waits N frames first), `screenshot_from` (arbitrary camera), `debug_draw`, `debug_clear` |
 | UI input | `ui_click` (click or scroll at a pixel of a `screenshot`), `ui_key` (keys and text; characters outside the machine's ANSI code page are refused, the engine would alter them): dialogs, Derma and menu buttons that have no console command. Windows test clients only; posted to the game's own window, your real mouse and focus are untouched |
 | Sound | `sound_emit`, `sound_trace` |
 | Performance | `perf_snapshot` |

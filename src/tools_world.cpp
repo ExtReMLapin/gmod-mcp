@@ -156,7 +156,22 @@ json take_screenshot(const json &a) {
     return r;
 }
 
-static json screenshot_tool(const json &a) { return take_screenshot(a); }
+// Fewer turns: `wait_frames` (1..120) frames of the main loop before the capture, so that lua_exec -> screenshot {wait_frames: 2}
+// replaces lua_exec -> wait_frames -> screenshot. Reuses the wait_frames tool; null when there is nothing to wait for or it ran,
+// else its error (timeout, cancelled).
+static json wait_before_capture(const json &a) {
+    if (!a.contains("wait_frames") || !a["wait_frames"].is_number_integer()) return nullptr;
+    int n = a["wait_frames"].get<int>();
+    if (n < 1) return nullptr;
+    json w = wait_frames_tool(json{{"n", n}, {"timeout_s", 10.0 + n * 0.5}});
+    return w.value("ok", false) ? json(nullptr) : w;
+}
+
+static json screenshot_tool(const json &a) {
+    json waited = wait_before_capture(a);
+    if (!waited.is_null()) return waited;
+    return take_screenshot(a);
+}
 
 // A tool that draws or renders needs the client realm and the renderer: a dedicated server has neither, whatever the map. The answer
 // comes first and gives nothing to chase (no map_load: a map never gives a srcds a client realm).
@@ -168,6 +183,8 @@ static json srcds_refusal(const char *tool) {
 static json screenshot_from_tool(const json &a) {
     json refused = srcds_refusal("screenshot_from");
     if (!refused.is_null()) return refused;
+    json waited = wait_before_capture(a);
+    if (!waited.is_null()) return waited;
     if (!agent::realm_present(realms::CLIENT)) return agent::err("realm_unavailable", "screenshot_from needs a loaded map (client realm)");
     bool custom_size = a.contains("w") || a.contains("h");
     if (custom_size) {
@@ -348,7 +365,8 @@ void register_render() {
                 {"quality", {{"type", "integer"}, {"minimum", 1}, {"maximum", 100}, {"description", "JPEG quality (default 90; 80 when the picture is shrunk by default)."}}},
                 {"w", {{"type", "integer"}, {"minimum", 16}, {"maximum", 3840}, {"description", "Width in pixels (default: the window's, at most 960 without full)."}}},
                 {"h", {{"type", "integer"}, {"minimum", 16}, {"maximum", 2160}, {"description", "Height in pixels (default: the window's, scaled with the width)."}}},
-                {"full", {{"type", "boolean"}, {"description", "Return the window's full size (default false: at most 960 px wide). Ignored with w, h, crop or scale."}}}};
+                {"full", {{"type", "boolean"}, {"description", "Return the window's full size (default false: at most 960 px wide). Ignored with w, h, crop or scale."}}},
+                {"wait_frames", {{"type", "integer"}, {"minimum", 1}, {"maximum", 120}, {"description", "Wait this many frames before capturing (a lua_exec's effect, a spawn)."}}}};
     json shot_args = img;
     shot_args["crop"] = {{"type", "object"},
                          {"properties", {{"x", {{"type", "integer"}, {"minimum", 0}}}, {"y", {{"type", "integer"}, {"minimum", 0}}},
