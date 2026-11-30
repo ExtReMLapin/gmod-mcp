@@ -111,8 +111,9 @@ class Gate {
     // map_load run as an MCP task ends long after the call that started it returns.
     void release_when_done(std::function<bool()> running);
 
-    // Adds waited_s / waited_reason (and other_games_loading) to a result's structuredContent (and its text content when it is that JSON).
-    void annotate(nlohmann::json &tool_result) const;
+    // Adds waited_s / waited_reason (always: 0 and null when nothing was waited) and other_games_loading to a result's
+    // structuredContent (and its text content when it is that JSON). timing: see annotate_result.
+    void annotate(nlohmann::json &tool_result, bool timing = false) const;
     // The tool result for a failed wait.
     nlohmann::json error_result() const;
 
@@ -123,5 +124,14 @@ class Gate {
     std::vector<std::string> other_loads_;
     int64_t until_ms_ = 0;
 };
+
+// Issue #41: the wait of a call as data, at the same place in every result. Adds to tool_result.structuredContent waited_s
+// (0 when nothing was waited, else rounded to 0.1 s) and waited_reason (null then), other_games_loading when not empty, and
+// keeps the text content equal to the JSON of the structured one. A result without structuredContent is left alone.
+// timing (a map_load answered by the game): duration_s, which the game measured from the start of its own work, becomes the
+// whole call (plus the wait) and load_s keeps the game's part (the game's own load_s when it gave one, else its duration_s).
+// An answer without duration_s (an error) gets neither.
+void annotate_result(nlohmann::json &tool_result, double waited_s, const std::string &reason, const std::vector<std::string> &other_loads,
+                     bool timing);
 
 }  // namespace fp7137

@@ -329,6 +329,16 @@ class Fake(http.server.BaseHTTPRequestHandler):
                     except OSError:
                         with srv.lock: srv.disconnects.append(time.time())
                         return
+        if method in ("tasks/get", "tasks/result"):  # Issue #41: the map_load tasks of the FP7137 scenarios (srv.map_hold)
+            with srv.lock: t = srv.tasks.get(params.get("taskId"))
+            if t is None: return self.reply_json({"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": "Task not found"}})
+            if method == "tasks/result":  # legacy: blocks until the task is done
+                time.sleep(max(0, t["end"] - time.time()))
+                return self.reply_json(res(dict(t["result"], _meta={"io.modelcontextprotocol/related-task": {"taskId": params["taskId"]}})))
+            done = time.time() >= t["end"]
+            task = {"taskId": params["taskId"], "status": "completed" if done else "working", "statusMessage": "Completed" if done else "Running map_load"}
+            if done and "io.modelcontextprotocol/protocolVersion" in params.get("_meta", {}): task["result"] = t["result"]  # modern: inline
+            return self.reply_json(res(task))
         if method != "tools/call":
             return self.reply_json({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "unknown"}}, 404)
         name, args = params.get("name"), params.get("arguments", {})
@@ -394,6 +404,16 @@ class Fake(http.server.BaseHTTPRequestHandler):
                 except (OSError, ValueError): pass
             sc = {"instances": [{"id": "fake-%d" % p, "pid": p, "port": 1, "mode": "client"} for p in pids] + [dict(e) for e in srv.extra_instances]}
             return self.reply_json(res({"content": [{"type": "text", "text": "instances"}], "structuredContent": sc}))
+        if name == "map_load" and srv.map_hold is not None and "task" in params:  # Issue #41: the same, run as an MCP task
+            hold = srv.map_hold.get(args.get("map"), srv.map_hold.get("*", 0.5))
+            tid, t0 = "task-%d" % len(srv.tasks), time.time()
+            sc = {"map": args.get("map"), "duration_s": hold}  # the game's own time (its answer says nothing of any wait)
+            with srv.lock:
+                srv.tasks[tid] = {"end": t0 + hold, "result": {"content": [{"type": "text", "text": json.dumps(sc)}], "structuredContent": sc, "isError": False}}
+                srv.order.append(("map_load", args.get("map"))); srv.map_log.append([args.get("map"), t0, t0 + hold])
+            task = {"taskId": tid, "status": "working", "statusMessage": "Running map_load"}
+            if "io.modelcontextprotocol/protocolVersion" in params.get("_meta", {}): return self.reply_json(res(dict(task, resultType="task")))
+            return self.reply_json(res({"task": task}))
         if name == "map_load" and srv.map_hold is not None:  # FP7137 tests: a map load that takes srv.map_hold[map] s
             t0 = time.time()
             with srv.lock:
@@ -447,6 +467,7 @@ class FakeServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
         self.status_answer = None  # chaos tests: what `status` says ({map, loading}), a function of the arguments
         self.exec_answer, self.exec_calls, self.order = None, [], []  # Issue #10: console_exec answers and the order of console_exec / map_load calls
         self.pid_dir, self.map_hold, self.map_log, self.map_active, self.map_max = None, None, [], 0, 0  # FP7137 tests
+        self.tasks = {}  # Issue #41: map_load run as a task: id -> {end, result}
         self.extra_instances = []  # FP7137 tests (issue #7): games the bridge never started, as instances_list shows them (with "loading")
         threading.Thread(target=self.serve_forever, daemon=True).start()
 
@@ -1751,6 +1772,11 @@ def fp_result(b, rid, timeout):
     return res, res.get("structuredContent", {})
 
 
+def nowait(sc):
+    """Issue #41: a call that waited for nothing still says so: waited_s 0 and waited_reason null (the keys are there)."""
+    return sc.get("waited_s") == 0 and "waited_reason" in sc and sc["waited_reason"] is None
+
+
 def fp_dead_pid():
     p = subprocess.Popen([sys.executable, "-c", "pass"]); p.wait()
     return p.pid
@@ -1797,12 +1823,12 @@ def case_fp7137():
     # 3. The bridge that held the lock is gone (pid does not exist), expiry far away: no deadlock, no wait.
     fp_seed(env, [("L", fp_dead_pid(), 3600, "launch"), ("M", fp_dead_pid(), 3600, "map:ghost")])
     res, sc = fp_result(b, fp_call(b, "map_load", {"map": "gm_b", "timeout_s": 30}, 30), 10)
-    check("FP7137 an entry of a dead bridge is ignored: no wait, no waited_s", not res.get("isError") and sc.get("map") == "gm_b" and "waited_s" not in sc, sc)
+    check("FP7137 an entry of a dead bridge is ignored: no wait (waited_s 0, waited_reason null)", not res.get("isError") and sc.get("map") == "gm_b" and nowait(sc), sc)
     check("FP7137 ... and it is removed from the shared state", "ghost" not in open(fp_state_file(env)).read(), open(fp_state_file(env)).read())
     # 4. An entry of a live process past its expiry does not count.
     fp_seed(env, [("L", me, -5, "launch")])
     res, sc = fp_result(b, fp_call(b, "map_load", {"map": "gm_c", "timeout_s": 30}, 30), 10)
-    check("FP7137 an expired entry is ignored", not res.get("isError") and "waited_s" not in sc, sc)
+    check("FP7137 an expired entry is ignored", not res.get("isError") and nowait(sc), sc)
     b.close(); srv.stop()
     # 5. Settle delay longer than timeout_s: refused at once instead of waiting in vain.
     port, env, srv = fp_setup(settle_ms=8000)
@@ -1825,7 +1851,58 @@ def case_fp7137():
     fp_seed(env, [("L", me, 60, "launch")], last_start=int(time.time() * 1000))
     t1 = time.time()
     res, sc = fp_result(b, fp_call(b, "map_load", {"map": "gm_f", "timeout_s": 30}, 30), 10)
-    check("FP7137 kill switch off: no wait, no waited_s", not res.get("isError") and "waited_s" not in sc and time.time() - t1 < 2, sc)
+    check("FP7137 kill switch off: no wait (waited_s 0, waited_reason null)", not res.get("isError") and nowait(sc) and time.time() - t1 < 2, sc)
+    b.close(); srv.stop()
+    # 7b. Issue #41: the wait and the game's own time are always in the result, at the same place: waited_s (0 when nothing was
+    # waited), waited_reason (null then), duration_s (the whole call) and load_s (the part that was the game's own load).
+    # The fake game answers a load after 0.5 s and says duration_s 0.5 (the game's own time, it knows nothing of the wait).
+    def twin(res, sc): return json_equal(res["content"][0]["text"], sc)
+    port, env, srv = fp_setup(hold={"*": 0.5})
+    b = Bridge(port, env)
+    res, sc = fp_result(b, fp_call(b, "map_load", {"map": "gm_n1", "timeout_s": 30}, 30), 15)
+    check("FP7137 (issue 41) map_load that waited for nothing: waited_s 0, waited_reason null, load_s = duration_s, text = JSON of structuredContent",
+          not res.get("isError") and nowait(sc) and abs(sc.get("load_s", -1) - 0.5) < 0.05 and sc.get("duration_s") == sc.get("load_s") and twin(res, sc), sc)
+    fp_seed(env, [("L", me, 60, "launch")])
+    rid = fp_call(b, "map_load", {"map": "gm_n2", "timeout_s": 30}, 30)
+    time.sleep(1.5)
+    os.remove(fp_state_file(env))
+    res, sc = fp_result(b, rid, 15)
+    check("FP7137 (issue 41) map_load that waited: waited_s and waited_reason, load_s = the game's 0.5 s, duration_s = load_s + waited_s",
+          not res.get("isError") and sc.get("waited_s", 0) >= 1.0 and "launch" in (sc.get("waited_reason") or "") and abs(sc.get("load_s", -1) - 0.5) < 0.05
+          and abs(sc.get("duration_s", -1) - (sc.get("load_s", 0) + sc.get("waited_s", 0))) < 0.15 and twin(res, sc), sc)
+    # As an MCP task, legacy shape (params.task, result.task, blocking tasks/result): the wait goes in the task's statusMessage,
+    # and the final result (tasks/result) carries the same fields as a direct call.
+    res, sc = fp_result(b, b.start("tools/call", {"name": "map_load", "arguments": {"map": "gm_n3", "timeout_s": 30}, "task": {"ttl": 60000}}), 15)
+    task = res.get("task", {})
+    check("FP7137 (issue 41) task that waited for nothing: statusMessage says waited 0 s", task.get("taskId") and task.get("statusMessage", "").startswith("waited 0 s"), res)
+    res, sc = fp_result(b, b.start("tasks/result", {"taskId": task.get("taskId")}), 15)
+    check("FP7137 (issue 41) task result: waited_s 0, waited_reason null, load_s = duration_s, text twin", not res.get("isError") and nowait(sc) and abs(sc.get("load_s", -1) - 0.5) < 0.05
+          and sc.get("duration_s") == sc.get("load_s") and twin(res, sc), res)
+    fp_seed(env, [("L", me, 60, "launch")])
+    rid = b.start("tools/call", {"name": "map_load", "arguments": {"map": "gm_n4", "timeout_s": 30}, "task": {"ttl": 60000}})
+    time.sleep(1.5)
+    os.remove(fp_state_file(env))
+    r = b.wait(rid, 15) or {}
+    task = r.get("result", {}).get("task", {})
+    check("FP7137 (issue 41) task that waited: the creation answer's statusMessage names the wait and the reason", "waited" in task.get("statusMessage", "") and "launch" in task.get("statusMessage", ""), r)
+    r = b.req("tasks/get", {"taskId": task.get("taskId")}, 15) or {}
+    check("FP7137 (issue 41) tasks/get keeps the wait in the statusMessage (the game's own message replaced it)", "waited" in r.get("result", {}).get("statusMessage", "") and "launch" in r.get("result", {}).get("statusMessage", ""), r)
+    res, sc = fp_result(b, b.start("tasks/result", {"taskId": task.get("taskId")}), 15)
+    check("FP7137 (issue 41) task result after a wait: waited_s, waited_reason, load_s = the game's 0.5 s, duration_s = load_s + waited_s, text twin",
+          not res.get("isError") and sc.get("waited_s", 0) >= 1.0 and "launch" in (sc.get("waited_reason") or "") and abs(sc.get("load_s", -1) - 0.5) < 0.05
+          and abs(sc.get("duration_s", -1) - (sc.get("load_s", 0) + sc.get("waited_s", 0))) < 0.15 and twin(res, sc), res)
+    # Modern shape: the creation answer is the task, tasks/get carries the final result inline once it is done.
+    mt = {"_meta": modern_meta(), "task": {}}
+    rid = b.start("tools/call", dict({"name": "map_load", "arguments": {"map": "gm_n5", "timeout_s": 30}}, **mt))
+    r = b.wait(rid, 15) or {}
+    tid = r.get("result", {}).get("taskId")
+    check("FP7137 (issue 41) modern task that waited for nothing: statusMessage says waited 0 s", tid and r["result"].get("statusMessage", "").startswith("waited 0 s"), r)
+    time.sleep(1.2)
+    r = b.req("tasks/get", {"taskId": tid, "_meta": modern_meta()}, 15) or {}
+    inner = r.get("result", {}).get("result", {})
+    sc = inner.get("structuredContent", {})
+    check("FP7137 (issue 41) modern tasks/get: the inline final result has waited_s 0, waited_reason null, load_s, duration_s and the text twin",
+          nowait(sc) and abs(sc.get("load_s", -1) - 0.5) < 0.05 and sc.get("duration_s") == sc.get("load_s") and twin(inner, sc), r)
     b.close(); srv.stop()
 
     if os.name != "nt":
@@ -1858,7 +1935,7 @@ def case_fp7137():
     check("FP7137 a launch waits for a map load running in another bridge", not res_a.get("isError") and first_pid >= load_end - 0.05 and sc_a.get("waited_s", 0) >= 1.5 and "map" in sc_a.get("waited_reason", ""),
           {"first_pid": first_pid, "load_end": load_end, "sc": sc_a})
     check("FP7137 the wait was reported as progress", any("waiting" in m for m in fp_progress(a, "L1")), fp_progress(a, "L1"))
-    check("FP7137 the load itself was not delayed", not res_b.get("isError") and "waited_s" not in sc_b, sc_b)
+    check("FP7137 the load itself was not delayed", not res_b.get("isError") and nowait(sc_b), sc_b)
     res_b, sc_b = fp_result(b, fp_call(b, "map_load", {"map": "gm_h", "timeout_s": 60}, 60), 30)
     last_pid = (pid_times(srv) or [0])[-1]
     start_h = [m for m in srv.map_log if m[0] == "gm_h"]
@@ -1875,7 +1952,7 @@ def case_fp7137():
     a.p.kill()  # no clean exit: nothing releases its slot
     t1 = time.time()
     res_b, sc_b = fp_result(b, fp_call(b, "instances_launch", launch_args(timeout_s=20), 30), 30)
-    check("FP7137 a dead bridge's map load never blocks a launch", not res_b.get("isError") and time.time() - t1 < 15 and "waited_s" not in sc_b, {"took": time.time() - t1, "sc": sc_b})
+    check("FP7137 a dead bridge's map load never blocks a launch", not res_b.get("isError") and time.time() - t1 < 15 and nowait(sc_b), {"took": time.time() - t1, "sc": sc_b})
     b.req("tools/call", {"name": "instances_close", "arguments": {"all": True}}, 20)
     b.close(); srv.stop()
     # 10. A launch that would wait longer than its timeout fails cleanly, nothing is started.
@@ -1901,10 +1978,10 @@ def case_fp7137():
     while not srv.map_log and time.time() < end: time.sleep(0.05)
     res_a, sc_a = fp_result(a, fp_call(a, "instances_launch", launch_args(), 60), 60)
     done_b = srv.map_log[0][2]
-    check("FP7137 kill switch off: the launch does not wait for the load", not res_a.get("isError") and "waited_s" not in sc_a and (done_b is None or (pid_times(srv) or [0])[0] < done_b), {"sc": sc_a, "done_b": done_b})
+    check("FP7137 kill switch off: the launch does not wait for the load", not res_a.get("isError") and nowait(sc_a) and (done_b is None or (pid_times(srv) or [0])[0] < done_b), {"sc": sc_a, "done_b": done_b})
     res_b, sc_b = fp_result(b, rid_b, 10)
     res_b, sc_b = fp_result(b, fp_call(b, "map_load", {"map": "gm_l", "timeout_s": 60}, 60), 20)
-    check("FP7137 kill switch off: map_load right after a launch does not wait", "waited_s" not in sc_b and not res_b.get("isError"), sc_b)
+    check("FP7137 kill switch off: map_load right after a launch does not wait", nowait(sc_b) and not res_b.get("isError"), sc_b)
     a.req("tools/call", {"name": "instances_close", "arguments": {"all": True}}, 20)
     a.close(); b.close(); srv.stop()
     # 12. FP7137 (B5): instances_launch {map} loads after the settle delay and at most 2 maps at a time; with the kill
@@ -1919,12 +1996,53 @@ def case_fp7137():
         tag = "FP7137 kill switch off: " if off else "FP7137 "
         check(tag + "instances_launch {map, count 3}: all three loaded", not res_a.get("isError") and len(ins) == 3 and all(i.get("map") == "gm_m" for i in ins) and len(srv.map_log) == 3, sc_a)
         if off:
-            check(tag + "the three loads overlap (3 at once) and nobody waited", srv.map_max == 3 and not any("waited_s" in i for i in ins), {"max": srv.map_max, "ins": ins})
+            check(tag + "the three loads overlap (3 at once) and nobody waited", srv.map_max == 3 and all(nowait(i) for i in ins), {"max": srv.map_max, "ins": ins})
         else:
             check(tag + "at most 2 maps load at the same time", srv.map_max == 2, srv.map_max)
             check(tag + "no load starts before the settle delay (2.5 s here) after the last process start", first_load - last_pid >= 2.0, {"gap": first_load - last_pid})
         a.req("tools/call", {"name": "instances_close", "arguments": {"all": True}}, 20)
         a.close(); srv.stop()
+    # 13. Issue #41: instances_launch always says what it waited (waited_s 0 / waited_reason null when nothing), how long the call took
+    # (duration_s) and how long the games took to start (load_s); with a map each instance has its own waited_s / waited_reason / load_s.
+    port, env, srv = fp_setup(hold={"*": 1.2})
+    a = Bridge(port, env)
+    res, sc = fp_result(a, fp_call(a, "instances_launch", launch_args(), 60), 60)
+    check("FP7137 (issue 41) instances_launch without a map, nothing waited: waited_s 0, waited_reason null, load_s > 0, duration_s >= load_s, text twin",
+          not res.get("isError") and nowait(sc) and sc.get("load_s", 0) > 0 and sc.get("duration_s", 0) >= sc.get("load_s", 1e9) and json_equal(res["content"][0]["text"], sc), sc)
+    check("FP7137 (issue 41) ... and no per-instance wait fields without a map", all("waited_s" not in i and "load_s" not in i for i in sc.get("instances", [])), sc.get("instances"))
+    a.req("tools/call", {"name": "instances_close", "arguments": {"all": True}}, 20)
+    a.close(); srv.stop()
+    for off in (False, True):
+        port, env, srv = fp_setup(workaround="0" if off else None, hold={"*": 1.2})
+        a = Bridge(port, env)
+        res, sc = fp_result(a, fp_call(a, "instances_launch", launch_args(count=2, map="gm_o", timeout_s=60), 90), 90)
+        ins = sc.get("instances", [])
+        tag = "FP7137 (issue 41) kill switch off: " if off else "FP7137 (issue 41) "
+        check(tag + "instances_launch {map, count 2}: top level waited_s 0 / waited_reason null, load_s > 0, duration_s covers load_s and the map loads",
+              not res.get("isError") and len(ins) == 2 and nowait(sc) and sc.get("load_s", 0) > 0 and sc.get("duration_s", 0) >= sc.get("load_s", 1e9) + 1.0 and json_equal(res["content"][0]["text"], sc), sc)
+        check(tag + "each instance has waited_s, waited_reason and load_s (the game's 1.2 s)",
+              all("waited_s" in i and "waited_reason" in i and abs(i.get("load_s", -1) - 1.2) < 0.2 for i in ins), ins)
+        if off:
+            check(tag + "no instance waited: 0 and null", all(nowait(i) for i in ins), ins)
+        else:
+            waited = [i for i in ins if i.get("waited_s", 0) > 0.3]
+            check(tag + "an instance that waited for the settle delay says so: waited_s > 0 and a reason (the others 0 and null)",
+                  waited and all(i.get("waited_reason") for i in waited) and all(nowait(i) for i in ins if i not in waited), ins)
+        a.req("tools/call", {"name": "instances_close", "arguments": {"all": True}}, 20)
+        a.close(); srv.stop()
+    # A launch that waited for a map load of another bridge: the wait is the call's (top level), the games' own start is load_s.
+    port, env, srv = fp_setup(hold={"*": 3.0})
+    a, b = Bridge(port, env), Bridge(port, env)
+    rid_b = fp_call(b, "map_load", {"map": "gm_p", "timeout_s": 60}, 60)
+    end = time.time() + 10
+    while not srv.map_log and time.time() < end: time.sleep(0.05)
+    res_a, sc_a = fp_result(a, fp_call(a, "instances_launch", launch_args(), 60), 60)
+    fp_result(b, rid_b, 10)
+    check("FP7137 (issue 41) a launch that waited: waited_s >= 1.5 and its reason at the top, duration_s >= waited_s + load_s",
+          not res_a.get("isError") and sc_a.get("waited_s", 0) >= 1.5 and "map" in (sc_a.get("waited_reason") or "")
+          and sc_a.get("duration_s", 0) >= sc_a.get("waited_s", 0) + sc_a.get("load_s", 1e9) - 0.2 and json_equal(res_a["content"][0]["text"], sc_a), sc_a)
+    a.req("tools/call", {"name": "instances_close", "arguments": {"all": True}}, 20)
+    a.close(); b.close(); srv.stop()
     shutil.rmtree(game, ignore_errors=True)
 
 
@@ -1943,7 +2061,7 @@ def case_unseen_loads():
     srv.extra_instances = [hand(True)]
     res, sc = fp_result(b, fp_call(b, "map_load", {"map": "gm_a", "timeout_s": 30}, 30), 15)
     check("UNSEEN map_load lists the other game that was loading, and does not wait for it",
-          not res.get("isError") and sc.get("other_games_loading") == ["by-hand"] and "waited_s" not in sc
+          not res.get("isError") and sc.get("other_games_loading") == ["by-hand"] and nowait(sc)
           and json.loads(res["content"][0]["text"]).get("other_games_loading") == ["by-hand"], res)
     srv.extra_instances = [hand(False)]
     res, sc = fp_result(b, fp_call(b, "map_load", {"map": "gm_b", "timeout_s": 30}, 30), 15)
@@ -1990,7 +2108,7 @@ def case_unseen_loads():
     # No game loading: no wait.
     a.req("tools/call", {"name": "instances_close", "arguments": {"all": True}}, 20)
     res, sc = fp_result(a, fp_call(a, "instances_launch", launch_args(), 60), 60)
-    check("UNSEEN no game loading: no wait", not res.get("isError") and "waited_s" not in sc, sc)
+    check("UNSEEN no game loading: no wait", not res.get("isError") and nowait(sc), sc)
     a.req("tools/call", {"name": "instances_close", "arguments": {"all": True}}, 20)
     a.close(); srv.stop()
     # Issue #7: a load that never ends: the launch fails at its timeout, nothing is started.
@@ -2018,7 +2136,7 @@ def case_unseen_loads():
     a = Bridge(port, env)
     srv.extra_instances = [hand(True)]
     res, sc = fp_result(a, fp_call(a, "instances_launch", launch_args(), 60), 60)
-    check("UNSEEN kill switch off: the launch does not wait", not res.get("isError") and "waited_s" not in sc, sc)
+    check("UNSEEN kill switch off: the launch does not wait", not res.get("isError") and nowait(sc), sc)
     a.req("tools/call", {"name": "instances_close", "arguments": {"all": True}}, 20)
     a.close(); srv.stop()
     shutil.rmtree(game, ignore_errors=True)

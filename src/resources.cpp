@@ -54,7 +54,7 @@ std::string instructions() {
     // FP7137 (git grep FP7137: agent-facing text A1-A3, see docs/FP7137.md)
     s += "Launches and map loads: starting a game makes the other running games release their GPU resources for 2-10 s, and a "
          "map load ending then crashes that game (engine bug, Facepunch #7137). The bridge makes instances_launch and map_load "
-         "wait for each other (a call that waited reports waited_s / waited_reason; errors map_load_in_progress / "
+         "wait for each other (every result reports waited_s / waited_reason, 0 / null when nothing waited; errors map_load_in_progress / "
          "launch_in_progress: retry later or with a larger timeout_s). instances_launch also waits for a map load the bridge did "
          "not start (console, Lua, a script talking to the game: every game reports `loading` in instances_list), reason "
          "map_load_outside_bridge; map_load lists such games as other_games_loading. It cannot hold back a game started by "
@@ -384,7 +384,7 @@ fields, all plain sentences for you, present only when they apply:
   a hook added by `lua_exec` that fails keeps failing until removed (`hook.Remove`), and floods the user's game. `errors_dropped`
   (`errors_since`, `instances_list`): the 2000 kept errors overflowed, the oldest were dropped. `repeated_errors` (`errors_since`): most of the
   list is one message, use `group_by: "message"`. Only the plugin adds `lua_error_spam` (not a client that talks to the game's port directly).
-- `waited_s` / `waited_reason`: the call waited for another launch or map load (see "Launches and map loads").
+- `waited_s` / `waited_reason` (always on `map_load` and `instances_launch`, 0 / null when nothing waited): the call waited for another launch or map load (see "Launches and map loads"). `load_s`: the part of `duration_s` that was the game's own work.
 A number the game cannot hold is `null`, never a string: JSON has no NaN or infinity, so a non-finite value (NaN, +-infinity,
 a coordinate or a "1e999" that overflows a double) reads `null` where a number is expected (`distance`, `pos`, `eye_ang`,
 `number` of a convar...). Every number of every `outputSchema` accepts `null` for that reason: treat a null number as
@@ -458,8 +458,9 @@ Facepunch garrysmod-issues #7137).
   Claude sessions and sub-agents included). `instances_launch` waits while any game loads a map. `map_load` (any target
   instance) waits while a game is being started and for 15 s after the last start. `instances_launch {map}` loads its
   maps after that delay, 2 at a time.
-- **What you see.** A call that waited carries `waited_s` and `waited_reason` in its result (for `instances_launch {map}`:
-  in each `instances[i]`; for a `map_load` run as a task: in its `statusMessage`) and reports progress while it waits.
+- **What you see.** Every result carries `waited_s` (0 if none) and `waited_reason` (null), next to `duration_s` and `load_s` (the
+  games' own time; for `instances_launch {map}` also in each `instances[i]`; for a `map_load` run as a task: in its `statusMessage` and
+  final result), and progress is reported while it waits.
   If the wait would go beyond the call's `timeout_s`, the call fails and nothing was started or sent: `map_load_in_progress`
   (a launch blocked by a map load) or `launch_in_progress` (a map load blocked by a launch or by the 15 s delay). Retry
   later, or with a larger `timeout_s`.

@@ -153,8 +153,8 @@ json build(const std::string &tool) {
         s["lua_job_cancel"] = obj({{"job_id", S}, {"cancelled", B}}, {"job_id", "cancelled"});
         // --- session
         s["map_list"] = obj({{"maps", STRS}, {"count", N}, {"truncated", B}, {"filter", S}}, {"maps", "count", "truncated"});
-        s["map_load"] = obj({{"map", S}, {"gamemode", ANY}, {"maxplayers", ANY}, {"requested_map", S}, {"duration_s", N},
-                             {"server_generation", N}, {"client_generation", N}, {"lua_mount", Obj}, {"lua_cache_emptied", B}},
+        s["map_load"] = obj({{"map", S}, {"gamemode", ANY}, {"maxplayers", ANY}, {"requested_map", S}, {"duration_s", N}, {"load_s", N},
+                             {"waited_s", N}, {"waited_reason", ANY}, {"server_generation", N}, {"client_generation", N}, {"lua_mount", Obj}, {"lua_cache_emptied", B}},
                             {"requested_map", "duration_s"});
         s["disconnect"] = obj({{"disconnected", B}, {"was_in_game", B}, {"duration_s", N}, {"realms", Obj}},
                               {"disconnected", "was_in_game", "duration_s", "realms"});
