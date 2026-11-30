@@ -55,6 +55,18 @@ Built from agent feedback on token cost: the default answer of a tool is the com
   every client answering), and with `map` each `instances[i]` has `waited_s`, `waited_reason` and `load_s` of its own map load. A map load run as
   an MCP task carries the fields in its final result (`tasks/result`, inline result of `tasks/get`) and its `statusMessage` says the wait
   ("waited 0 s ..." when there was none). Keys of a JSON object are sorted alphabetically, so "at the top" means the top level, not the first key.
+### Fixes
+
+- **A task started for another instance survives the coordinator game ending** (Issue #43, Refs #36, #6). A `lua_job` with
+  `timeout_s` >= 15, a `lua_job_status` with `wait_s` >= 15, `map_load`... aimed at an instance used to be created by the
+  coordinator, which kept the task in its own memory and relayed the call: when that game closed or crashed, `tasks/get` answered
+  "task not found" and the result, delivered once, was lost (why agents fell back to `async: true` and polling). The instance that
+  runs the call now creates and keeps the task; its id is `<instance id>.<hex>` so any later coordinator routes it, and the
+  coordinator only relays `tasks/get`, `tasks/result`, `tasks/cancel`, `tasks/update` and `tasks/list` (the list gathers every
+  instance). During a hand-over a task request answers `coordinator_changing` with `retry_after_s` (the bridge retries it like a
+  tool call); if the owner ended it answers `instance_gone` / `client_crashed` / `instance_hung` with the reason. A task of a game
+  that is gone is no longer "task not found". `tasks/cancel` now reaches the game that runs the call. Task ids are now prefixed
+  with the instance id (bare ids are still accepted). Older modules in a mixed cluster fall back to the previous behaviour.
 
 ## 0.3.8
 

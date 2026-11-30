@@ -44,6 +44,7 @@
 #include "mcp.h"
 #include "platform/platform.h"
 #include "realms.h"
+#include "taskroute.h"
 
 using nlohmann::json;
 using Clock = std::chrono::steady_clock;
@@ -477,8 +478,16 @@ static json ended_error(Tracked &t) {
     return wrap_err("instance_gone", gone_message(t.id, t.pid, ago, false));
 }
 
-// Relay of a tools/call to another instance (coordinator only).
-static json relay(const std::string &instance, const std::string &tool, const json &args) {
+// What sending one request to another instance gave: its answer, or the CallToolResult error that says why there is none.
+struct Sent {
+    int status = 0;
+    std::string body;
+};
+
+// Sends `body_text` (JSON) to `path` of another instance (coordinator only) and waits for the answer, watching the instance
+// meanwhile (see below). Returns null when `sent` holds its answer, else the CallToolResult error that says why there is none.
+// `ends_it`: the request makes that game quit, so its process going away is not a crash.
+static json send_to_instance(const std::string &instance, const std::string &path, const std::string &body_text, bool ends_it, Sent &sent) {
     if (!is_coordinator()) return wrap_err("not_coordinator", "this instance is not the coordinator: call the coordinator (base port)");
     int port = 0;
     std::shared_ptr<Tracked> t;
@@ -521,15 +530,13 @@ static json relay(const std::string &instance, const std::string &tool, const js
         t = it->second.t;
         last_seen = it->second.last_seen;
         // Asked to end: when its process goes, that is not a crash.
-        if (tool == "game_quit" || tool == "game_terminate") t->requested = true;
+        if (ends_it) t->requested = true;
     }
     auto cli = client(port, kRelayReadTimeoutS);
-    json req{{"jsonrpc", "2.0"}, {"id", 1}, {"method", "tools/call"}, {"params", {{"name", tool}, {"arguments", args}}}};
     // Issue #8: the call waits for the instance's answer (up to kRelayReadTimeoutS), but watches the instance meanwhile: when its process ends
     // (the connection may stay open: a crash dialog holds the process, a handle may be inherited) or its heartbeats stop for
     // good, the call is cut and answered at once (client_crashed / instance_hung) instead of at its own timeout.
-    std::string body_text = req.dump();
-    auto fut = std::async(std::launch::async, [&] { return cli->Post("/mcp", body_text, "application/json"); });
+    auto fut = std::async(std::launch::async, [&] { return cli->Post(path, body_text, "application/json"); });
     json cut;  // the answer when the call was cut
     while (fut.wait_for(std::chrono::milliseconds(250)) != std::future_status::ready) {
         std::lock_guard<std::mutex> lk(g_mu);
@@ -580,8 +587,19 @@ static json relay(const std::string &instance, const std::string &tool, const js
         double ago = std::chrono::duration<double>(Clock::now() - last_seen).count();
         return wrap_err("instance_unreachable", gone_message(instance, t->pid, ago, true));
     }
+    sent.status = res->status;
+    sent.body = res->body;
+    return nullptr;
+}
+
+// Relay of a tools/call to another instance (coordinator only).
+static json relay(const std::string &instance, const std::string &tool, const json &args) {
+    json req{{"jsonrpc", "2.0"}, {"id", 1}, {"method", "tools/call"}, {"params", {{"name", tool}, {"arguments", args}}}};
+    Sent sent;
+    json failed = send_to_instance(instance, "/mcp", req.dump(), tool == "game_quit" || tool == "game_terminate", sent);
+    if (!failed.is_null()) return failed;
     try {
-        json r = json::parse(res->body);
+        json r = json::parse(sent.body);
         if (r.contains("result")) {
             json out = r["result"];
             if (out.contains("structuredContent") && out["structuredContent"].is_object()) out["structuredContent"]["relayed_by"] = agent::config().instance_id;
@@ -591,6 +609,63 @@ static json relay(const std::string &instance, const std::string &tool, const js
     } catch (const std::exception &e) {
         return wrap_err("relay_error", std::string("invalid response: ") + e.what());
     }
+}
+
+// Issue #43: a task lives in the game that runs the call. The coordinator reaches it through the internal route "task"
+// (taskroute::local on the owner) and keeps no task of its own for a relayed call, so a coordinator that ends takes no task along.
+// `req` is what taskroute::Remote documents. A failure is reported as {"__unavailable": CallToolResult} for a creation,
+// {"__call_error": CallToolResult} for the other operations.
+static json task_remote_one(const std::string &owner, const json &req) {
+    const bool create = req.value("op", "") == "create";
+    const char *fail_key = create ? "__unavailable" : "__call_error";
+    Sent sent;
+    json failed = send_to_instance(owner, "/internal/task", req.dump(), false, sent);
+    if (!failed.is_null()) return json{{fail_key, failed}};
+    if (sent.status != 200)
+        return json{{fail_key, wrap_err("relay_error", "instance " + owner + " does not serve task requests (HTTP " + std::to_string(sent.status) +
+                                                           "): an older gmod-mcp module?")}};
+    try {
+        json r = json::parse(sent.body);
+        if (r.is_object()) return r;
+    } catch (...) {
+    }
+    return json{{fail_key, wrap_err("relay_error", "invalid task answer from instance " + owner)}};
+}
+
+// tasks/list: the lists of every other instance, in parallel (a frozen one must not hold the others up for long).
+static json task_remote_lists() {
+    if (!is_coordinator()) return json::object();
+    std::vector<std::pair<std::string, int>> peers;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        for (const auto &kv : g_members) peers.emplace_back(kv.first, kv.second.info.value("port", 0));
+    }
+    const std::string body = json{{"op", "list"}, {"era", "legacy"}}.dump();
+    std::vector<std::future<json>> futs;
+    for (const auto &p : peers)
+        futs.push_back(std::async(std::launch::async, [p, &body] {
+            auto cli = client(p.second, 3);
+            cli->set_connection_timeout(1, 0);
+            auto r = cli->Post("/internal/task", body, "application/json");
+            if (!r || r->status != 200) return json();
+            try {
+                json j = json::parse(r->body);
+                if (j.is_object() && j.contains("tasks")) return json{{"owner", p.first}, {"result", j}};
+            } catch (...) {
+            }
+            return json();
+        }));
+    json lists = json::array();
+    for (auto &f : futs) {
+        json e = f.get();
+        if (e.is_object()) lists.push_back(e);
+    }
+    return json{{"lists", lists}};
+}
+
+static json task_remote(const std::string &owner, const json &req) {
+    if (owner == "*") return task_remote_lists();
+    return task_remote_one(owner, req);
 }
 
 // Member side: one heartbeat; returns true when the coordinator answered.
@@ -800,6 +875,8 @@ void start() {
     httpsrv::add_internal_route("reregister", on_reregister);
     httpsrv::add_internal_route("leaving", on_leaving);
     mcp::set_relay(relay);
+    httpsrv::add_internal_route("task", [](const json &in) { return taskroute::local(in); });  // Issue #43: the coordinator relays task requests here
+    taskroute::set_remote(task_remote);
     mcp::set_peers([] {
         std::vector<std::string> ids;
         if (!is_coordinator()) return ids;

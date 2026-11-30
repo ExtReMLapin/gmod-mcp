@@ -19,6 +19,8 @@ Cases (default: a f):
          order before the map, convars to restore listed for the module, bad options refused before anything starts
   handover Issue #6: the coordinator role moves to another game: calls wait for it and retry coordinator_changing, but
          never wait when no other instance is known to live (fake server)
+  task_handover Issue #43: tasks/get, cancel... are retried while the coordinator role moves (fake server); never a bare "task not found"
+  tasks_coordinator_live Issue #43 (live, not in the default list): a task of another instance survives the coordinator game closing
   launch_mount_first Issue #6: instances_launch checks (and re-applies) the lua_mount before any map loads, no map for a client
          without it, coordinator_changing waited out (fake server, stand-in game)
   close_coordinator Issue #6: instances_close of the coordinator says the role moved and to whom; instances_list warns beforehand
@@ -329,6 +331,14 @@ class Fake(http.server.BaseHTTPRequestHandler):
                     except OSError:
                         with srv.lock: srv.disconnects.append(time.time())
                         return
+        if method and method.startswith("tasks/") and srv.tasks_answer:  # Issue #43: the coordinator relays task requests to their owner
+            with srv.lock: srv.task_calls.append((method, params))
+            if srv.task_changing > 0:
+                srv.task_changing -= 1
+                sc = {"code": "coordinator_changing", "message": "the coordinator role just moved", "details": {"retry_after_s": 0.3}}
+                return self.reply_json({"jsonrpc": "2.0", "id": rid, "error": {"code": -32603, "message": "coordinator_changing: the coordinator role just moved",
+                                                                              "data": {"error": sc, "task_id": params.get("taskId")}}})
+            return self.reply_json(res(srv.tasks_answer(method, params)))
         if method in ("tasks/get", "tasks/result"):  # Issue #41: the map_load tasks of the FP7137 scenarios (srv.map_hold)
             with srv.lock: t = srv.tasks.get(params.get("taskId"))
             if t is None: return self.reply_json({"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": "Task not found"}})
@@ -463,6 +473,7 @@ class FakeServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
         self.pid_file, self.lua_mount_answer, self.lua_mount_calls = None, None, []
         self.changing, self.terminate_hook, self.instances_answer = 0, None, None  # Issue #6
         self.map_load_hook = None
+        self.tasks_answer, self.task_changing, self.task_calls = None, 0, []  # Issue #43: tasks/* answers, how many answer coordinator_changing, the requests seen
         self.err_meta, self.errors_answer, self.errors_calls = None, None, []  # Issue #15: _meta of the answers, errors_since's answer, its calls
         self.status_answer = None  # chaos tests: what `status` says ({map, loading}), a function of the arguments
         self.exec_answer, self.exec_calls, self.order = None, [], []  # Issue #10: console_exec answers and the order of console_exec / map_load calls
@@ -3093,6 +3104,128 @@ def case_handover():
     b.close()
 
 
+def case_task_handover():
+    """Issue #43: a task lives in the game that runs the call, and the coordinator relays task requests to it. While the coordinator
+    role moves, a tasks/get (or result, cancel...) is retried like a tool call: the bridge answers once the new coordinator relays
+    it, instead of handing the client coordinator_changing (or, worse, "task not found"). Nothing is waited for when no other game
+    is known to live. The map_load slot poll (FP7137) does not give up on coordinator_changing either."""
+    print("== TASK_HANDOVER: task requests survive the coordinator role moving", flush=True)
+    cluster = live_cluster(os.getpid())
+    env0 = isolated_config(with_token=True)
+    env0["GMOD_MCP_HANDOVER_WAIT_S"] = "4"
+    tid = "client-2.0123456789abcdef0123456789abcdef"
+    answer = lambda method, params: {"taskId": params.get("taskId"), "status": "working", "pollInterval": 1000}
+    # 1. Several games known: coordinator_changing answered twice, the third try gives the task.
+    port = free_port()
+    srv = FakeServer(port, version=bridge_version()); srv.instances_answer = cluster; srv.tasks_answer = answer
+    b = Bridge(port, env0)
+    b.req("tools/call", {"name": "instances_list", "arguments": {}})
+    r = b.req("tasks/get", {"taskId": tid})
+    check("TASK_HANDOVER tasks/get is answered while the coordinator is stable", r and r.get("result", {}).get("taskId") == tid, r)
+    srv.task_changing = 2
+    t0 = time.time()
+    r = b.req("tasks/get", {"taskId": tid}, 25)
+    with srv.lock: n = len([c for c in srv.task_calls if c[0] == "tasks/get"])
+    check("TASK_HANDOVER coordinator_changing on tasks/get is retried, the client gets the task",
+          r and r.get("result", {}).get("status") == "working" and srv.task_changing == 0 and n == 4, (time.time() - t0, n, r))
+    srv.task_changing = 1
+    r = b.req("tasks/cancel", {"taskId": tid}, 25)
+    check("TASK_HANDOVER tasks/cancel is retried too", r and r.get("result", {}).get("taskId") == tid and srv.task_changing == 0, r)
+    # 2. It never recovers: the client gets the retryable error (JSON-RPC), with the relay's code in data, after the wait.
+    srv.task_changing = 10 ** 6
+    t0 = time.time()
+    r = b.req("tasks/get", {"taskId": tid}, 25)
+    e = (r or {}).get("error", {})
+    check("TASK_HANDOVER still changing after the wait: a JSON-RPC error that carries coordinator_changing, not 'task not found'",
+          e and e.get("data", {}).get("error", {}).get("code") == "coordinator_changing" and "not found" not in e.get("message", "") and 3 < time.time() - t0 < 12, (time.time() - t0, r))
+    # 3. The coordinator ends while the task is polled and another takes the port 2 s later: the poll waits for it.
+    srv.stop()
+    new = {}
+    def later():
+        time.sleep(2.0)
+        s2 = FakeServer(port, version=bridge_version()); s2.tasks_answer = answer; new["srv"] = s2
+    threading.Thread(target=later, daemon=True).start()
+    t0 = time.time()
+    r = b.req("tasks/get", {"taskId": tid}, 25)
+    check("TASK_HANDOVER the base port is empty for 2 s: tasks/get waits for the new coordinator and succeeds",
+          r and r.get("result", {}).get("taskId") == tid and 1.5 < time.time() - t0 < 6, (time.time() - t0, r))
+    if "srv" in new: new["srv"].stop()
+    b.close()
+    # 4. Nothing else known to live: no waiting added, the error is the plain one.
+    port = free_port()
+    srv = FakeServer(port, version=bridge_version()); srv.tasks_answer = answer
+    b = Bridge(port, env0)
+    r = b.req("tasks/get", {"taskId": tid})
+    check("TASK_HANDOVER a call is answered while the only game runs", r and r.get("result", {}).get("taskId") == tid, r)
+    srv.stop()
+    t0 = time.time()
+    r = b.req("tasks/get", {"taskId": tid}, 20)
+    check("TASK_HANDOVER the only game closed: tasks/get fails at once, no hand-over wait", r and "error" in r and time.time() - t0 < 2.5, (time.time() - t0, r))
+    b.close()
+
+
+def case_tasks_coordinator_live():
+    """Issue #43, live (NOT in DEFAULT: two real game clients, Windows, Steam running, nothing else using the base port 27080).
+    A task started for a client instance lives in that client: closing the coordinator game while it runs leaves the task alive.
+
+    Steps (by hand, from an MCP session, or run this case):
+      1. instances_launch {count: 2, owner: "task43", map: "gm_construct"}  -> instances A (the coordinator, the first one) and B.
+      2. lua_job {instance: B, realm: "server", timeout_s: 120, code: "job:sleep(60) return 'done'"} as a task (an MCP client that
+         supports tasks, or send tools/call with params.task = {} to the bridge): the answer carries a task id "<B>.<hex>".
+      3. instances_close {instance: A}  (A is the coordinator): the role moves to B within about 3 s.
+      4. tasks/get {taskId} on the same id: status "working" (before the fix: -32602 "task not found"). During the 3 s a
+         coordinator_changing error may come back, never "task not found".
+      5. When the job ends, tasks/result (or tasks/get with the 2026-07-28 extension) delivers {values: ["done"]}.
+      6. Second run, with a lua_job of 60 s on B and B closed (instances_close {instance: B}) while A is the coordinator: tasks/get
+         answers instance_gone / client_crashed with the reason (never "task not found").
+      7. instances_close {owner: "task43"}.
+    Expected: steps 4 and 5 succeed, step 6 names why the task ended."""
+    print("== TASKS_COORDINATOR LIVE: a task survives the coordinator game closing", flush=True)
+    b = Bridge(27080)
+
+    def rpc(method, params, timeout=300):
+        return b.req(method, params, timeout)
+
+    def call(tool, args, timeout=300, task=False):
+        p = {"name": tool, "arguments": args}
+        if task: p["task"] = {}
+        r = rpc("tools/call", p, timeout)
+        return r or {}
+
+    def sc_of(r):
+        return r.get("result", {}).get("structuredContent", {})
+    r = call("instances_launch", {"count": 2, "owner": "task43", "map": "gm_construct", "sound": False})
+    ins = sc_of(r).get("instances") or []
+    check("TASKS_COORDINATOR_LIVE two clients launched", len(ins) == 2, r)
+    if len(ins) != 2:
+        b.close(); return
+    A, B = ins[0]["instance"], ins[1]["instance"]
+    r = call("lua_job", {"instance": B, "realm": "server", "timeout_s": 120, "code": "job:sleep(60) return 'done'"}, task=True)
+    tid = r.get("result", {}).get("task", {}).get("taskId", "")
+    check("TASKS_COORDINATOR_LIVE the task id names the instance that runs it", tid.startswith(B + "."), r)
+    call("instances_close", {"instance": A}, 60)
+    status, t0 = "", time.time()
+    while time.time() - t0 < 30 and status != "working":
+        g = rpc("tasks/get", {"taskId": tid}, 30)
+        status = (g or {}).get("result", {}).get("status", "")
+        err = (g or {}).get("error", {})
+        check("TASKS_COORDINATOR_LIVE no 'task not found' while the coordinator moves", "not found" not in err.get("message", ""), g)
+        if not status: time.sleep(0.5)
+    check("TASKS_COORDINATOR_LIVE the task is still working after the coordinator game closed", status == "working", status)
+    r = rpc("tasks/result", {"taskId": tid}, 120)
+    check("TASKS_COORDINATOR_LIVE the result comes back from the owner", "done" in json.dumps(r), r)
+    r = call("lua_job", {"instance": B, "realm": "server", "timeout_s": 120, "code": "job:sleep(60) return 'x'"}, task=True)
+    tid2 = r.get("result", {}).get("task", {}).get("taskId", "")
+    call("instances_close", {"instance": B}, 60)
+    time.sleep(2)
+    g = rpc("tasks/get", {"taskId": tid2}, 30)
+    msg = json.dumps(g)
+    check("TASKS_COORDINATOR_LIVE the owner closed: the task says why (instance_gone / client_crashed), not 'task not found'",
+          ("instance_gone" in msg or "client_crashed" in msg) and "not found" not in msg, g)
+    call("instances_close", {"owner": "task43"}, 60)
+    b.close()
+
+
 def case_launch_mount_first():
     """Issue #6: instances_launch never leaves a client without the requested lua_mount. The mount is checked (and
     re-applied when it is missing) BEFORE any map loads; a client that still has none gets no map and a clear error;
@@ -4064,8 +4197,8 @@ def case_chaos_close():
         import shutil; shutil.rmtree(work, ignore_errors=True)
 
 
-CASES = {"a": case_a, "f": case_f, "m": case_m, "multi": case_multi, "session": case_session, "launch": case_launch, "orphans": case_orphans, "lua_mount": case_lua_mount, "win64_layout": case_win64_layout, "lua_mount_verify": case_lua_mount_verify, "launch_options": case_launch_options, "crash": case_crash, "lowmem": case_lowmem, "fp7137": case_fp7137, "orphan": case_orphan, "fuzz": case_fuzz, "fslow": lambda: case_f(slow=True), "b": case_b, "c": case_c, "retex": case_retex, "lua_mount_live": case_lua_mount_live, "edge_live": case_edge_live, "lua_mount_ecosystem": case_lua_mount_ecosystem, "edge": case_edge, "version": case_version, "errwarn": case_errwarn, "version_live": case_version_live, "observe": case_observe, "feedback": case_feedback, "codemode_tasks": case_codemode_tasks, "convar_crash": case_convar_crash, "fixes_live": case_fixes_live, "portconflict": case_portconflict, "unseen": case_unseen_loads, "handover": case_handover, "launch_mount_first": case_launch_mount_first, "close_coordinator": case_close_coordinator, "chaos_health": case_chaos_health, "chaos_launch": case_chaos_launch, "chaos_owner": case_chaos_owner, "chaos_final": case_chaos_final, "chaos_nogame": case_chaos_nogame, "return_focus": case_return_focus, "private_desktop": case_private_desktop, "module_check": case_module_check, "chaos_memory": case_chaos_memory, "chaos_relay": case_chaos_relay, "chaos_maps": case_chaos_maps, "chaos_job": case_chaos_job, "chaos_close": case_chaos_close, "early_lua": case_early_lua}
-DEFAULT = ["a", "f", "m", "multi", "session", "orphans", "lua_mount", "win64_layout", "lua_mount_verify", "launch_options", "crash", "lowmem", "fp7137", "orphan", "edge", "version", "errwarn", "feedback", "codemode_tasks", "portconflict", "unseen", "handover", "launch_mount_first", "close_coordinator", "chaos_health", "chaos_launch", "chaos_owner", "chaos_final", "chaos_nogame", "return_focus", "private_desktop", "module_check", "chaos_memory", "chaos_relay", "chaos_maps", "chaos_job", "chaos_close", "early_lua", "fuzz"]
+CASES = {"a": case_a, "f": case_f, "m": case_m, "multi": case_multi, "session": case_session, "launch": case_launch, "orphans": case_orphans, "lua_mount": case_lua_mount, "win64_layout": case_win64_layout, "lua_mount_verify": case_lua_mount_verify, "launch_options": case_launch_options, "crash": case_crash, "lowmem": case_lowmem, "fp7137": case_fp7137, "orphan": case_orphan, "fuzz": case_fuzz, "fslow": lambda: case_f(slow=True), "b": case_b, "c": case_c, "retex": case_retex, "lua_mount_live": case_lua_mount_live, "edge_live": case_edge_live, "lua_mount_ecosystem": case_lua_mount_ecosystem, "edge": case_edge, "version": case_version, "errwarn": case_errwarn, "version_live": case_version_live, "observe": case_observe, "feedback": case_feedback, "codemode_tasks": case_codemode_tasks, "convar_crash": case_convar_crash, "fixes_live": case_fixes_live, "portconflict": case_portconflict, "unseen": case_unseen_loads, "handover": case_handover, "task_handover": case_task_handover, "tasks_coordinator_live": case_tasks_coordinator_live, "launch_mount_first": case_launch_mount_first, "close_coordinator": case_close_coordinator, "chaos_health": case_chaos_health, "chaos_launch": case_chaos_launch, "chaos_owner": case_chaos_owner, "chaos_final": case_chaos_final, "chaos_nogame": case_chaos_nogame, "return_focus": case_return_focus, "private_desktop": case_private_desktop, "module_check": case_module_check, "chaos_memory": case_chaos_memory, "chaos_relay": case_chaos_relay, "chaos_maps": case_chaos_maps, "chaos_job": case_chaos_job, "chaos_close": case_chaos_close, "early_lua": case_early_lua}
+DEFAULT = ["a", "f", "m", "multi", "session", "orphans", "lua_mount", "win64_layout", "lua_mount_verify", "launch_options", "crash", "lowmem", "fp7137", "orphan", "edge", "version", "errwarn", "feedback", "codemode_tasks", "portconflict", "unseen", "handover", "task_handover", "launch_mount_first", "close_coordinator", "chaos_health", "chaos_launch", "chaos_owner", "chaos_final", "chaos_nogame", "return_focus", "private_desktop", "module_check", "chaos_memory", "chaos_relay", "chaos_maps", "chaos_job", "chaos_close", "early_lua", "fuzz"]
 args = sys.argv[2:]
 if args[:1] == ["--serial"] or len(args) == 1:
     # One case at a time in this process (also what each parallel worker runs).
