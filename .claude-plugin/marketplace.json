@@ -10,11 +10,11 @@
       "name": "gmod-mcp",
       "source": {
         "source": "archive",
-        "sha256": "d66bb8e1574aac62263dfdd4ed1f0192221542f740c377a9e9186a81a48259c8",
-        "url": "https://github.com/ExtReMLapin/gmod-mcp/releases/download/v0.3.9/gmod-mcp-plugin.zip"
+        "sha256": "faa304969b360084112727fd0cf83e388fc62a8fbe1060607699e2a2d9afc53b",
+        "url": "https://github.com/ExtReMLapin/gmod-mcp/releases/download/v0.3.10/gmod-mcp-plugin.zip"
       },
       "description": "gmod-mcp for Claude Code: the MCP server for Garry's Mod (a bridge that stays connected while the game is closed, test clients on demand), the module for the game, and the skill that installs, starts and updates it.",
-      "version": "0.3.9"
+      "version": "0.3.10"
     }
   ]
 }
