@@ -4881,8 +4881,14 @@ int main(int argc, char **argv) {
             CHECK(be.value("isError", false) && be["structuredContent"]["error"]["code"] == "invalid_params");
             json bd = mcp::call_tool("tests_run", json{{"path", "t.lua"}, {"detail", "everything"}});
             CHECK(bd.value("isError", false) && bd["structuredContent"]["error"]["code"] == "invalid_params");
+            // No realm exists here (no game): the answer comes at once, not after the default wait of budget x 25 s per realm
+            // (that wait made this test take more than 8 minutes, and look hung, 2026-12-11).
+            auto t_okd = std::chrono::steady_clock::now();
             json okd = mcp::call_tool("tests_run", json{{"path", "t.lua"}, {"realm", "both"}, {"detail", "all"}});
-            CHECK(!okd["structuredContent"]["error"]["code"].is_null() && okd["structuredContent"]["error"]["code"] != "invalid_params");
+            double okd_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_okd).count();
+            if (okd_s >= 2.0) std::printf("  tests_run without a realm took %.1f s\n", okd_s);
+            CHECK(okd_s < 2.0);
+            CHECK(okd["structuredContent"]["error"]["code"] == "realm_unavailable");
         }
         // The same through the tool: not_found, with the hint (no game involved).
         json nf = mcp::call_tool("tests_run", json{{"path", "nope/missing.lua"}});

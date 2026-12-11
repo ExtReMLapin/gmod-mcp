@@ -823,6 +823,9 @@ json call_runtime(int realm, const std::string &tool, const json &args) {
 }
 
 json rt(int realm, const std::string &tool, const json &args, double timeout_s) {
+    // A realm with no Lua state (no map loaded, srcds client realm, or no game frame yet) answers at once: queueing the call
+    // would wait the whole timeout for a main thread that has nothing to run it in (tests_run waited budget x 25 s per realm).
+    if (!realm_present(realm)) return realm_unavailable_err(realm);
     json r = jobs::run_on_main([=] { return call_runtime(realm, tool, args); }, timeout_s);
     if (jobs::is_timeout(r))
         return err("main_thread_timeout",
