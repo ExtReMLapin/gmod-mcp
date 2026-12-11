@@ -2013,10 +2013,15 @@ json launch_srcds(const json &args, const json &token) {
 #else
     const auto t_call = std::chrono::steady_clock::now();
     // Options of clients only: refused rather than ignored (the caller would believe they apply).
-    for (const char *k : {"preset", "sound", "desktop", "fps_max", "fps_max_nofocus", "commands", "early_lua", "game_dir", "ignore_unhealthy", "ignore_low_memory", "allow_shadow"})
+    for (const char *k : {"preset", "sound", "desktop", "fps_max", "fps_max_nofocus", "commands", "early_lua", "game_dir", "ignore_unhealthy", "ignore_low_memory"})
         if (args.contains(k)) return tool_error("invalid_params", std::string(k) + ": applies to kind \"client\" only, a dedicated server has no window, sound, frame cap or early Lua here");
-    if (args.contains("lua_mount"))
-        return tool_error("unsupported", "lua_mount: not supported on a dedicated server (srcds) yet: use a client (instances_launch {lua_mount}), or put the addon in the server's garrysmod/addons");
+    if (args.contains("allow_shadow") && !args.contains("lua_mount"))
+        return tool_error("invalid_params", "allow_shadow: only with lua_mount");
+    std::string mount_root;  // Issue #47: the Lua mount on a server (checked below, once the server folder is known)
+    if (args.contains("lua_mount") && args["lua_mount"].is_string() && !args["lua_mount"].get<std::string>().empty()) {
+        std::string oerr;
+        if (!lua_mount::normalize_root(args["lua_mount"].get<std::string>(), mount_root, oerr)) return tool_error("invalid_params", "lua_mount: " + oerr);
+    }
     const int count = args.value("count", 1);
     const std::string map = args.value("map", "gm_construct"), owner = args.value("owner", "");
     const bool keep = args.value("keep", false);
@@ -2093,6 +2098,10 @@ json launch_srcds(const json &args, const json &token) {
         return tool_error("port_conflict", "instances_launch refused: " + port_conflict_text() + " Nothing was started: a server launched now would register with whatever answers on that port, "
                                                           "and this bridge could not see it.");
     }
+    if (!mount_root.empty()) {
+        std::string code, inside = lua_mount::refuse_mount(mount_root, root + "/garrysmod", args.value("allow_shadow", false), &code);
+        if (!inside.empty()) return tool_error(code, "lua_mount: " + inside);
+    }
     std::vector<int> ports = srcds::pick_ports(count, srcds::kFirstGamePort, port_free);
     if ((int)ports.size() != count) return tool_error("launch_failed", "no " + std::to_string(count) + " free game ports on 127.0.0.1 from " + std::to_string(srcds::kFirstGamePort) + ". Nothing was started.");
     srcds::Options so;
@@ -2118,10 +2127,12 @@ json launch_srcds(const json &args, const json &token) {
         std::wstring wcmd = utf8_to_wide("\"" + exe + "\" " + srcds::command_line(so)), wdir = utf8_to_wide(root);
         STARTUPINFOW si{};
         si.cb = sizeof si;
+        si.dwFlags = STARTF_USESHOWWINDOW;
+        si.wShowWindow = SW_HIDE;  // -console gives it a console: hidden, it needs no window on the user's desktop
         PROCESS_INFORMATION pi{};
         HANDLE job = keep ? nullptr : client_job();  // ends with the bridge unless keep: true
-        // Below normal priority (the machine is shared), no window (a hidden console: the server has no GUI of its own).
-        DWORD flags = BELOW_NORMAL_PRIORITY_CLASS | CREATE_NO_WINDOW | (job ? CREATE_SUSPENDED : 0);
+        // Below normal priority (the machine is shared).
+        DWORD flags = BELOW_NORMAL_PRIORITY_CLASS | (job ? CREATE_SUSPENDED : 0);
         if (!CreateProcessW(nullptr, wcmd.data(), nullptr, nullptr, FALSE, flags, nullptr, wdir.c_str(), &si, &pi)) {
             DWORD cpe = GetLastError();
             abort_started();
@@ -2216,7 +2227,8 @@ json launch_srcds(const json &args, const json &token) {
         }
         json terr{{"code", "timeout"},
                   {"message", std::to_string(ready.size()) + " of " + std::to_string(count) + " servers ready on " + map + " within " + std::to_string((int)std::min(timeout, elapsed() + 0.5)) +
-                                  " s (still loading the map, or gmod-mcp did not load in them: see garrysmod/console.log, and that garrysmod/lua/autorun/server/mcpagent_boot.lua and "
+                                  " s (still loading the map, or gmod-mcp did not load in them: see garrysmod/data/mcpagent/last_crash.txt (a server killed while gmod-mcp was loading makes the next one skip it once: relaunch), "
+                                  "launch_args [\"-condebug\"] writes garrysmod/console.log (one file for every server of the folder), and check that garrysmod/lua/autorun/server/mcpagent_boot.lua and "
                                   "lua/bin/" + module_file_name() + " are installed). They keep running: close them with instances_close {pids}." +
                                   (g_conflict ? " port_conflict: " + port_conflict_text() : "")}};
         return tool_text(json{{"error", terr}, {"silent_pids", silent}, {"loading", loading}, {"answered", answered}}, true);
@@ -2235,6 +2247,30 @@ json launch_srcds(const json &args, const json &token) {
             if (!cmd.empty()) cache_put("steamcmd", cmd);
         }
     }
+    // Lua mount (Issue #47): the module is loaded by the server's own autorun during the first map load, so the first map ran the installed Lua.
+    // Mount the folder, load the map again (servers are outside the FP7137 lock), and check what the engine reports, like for a client.
+    std::vector<json> mount_res(started.size());
+    if (!mount_root.empty()) {
+        progress(token, count, count, "mounting " + mount_root + " and reloading the map");
+        std::vector<std::thread> th;
+        for (size_t i = 0; i < started.size(); ++i)
+            th.emplace_back([&, i] {
+                json ap = game_call("lua_mount", json{{"instance", started[i].id}, {"path", mount_root}}, 30);
+                json v = lua_mount_verdict(mount_root, ap);
+                if (!ap.contains("error")) {
+                    json ml = game_call("map_load", json{{"instance", started[i].id}, {"map", map}, {"timeout_s", 120}}, 150);
+                    if (ml.contains("error")) {
+                        v["map_reloaded"] = false;
+                        v["map_reload_error"] = ml["error"];
+                    } else {
+                        v = lua_mount_verdict(mount_root, game_call("lua_mount", json{{"instance", started[i].id}}, 20));
+                        v["map_reloaded"] = true;
+                    }
+                }
+                mount_res[i] = v;
+            });
+        for (auto &t : th) t.join();
+    }
     // Bots: the module's own bots_add on each server (a console `bot` before the map would do nothing).
     std::vector<json> bot_res(started.size());
     if (bots > 0) {
@@ -2250,6 +2286,10 @@ json launch_srcds(const json &args, const json &token) {
         const json &in = ready[started[i].pid];
         json e{{"instance", started[i].id}, {"pid", started[i].pid}, {"port", in.value("port", 0)}, {"game_port", ports[i]}, {"map", map}, {"load_s", std::round(ready_at[started[i].pid] * 10) / 10}};
         if (!owner.empty()) e["owner"] = owner;
+        if (!mount_root.empty()) {
+            e["lua_mount"] = mount_res[i];
+            if (!mount_res[i].value("active", false) || mount_res[i].value("map_reloaded", false) == false) all_ok = false;
+        }
         if (bots > 0) {
             bool ok = !bot_res[i].contains("error");
             all_ok = all_ok && ok;
@@ -2263,6 +2303,7 @@ json launch_srcds(const json &args, const json &token) {
              {"note", "dedicated test servers on loopback (-ip 127.0.0.1, +sv_lan 1): never public. Pass `instance` to target one; instances_close when done."},
              {"next", "Pass `instance` to target one, or instance_select to make one the default; instances_close when done."}};
     if (!extra_args.empty()) res["launch_args"] = extra_args;
+    if (!mount_root.empty()) res["lua_mount"] = mount_root;
     res["duration_s"] = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_call).count();
     res["load_s"] = ready_s;
     if (module_chk.verdict.state != modcheck::State::Unknown) {
@@ -2310,6 +2351,8 @@ json launch_srcds(const json &args, const json &token) {
         std::string why;
         for (const auto &e : results)
             if (e.contains("bots_error")) why += (why.empty() ? "" : "; ") + e.value("instance", std::string("a server")) + ": bots_add failed";
+            else if (e.contains("lua_mount") && (!e["lua_mount"].value("active", false) || !e["lua_mount"].value("map_reloaded", false)))
+                why += (why.empty() ? "" : "; ") + e.value("instance", std::string("a server")) + ": lua_mount not active (" + e["lua_mount"].value("error", std::string("the map was not reloaded")) + ")";
         res["error"] = json{{"code", "launch_incomplete"}, {"message", "the servers were started (see instances), but not everything you asked for worked: " + why}};
     }
     json out_res = tool_text(res, !all_ok);

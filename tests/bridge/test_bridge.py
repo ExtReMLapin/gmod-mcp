@@ -4299,7 +4299,8 @@ def case_srcds_launch():
             check("SRCDS_LAUNCH command line has %s" % tok.strip(), tok in line + " ", line)
         check("SRCDS_LAUNCH ... and ends with +map gm_construct, a game port chosen", line.endswith(" +map gm_construct") and ports_of(lines)[0] and ports_of(lines)[0] >= 27015, line)
         check("SRCDS_LAUNCH ... none of the client options (-multirun, -dxlevel, -windowed, fps caps, -condebug), no bench, this bridge's -mcpport passed on",
-              not any(t in line for t in ("-multirun", "-dxlevel", "-windowed", "fps_max", "-condebug", "-mcp_bench", "-console")) and "-mcpport %d" % port in line, line)
+              not any(t in line for t in ("-multirun", "-dxlevel", "-windowed", "fps_max", "-condebug", "-mcp_bench")) and "-mcpport %d" % port in line, line)
+        check("SRCDS_LAUNCH ... -console is passed (without it srcds_win64 waits on its own dialog)", " -console -mcp " in line, line)
         prio = open(prio_file).read().strip() if os.path.exists(prio_file) else ""
         check("SRCDS_LAUNCH the server runs below normal priority (class 0x4000)", prio == "16384", prio)
         sc2, err2, res2 = call("instances_list", {})
@@ -4328,10 +4329,31 @@ def case_srcds_launch():
         bad = [({"maxplayers": 2, "bots": 5}, "do not fit"), ({"launch_args": ["+maxplayers", "9"]}, "maxplayers option"), ({"launch_args": ["-ip", "0.0.0.0"]}, "loopback"),
                ({"launch_args": ["-port", "27015"]}, "game ports"), ({"launch_args": ["-mcp_bench"]}, "-mcp_bench"), ({"fps_max": 60}, "fps_max"),
                ({"preset": "normal"}, "preset"), ({"early_lua": "print(1)"}, "early_lua"), ({"commands": ["echo hi"]}, "commands"),
-               ({"lua_mount": os.path.join(work, "addon")}, "lua_mount")]
+               ({"allow_shadow": True}, "allow_shadow"), ({"lua_mount": os.path.join(work, "gone")}, "lua_mount"),
+               ({"lua_mount": os.path.join(srvdir, "garrysmod")}, "lua_mount")]
         for extra, word in bad:
             sc, err, lines = launch(extra)
-            check("SRCDS_LAUNCH refused before anything starts: %s" % json.dumps(extra)[:60], err and word in json.dumps(sc) and not lines and sc.get("error", {}).get("code") in ("invalid_params", "unsupported"), sc)
+            check("SRCDS_LAUNCH refused before anything starts: %s" % json.dumps(extra)[:60], err and word in json.dumps(sc) and not lines, sc)
+        # 3b. lua_mount on a server (Issue #47): mounted, the map loaded again, the engine's answer checked.
+        addon = os.path.join(work, "addon"); os.makedirs(os.path.join(addon, "lua"))
+        mounted = {}
+        def mount_answer(a):
+            if "path" in a: mounted["p"] = a["path"]
+            return {"lua_mount": mounted.get("p"), "base_lua_mounted": True, "engine_serves_folder": True}
+        srv.lua_mount_answer = mount_answer
+        srv.order.clear(); srv.lua_mount_calls.clear(); srv.map_hold = {"*": 0.2}  # records the map_load calls
+        sc, err, lines = launch(lua_mount=addon)
+        inst = (sc.get("instances") or [{}])[0]
+        lm = inst.get("lua_mount", {})
+        check("SRCDS_LAUNCH lua_mount: the server got the folder, then the map again, and the answer says active", not err and lm.get("active") is True and lm.get("map_reloaded") is True
+              and any("path" in c and c.get("instance") == inst.get("instance") for c in srv.lua_mount_calls) and ("map_load", "gm_construct") in srv.order and "-mcp_lua_mount" not in (lines[0] if lines else ""), (sc, srv.lua_mount_calls, srv.order))
+        check("SRCDS_LAUNCH ... the result repeats the folder", sc.get("lua_mount", "").replace("\\", "/").lower() == addon.replace("\\", "/").lower(), sc)
+        mounted["p"] = None
+        srv.lua_mount_answer = lambda a: {"lua_mount": None, "base_lua_mounted": True}  # the engine does not keep it
+        sc, err, lines = launch(lua_mount=addon)
+        check("SRCDS_LAUNCH lua_mount not active in the engine: launch_incomplete naming the server, servers kept running", err and sc.get("error", {}).get("code") == "launch_incomplete" and "lua_mount" in json.dumps(sc.get("error")) and sc.get("instances"), sc)
+        srv.lua_mount_answer = None; srv.map_hold = None
+        close_owner()
         sc, err, lines = launch(kind="client", bench=True)
         check("SRCDS_LAUNCH a server option on a client launch is refused too (bench, server_dir, bots, cheats)", err and "srcds" in json.dumps(sc) and not lines, sc)
 

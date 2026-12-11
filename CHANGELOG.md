@@ -11,7 +11,9 @@
   `bots` (the server's own `bots_add`), `owner`, `cheats` (default true), `bench` (`-mcp_bench`), `launch_args`, `keep`, `timeout_s`. Fixed:
   `-ip 127.0.0.1` (loopback only), `+sv_lan 1`, a free game port each, `+sv_hibernate_think 1`, `-nocrashdialog`, below normal priority, no
   window, never the user's archived config. The answer has the instance ids, pids, MCP and game ports, `load_s` per server. Servers show in
-  `instances_list` (`mode: srcds`) and close with `instances_close {pids|owner}`. `lua_mount` stays refused on a server (see the guide).
+  `instances_list` (`mode: srcds`) and close with `instances_close {pids|owner}`. `lua_mount` works on a server too (the module takes the
+  file system object `lua_shared` itself uses: a server has no `filesystem_stdio.dll`, so the old lookup found nothing; the slot layout is
+  checked as for a client): the launch mounts the folder, loads the map again and checks it.
 - **Server version check** (Refs #47): a SteamCMD server does not update itself while the game does. The launch compares
   `garrysmod/steam.inf` (`PatchVersion`, `ClientVersion`, `ServerVersion`) of the server with the game's, reads the server's `buildid`, and reports
   `versions` and `server_outdated`; an older server gets a `warning` with the exact SteamCMD update command (never run by the bridge).

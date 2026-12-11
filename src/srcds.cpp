@@ -203,7 +203,8 @@ std::string check_extra_args(const std::vector<std::string> &tokens) {
 }
 
 std::string command_line(const Options &o) {
-    std::string c = "-mcp -mcp_test_client";
+    // -console: without it srcds_win64 opens its "Start a dedicated server" dialog and waits for a click (seen live 2026-12-11).
+    std::string c = "-console -mcp -mcp_test_client";
     if (o.mcp_base_port != 27080) c += " -mcpport " + std::to_string(o.mcp_base_port);
     if (!o.owner_token.empty()) c += " -mcp_owner " + o.owner_token;
     if (o.bench) c += " -mcp_bench";

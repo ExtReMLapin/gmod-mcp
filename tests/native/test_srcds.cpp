@@ -169,7 +169,8 @@ void test_srcds() {
     CHECK(has(line, "-nocrashdialog") && has(line, "+sv_hibernate_think 1") && has(line, "+sv_cheats 1"));
     CHECK(has(line, "+maxplayers 2") && ends(line, " +map gm_construct"));
     CHECK(!has(line, "-mcpport") && !has(line, "-mcp_owner") && !has(line, "-mcp_bench"));  // nothing unasked
-    CHECK(!has(line, "-condebug") && !has(line, "host_writeconfig") && !has(line, "-console"));  // no shared log, no config write
+    CHECK(!has(line, "-condebug") && !has(line, "host_writeconfig"));
+    CHECK(line.rfind("-console -mcp ", 0) == 0);  // the dialog of srcds_win64 waits for a click without -console (seen live)
     o.cheats = false;
     o.bench = true;
     o.mcp_base_port = 27180;
