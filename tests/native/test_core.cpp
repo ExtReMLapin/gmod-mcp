@@ -3452,7 +3452,7 @@ static void test_srcds_client_tools() {
     struct Case { const char *tool; json args; } client_only[] = {
         {"screenshot", json::object()},          {"screenshot", json{{"source", "render"}}}, {"screenshot_from", cam},   {"screenshot_from", json{{"pos", cam["pos"]}, {"ang", cam["ang"]}, {"w", 64}, {"h", 64}}},
         {"debug_draw", prim},                    {"debug_clear", json::object()},            {"disconnect", json::object()}, {"ui_click", json{{"x", 1}, {"y", 1}}},
-        {"ui_key", json{{"key", "enter"}}},      {"lua_mount", json::object()},              {"lua_mount", json{{"path", dir.u8string()}}},
+        {"ui_key", json{{"key", "enter"}}},
     };
     for (const auto &c : client_only) {
         json r = mcp::call_tool(c.tool, c.args);
@@ -3460,6 +3460,12 @@ static void test_srcds_client_tools() {
         CHECK(has(msg_of(r), "srcds") || has(msg_of(r), "dedicated"));
         CHECK(no_map_load(r));
         if (code_of(r) != "unsupported") std::printf("  srcds client-only tool %s answered %s: %s\n", c.tool, code_of(r).c_str(), msg_of(r).c_str());
+    }
+    // Issue #47: the Lua mount works on a dedicated server (the engine's file system comes from lua_shared): never "unsupported" there. Without an
+    // engine the tool still answers an error of its own (interface_missing), not the old early refusal.
+    for (const json &a : {json::object(), json{{"path", dir.u8string()}}}) {
+        json r = mcp::call_tool("lua_mount", a);
+        CHECK(code_of(r) != "unsupported");
     }
     // A client or menu realm asked for by name: realm_unavailable that says to use 'server', and no map_load.
     struct RealmCase { const char *tool; json args; } by_name[] = {
