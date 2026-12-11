@@ -714,7 +714,39 @@ static void test_loadflag_call() {
     CHECK(f.active(loadflag::kMaxLoadS) && !f.active(loadflag::kMaxLoadS + 1));
 }
 
+// Issue #47: a dedicated server has no GPU: neither its launch nor its map loads are under the lock. Clients stay under it.
+static void test_srcds_exempt() {
+    // Which instance a call targets: the named one (its `mode`, else the id's prefix), or the coordinator when none is named.
+    json lst = {{"coordinator_id", "client-10"},
+                {"instances", json::array({json{{"id", "client-10"}, {"mode", "client"}, {"loading", true}},
+                                           json{{"id", "srcds-20"}, {"mode", "srcds"}, {"loading", true}},
+                                           json{{"id", "srcds-21"}, {"loading", false}},  // no mode field: the id says it
+                                           json{{"id", "client-11"}, {"mode", "client"}, {"loading", false}}})}};
+    CHECK(!targets_srcds("client-10", lst));
+    CHECK(targets_srcds("srcds-20", lst));
+    CHECK(targets_srcds("srcds-21", lst));
+    CHECK(targets_srcds("srcds-99", lst));          // not listed (just started): the id's prefix decides
+    CHECK(!targets_srcds("client-99", lst));
+    CHECK(!targets_srcds("", lst));                 // the coordinator is a client
+    json srv_coord = lst;
+    srv_coord["coordinator_id"] = "srcds-20";
+    CHECK(targets_srcds("", srv_coord));            // the call goes to the coordinator itself: here a server
+    CHECK(!targets_srcds("", json::object()));      // nothing known: gated as before
+    CHECK(!targets_srcds("", json()));
+    CHECK(!targets_srcds("client-10", json("garbage")));
+    CHECK(targets_srcds("srcds-5", json("garbage")));
+
+    // A launch waits for the loads of CLIENTS only: a server loading its map does not make a client start wait.
+    std::vector<std::string> ids = loading_client_ids(lst, "");
+    CHECK(ids.size() == 1 && ids[0] == "client-10");
+    CHECK(loading_client_ids(lst, "client-10").empty());   // `except`: the target of a map_load
+    CHECK(loading_client_ids(json::object(), "").empty());
+    CHECK(loading_client_ids(json{{"instances", json::array({json{{"id", "srcds-1"}, {"loading", true}}})}}, "").empty());
+    CHECK(loading_client_ids(json{{"instances", json::array({json{{"id", "client-1"}, {"loading", true}, {"state", "crashed"}}})}}, "").empty());
+}
+
 void test_fp7137() {
+    test_srcds_exempt();  // Issue #47
     test_loadflag_call();
     test_pure();
     test_gate();

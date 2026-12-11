@@ -119,7 +119,7 @@ add_custom_command(
   COMMENT "Building the bridge's offline snapshot")
 
 # --- gmod-mcp-bridge: stdio MCP server started by the MCP client, relays to the module (works while the game is closed) ---
-add_executable(gmod-mcp-bridge src/bridge/bridge.cpp src/crashinfo.cpp src/lowmem.cpp src/gamedir.cpp src/util.cpp src/lua_mount_path.cpp src/argcheck.cpp src/modcheck.cpp src/launch_opts.cpp src/early_lua.cpp src/cmdline.cpp src/next_call.cpp src/mdmp.cpp ${PLATFORM_SOURCES} ${SNAPSHOT_H}
+add_executable(gmod-mcp-bridge src/bridge/bridge.cpp src/crashinfo.cpp src/lowmem.cpp src/gamedir.cpp src/util.cpp src/lua_mount_path.cpp src/argcheck.cpp src/modcheck.cpp src/srcds.cpp src/launch_opts.cpp src/early_lua.cpp src/cmdline.cpp src/next_call.cpp src/mdmp.cpp ${PLATFORM_SOURCES} ${SNAPSHOT_H}
   src/bridge/fp7137.cpp)  # FP7137: the launch/map_load lock, see docs/FP7137.md
 target_include_directories(gmod-mcp-bridge PRIVATE src ${httplib_SOURCE_DIR} ${CMAKE_BINARY_DIR}/generated)
 target_link_libraries(gmod-mcp-bridge PRIVATE nlohmann_json::nlohmann_json)
@@ -138,6 +138,7 @@ add_executable(gmod-mcp-unittests tests/native/test_crashguard.cpp tests/native/
   tests/native/test_mdmp.cpp src/mdmp.cpp  # FP7137: its tests and the code they test; mdmp: the minidump reader
   tests/native/test_uiinput.cpp src/uiinput.cpp  # ui_click / ui_key: the pure part
   tests/native/test_modcheck.cpp src/modcheck.cpp  # Issue #13: module installed vs shipped
+  tests/native/test_srcds.cpp src/srcds.cpp  # Issue #47: dedicated servers started by instances_launch
   tests/native/test_enginejpeg.cpp src/enginejpeg.cpp  # screenshot through the engine's jpeg command: the pure part and the capture sequence
   tests/native/test_imagecap.cpp src/imagecap.cpp src/jpegcodec.cpp src/util.cpp)  # image size cap, PNG decode/scale/encode (Issues #17, #11); util: base64
 target_include_directories(gmod-mcp-unittests PRIVATE src ${httplib_SOURCE_DIR})

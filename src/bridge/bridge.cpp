@@ -58,6 +58,7 @@
 #include "next_call.h"
 #include "platform/platform.h"
 #include "lua_mount.h"
+#include "srcds.h"  // Issue #47
 #include "util.h"
 
 using json = nlohmann::json;
@@ -1163,7 +1164,8 @@ json bridge_tools() {
          "Starts 1 to 8 test clients of Garry's Mod (also when no game runs: the first becomes the main instance), "
          "each with -multirun, gmod-mcp on, a small window and a frame cap, on a private Windows desktop, then loads "
          "`map` through map_load. Returns instance ids and pids: pass an id as `instance` on every later call. "
-         "Windows only.\nDefaults that change what your test sees: private desktop (no window, never takes the "
+         "Windows only. kind: \"srcds\" starts 1 to 8 dedicated servers instead (loopback, no FP7137 wait; srcds_not_found: "
+         "the skill installs one).\nDefaults that change what your test sees: private desktop (no window, never takes the "
          "focus; close with instances_close); silent (-nosound: pass sound: true for sound tests); the clients share "
          "the user's real data/, cfg and cookies (switch an addon's writes off with early_lua, clean up after the "
          "test); preset light (default, 640x360, 20 fps: hides per-frame cost) or normal (30 fps: rendering checks, "
@@ -1182,10 +1184,15 @@ json bridge_tools() {
         {"inputSchema",
          {{"type", "object"},
           {"properties",
-           {{"count", {{"type", "integer"}, {"minimum", 1}, {"maximum", 8}, {"description", "How many clients (default 1)."}}},
+           {{"kind", {{"type", "string"}, {"enum", json::array({"client", "srcds"})}, {"description", "client (default) or srcds: a dedicated server (loopback, LAN mode), see server_dir."}}},  // Issue #47
+            {"server_dir", {{"type", "string"}, {"description", "srcds: folder holding srcds_win64.exe. Default: the remembered one, Steam's, SteamCMD's (else srcds_not_found)."}}},
+            {"bots", {{"type", "integer"}, {"minimum", 0}, {"maximum", 127}, {"description", "srcds: bots added on each server."}}},
+            {"cheats", {{"type", "boolean"}, {"description", "srcds: sv_cheats 1 (default true: test servers are never public)."}}},
+            {"bench", {{"type", "boolean"}, {"description", "srcds: benchmark mode (-mcp_bench; default false)."}}},
+            {"count", {{"type", "integer"}, {"minimum", 1}, {"maximum", 8}, {"description", "How many clients or servers (default 1)."}}},
             {"map", {{"type", "string"}, {"pattern", "^[A-Za-z0-9_.-]{1,64}$"}, {"description", "Map to load on each, e.g. gm_construct. "
                                                                                                 "Default: the main menu."}}},
-            {"maxplayers", {{"type", "integer"}, {"minimum", 1}, {"maximum", 128}, {"description", "For map_load (default 1: singleplayer)."}}},
+            {"maxplayers", {{"type", "integer"}, {"minimum", 1}, {"maximum", 128}, {"description", "For map_load (default 1: singleplayer). srcds: default 2."}}},
             {"preset", {{"type", "string"}, {"enum", json::array({"light", "normal"})}, {"description", "Default light."}}},
             {"sound", {{"type", "boolean"}, {"description", "Sound on (default false on the private desktop). True "
                                                             "for sound tests."}}},
@@ -1627,6 +1634,24 @@ json offline_module_info() {
     return r;
 }
 
+// Issue #13 / #47: the refusal of a launch whose installed module is older than the one this bridge ships. `server`: a dedicated server
+// (its module is replaced the same way, and the files are backed up first: nothing is ever overwritten without a copy).
+json module_outdated_result(const ModuleCheck &module_chk, const std::string &root, bool server) {
+    std::string had = module_chk.verdict.installed.empty() ? "an older release (it carries no version marker)" : module_chk.verdict.installed;
+    std::string what = server ? "servers" : "clients";
+    json err{{"code", "module_outdated"},
+             {"message", "instances_launch refused: the gmod-mcp module installed in the " + std::string(server ? "server folder" : "game") + " (" + had + ", " + module_chk.installed_file +
+                             ") is older than the one this plugin ships (" + module_chk.verdict.shipped + "). The " + what + " would start with the old module and report a "
+                             "version mismatch only afterwards. Nothing was started. " + module_update_steps(module_chk, root) +
+                             (server ? " Keep a backup of the two old files before copying (rename them aside; never overwrite without one)." : "") +
+                             " Or pass ignore_outdated_module: true to start anyway."},
+             {"details", {{"installed", module_chk.verdict.installed.empty() ? json(nullptr) : json(module_chk.verdict.installed)},
+                          {"shipped", module_chk.verdict.shipped},
+                          {"installed_file", module_chk.installed_file},
+                          {"shipped_file", module_chk.shipped_file}}}};
+    return tool_text(json{{"error", err}}, true);
+}
+
 thread_local double g_fp7137_progress_offset = 0;  // FP7137: progress already reported while waiting for the lock
 
 [[maybe_unused]] void progress(const json &token, double done, double total, const std::string &message) {
@@ -1700,11 +1725,7 @@ std::vector<std::string> fp7137_loading_games(const std::string &except = "") { 
     // since only goes unreported for this call: the link is refreshed by the call itself).
     if (g_link == Link::Down) return ids;
     json lst = game_call("instances_list", json::object(), 3);  // FP7137: an unreachable game is an error object: no ids
-    if (!lst.is_object() || !lst.contains("instances") || !lst["instances"].is_array()) return ids;  // FP7137
-    for (const auto &in : lst["instances"])  // FP7137
-        if (in.is_object() && in.value("loading", false) && in.value("state", "running") == "running" && in.value("id", "") != except)  // FP7137
-            ids.push_back(in.value("id", "?"));  // FP7137
-    return ids;  // FP7137
+    return fp7137::loading_client_ids(lst, except);  // FP7137 (issue #47: a dedicated server's own map load never makes a client wait)
 }  // FP7137
 
 // Issue #8 (chaos test G1): the running instances whose main thread or whole process is stuck (state "unresponsive" or "hung").
@@ -1892,7 +1913,416 @@ inline void close_private_desktop() {}
 
 void early_cleanup(const Launched &l);  // defined below
 
+// --- Issue #47: dedicated servers (instances_launch {kind: "srcds"}) ---
+// A test server is a srcds_win64.exe of an installed Garry's Mod Dedicated Server (Steam app 4020), on loopback, in LAN mode, started below
+// normal priority without a window. It is registered by its own module like a client (instances_list: mode srcds). It has no GPU: the
+// FP7137 lock (launch / map load) does not apply to it, and it never takes a slot of that lock (docs/FP7137.md).
+#ifdef _WIN32
+srcds::Fs real_fs() {
+    srcds::Fs f;
+    f.is_file = [](const std::string &p) {
+        std::error_code ec;
+        return std::filesystem::is_regular_file(std::filesystem::u8path(p), ec);
+    };
+    f.is_dir = [](const std::string &p) {
+        std::error_code ec;
+        return std::filesystem::is_directory(std::filesystem::u8path(p), ec);
+    };
+    f.read = [](const std::string &p, std::string &out) {
+        std::ifstream in(std::filesystem::u8path(p), std::ios::binary);
+        if (!in) return false;
+        out.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        return true;
+    };
+    return f;
+}
+
+std::string env_u8(const char *name) {
+    const char *v = std::getenv(name);
+    return v ? v : "";
+}
+
+// Steam's library folders (the Steam path of the registry, then libraryfolders.vdf).
+std::vector<std::string> steam_libraries() {
+    std::vector<std::string> libs;
+    char buf[1024] = {};
+    DWORD n = sizeof buf;
+    if (RegGetValueA(HKEY_CURRENT_USER, "Software\\Valve\\Steam", "SteamPath", RRF_RT_REG_SZ, nullptr, buf, &n) != ERROR_SUCCESS) return libs;
+    std::string steam = buf, vdf;
+    libs.push_back(steam);
+    if (plat::read_file(steam + "/steamapps/libraryfolders.vdf", vdf))
+        for (const auto &p : srcds::vdf_library_paths(vdf)) libs.push_back(p);
+    return libs;
+}
+
+// The places a SteamCMD install usually is (no machine of anyone in particular: the user's folder is remembered after a first launch).
+std::vector<std::string> common_steamcmd_places() {
+    std::vector<std::string> out{"C:\\steamcmd", "C:\\SteamCMD", "D:\\steamcmd", "D:\\SteamCMD"};
+    for (const char *v : {"USERPROFILE", "ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"}) {
+        std::string d = env_u8(v);
+        if (!d.empty()) out.push_back(d + "\\steamcmd");
+    }
+    return out;
+}
+
+// The places to look in for the server, in order. GMOD_MCP_SRCDS_SEARCH (';'-separated folders) replaces the Steam libraries and the usual
+// SteamCMD places (tests, unusual layouts); the remembered folders still come first.
+std::vector<std::string> srcds_search_roots(const std::string &given) {
+    std::string cached = cache_get("srcds_root").is_string() ? cache_get("srcds_root").get<std::string>() : "";
+    std::string cached_cmd = cache_get("steamcmd").is_string() ? cache_get("steamcmd").get<std::string>() : "";
+    std::vector<std::string> libs, common;
+    std::string only = env_u8("GMOD_MCP_SRCDS_SEARCH");
+    if (std::getenv("GMOD_MCP_SRCDS_SEARCH")) {
+        size_t at = 0;
+        while (at <= only.size()) {
+            size_t e = only.find(';', at);
+            if (e == std::string::npos) e = only.size();
+            if (e > at) libs.push_back(only.substr(at, e - at));
+            at = e + 1;
+        }
+    } else {
+        libs = steam_libraries();
+        common = common_steamcmd_places();
+    }
+    return srcds::search_roots(given, cached, cached_cmd, libs, common);
+}
+
+// Can this game port be used on loopback (TCP and UDP)? Tried by binding it.
+bool port_free(int port) {
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_port = htons((u_short)port);
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    bool ok = true;
+    for (int type : {SOCK_DGRAM, SOCK_STREAM}) {
+        SOCKET s = ::socket(AF_INET, type, 0);
+        if (s == INVALID_SOCKET) return false;
+        if (::bind(s, (sockaddr *)&a, sizeof a) != 0) ok = false;
+        ::closesocket(s);
+        if (!ok) break;
+    }
+    return ok;
+}
+#endif
+
+json launch_srcds(const json &args, const json &token) {
+#ifndef _WIN32
+    (void)args;
+    (void)token;
+    return tool_error("unsupported", "instances_launch {kind: \"srcds\"} is Windows only for now: on Linux start ./srcds_run_x64 -mcp ... (the gmod-mcp skill, section Dedicated server)");
+#else
+    const auto t_call = std::chrono::steady_clock::now();
+    // Options of clients only: refused rather than ignored (the caller would believe they apply).
+    for (const char *k : {"preset", "sound", "desktop", "fps_max", "fps_max_nofocus", "commands", "early_lua", "game_dir", "ignore_unhealthy", "ignore_low_memory", "allow_shadow"})
+        if (args.contains(k)) return tool_error("invalid_params", std::string(k) + ": applies to kind \"client\" only, a dedicated server has no window, sound, frame cap or early Lua here");
+    if (args.contains("lua_mount"))
+        return tool_error("unsupported", "lua_mount: not supported on a dedicated server (srcds) yet: use a client (instances_launch {lua_mount}), or put the addon in the server's garrysmod/addons");
+    const int count = args.value("count", 1);
+    const std::string map = args.value("map", "gm_construct"), owner = args.value("owner", "");
+    const bool keep = args.value("keep", false);
+    const double timeout = args.value("timeout_s", 180.0);
+    const int bots = args.value("bots", 0);
+    int maxplayers = 0;
+    {
+        std::string se = srcds::check_slots(args.contains("maxplayers"), args.value("maxplayers", 0), bots, maxplayers);
+        if (!se.empty()) return tool_error("invalid_params", se);
+    }
+    std::vector<std::string> extra_args;
+    if (args.contains("launch_args")) {
+        std::string ae = launchopts::check_launch_args(args["launch_args"], extra_args);
+        if (ae.empty()) ae = srcds::check_extra_args(extra_args);
+        if (!ae.empty()) return tool_error("invalid_params", ae);
+    }
+    // The game's own version (read only: the game updates itself through Steam, a SteamCMD server does not) and the server's.
+    const srcds::Fs fs = real_fs();
+    auto read_text = [&](const std::string &path) {
+        std::string t;
+        if (!fs.read(path, t)) t.clear();
+        return t;
+    };
+    std::string game_how, game_root_dir = find_game_root("", game_how);
+    const srcds::SteamInf game_inf = game_root_dir.empty() ? srcds::SteamInf() : srcds::parse_steam_inf(read_text(game_root_dir + "/garrysmod/steam.inf"));
+    auto cached_str = [](const char *key) { return cache_get(key).is_string() ? cache_get(key).get<std::string>() : std::string(); };
+    // The server folder: the argument (the only place), else what was remembered, Steam's libraries and the usual SteamCMD places.
+    const std::string given = args.value("server_dir", "");
+    std::vector<std::string> roots = srcds_search_roots(given);
+    srcds::Found found;
+    std::string cached_root = cached_str("srcds_root");
+    if (given.empty() && !cached_root.empty()) {
+        found = srcds::find_server({cached_root}, fs);
+        if (!found.dir.empty()) found.how = "remembered from an earlier launch or status (bridge-cache.json srcds_root): " + found.dir;
+    }
+    if (found.dir.empty()) {
+        srcds::Found f2 = srcds::find_server(roots, fs);
+        if (!f2.dir.empty() || found.only_32.empty()) found = f2;
+    }
+    if (found.dir.empty()) {
+        std::string places;
+        json searched = json::array();
+        for (const auto &r : roots) {
+            places += (places.empty() ? "" : "; ") + r;
+            searched.push_back(r);
+        }
+        std::string msg = given.empty() ? "no Garry's Mod dedicated server found (looked in: " + (places.empty() ? std::string("nowhere: no Steam library, no SteamCMD place") : places) + "). "
+                                        : "server_dir " + given + " is not a dedicated server folder (it needs " + srcds::kExe + " next to a garrysmod folder). ";
+        if (!found.only_32.empty())
+            msg += "A server was found in " + found.only_32 + " but it is the 32-bit branch (no " + srcds::kExe + "): the module is 64-bit, the server must be (re)installed with SteamCMD `+app_update 4020 -beta x86-64`. ";
+        msg += "Install one: load the gmod-mcp plugin skill, section \"Dedicated server (srcds)\": it installs Steam app 4020 with SteamCMD after asking the user (several GB), "
+               "then records the folder with instances_launch {kind: \"srcds\", server_dir}. If one exists already, pass server_dir (the folder holding " + std::string(srcds::kExe) + "). Nothing was started.";
+        // For the skill: what to compare a fresh install with (the game's version), and how it is installed.
+        json err{{"code", "srcds_not_found"}, {"message", msg},
+                 {"details", {{"searched", searched},
+                              {"game_version", game_inf.known() ? json(game_inf.patch) : json(nullptr)},
+                              {"steamcmd", cached_str("steamcmd").empty() ? json(nullptr) : json(cached_str("steamcmd"))},
+                              {"install_command", "steamcmd +force_install_dir \"<server folder>\" +login anonymous +app_update 4020 -beta x86-64 validate +quit"}}}};
+        return tool_text(json{{"error", err}}, true);
+    }
+    std::string root = found.dir;
+    for (auto &c : root)
+        if (c == '/') c = '\\';
+    std::string exe = root;
+    while (!exe.empty() && exe.back() == '\\') exe.pop_back();
+    exe += std::string("\\") + srcds::kExe;
+    if (gamedir::pe_machine(exe) != gamedir::kMachineX64)
+        return tool_error("srcds_not_found", exe + " is not a 64-bit program: the module is 64-bit. Reinstall the server with SteamCMD `+app_update 4020 -beta x86-64` (gmod-mcp skill, section Dedicated server).");
+    ModuleCheck module_chk = check_installed_module(root);
+    if (module_chk.verdict.outdated() && !args.value("ignore_outdated_module", false)) return module_outdated_result(module_chk, root, true);
+    json peers_list = game_call("instances_list", json::object(), 3);
+    if (g_conflict && peers_list.is_object() && peers_list.value("error", json::object()).value("code", "") == "port_conflict") {
+        for (int i = 0; i < 25 && !g_found_port; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        return tool_error("port_conflict", "instances_launch refused: " + port_conflict_text() + " Nothing was started: a server launched now would register with whatever answers on that port, "
+                                                          "and this bridge could not see it.");
+    }
+    std::vector<int> ports = srcds::pick_ports(count, srcds::kFirstGamePort, port_free);
+    if ((int)ports.size() != count) return tool_error("launch_failed", "no " + std::to_string(count) + " free game ports on 127.0.0.1 from " + std::to_string(srcds::kFirstGamePort) + ". Nothing was started.");
+    srcds::Options so;
+    so.map = map;
+    so.maxplayers = maxplayers;
+    so.cheats = args.value("cheats", true);
+    so.bench = args.value("bench", false);
+    so.mcp_base_port = g_port;
+    so.owner_token = owner.empty() ? "" : launchopts::encode_owner(owner);
+    so.extra = extra_args;
+    std::vector<Launched> started;
+    auto abort_started = [&] {
+        for (auto &st : started) {
+            TerminateProcess(st.h, 0);
+            WaitForSingleObject(st.h, 1000);
+            CloseHandle(st.h);
+        }
+        started.clear();
+    };
+    const auto t_procs = std::chrono::steady_clock::now();
+    for (int i = 0; i < count; ++i) {
+        so.game_port = ports[i];
+        std::wstring wcmd = utf8_to_wide("\"" + exe + "\" " + srcds::command_line(so)), wdir = utf8_to_wide(root);
+        STARTUPINFOW si{};
+        si.cb = sizeof si;
+        PROCESS_INFORMATION pi{};
+        HANDLE job = keep ? nullptr : client_job();  // ends with the bridge unless keep: true
+        // Below normal priority (the machine is shared), no window (a hidden console: the server has no GUI of its own).
+        DWORD flags = BELOW_NORMAL_PRIORITY_CLASS | CREATE_NO_WINDOW | (job ? CREATE_SUSPENDED : 0);
+        if (!CreateProcessW(nullptr, wcmd.data(), nullptr, nullptr, FALSE, flags, nullptr, wdir.c_str(), &si, &pi)) {
+            DWORD cpe = GetLastError();
+            abort_started();
+            return tool_error("launch_failed", "CreateProcess failed (error " + std::to_string(cpe) + ") for " + exe);
+        }
+        if (job) {
+            AssignProcessToJobObject(job, pi.hProcess);
+            ResumeThread(pi.hThread);
+        }
+        CloseHandle(pi.hThread);
+        Launched l;
+        l.pid = pi.dwProcessId;
+        l.h = pi.hProcess;
+        l.keep = keep;
+        l.owner = owner;
+        l.root = root;
+        l.slot = std::make_shared<EndSlot>();
+        started.push_back(l);
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_launch_mu);
+        for (auto &l : started) g_launched.push_back(l);
+    }
+    progress(token, 0, count, std::to_string(count) + " server(s) started, waiting for them to load " + map);
+    // Ready = registered with the coordinator, on the map, not loading. No settle delay and no lock: nothing here can disturb a game's GPU.
+    auto t0 = std::chrono::steady_clock::now();
+    auto elapsed = [&] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); };
+    std::map<uint32_t, json> seen, ready;
+    std::map<uint32_t, double> ready_at;
+    const double kConflictGiveUpS = 10.0;
+    double conflict_since = -1;
+    while ((int)ready.size() < count && elapsed() < timeout && !(conflict_since >= 0 && elapsed() - conflict_since > kConflictGiveUpS)) {
+        json lst = game_call("instances_list", json::object(), 5);
+        if (g_conflict) {
+            if (conflict_since < 0) conflict_since = elapsed();
+        } else {
+            conflict_since = -1;
+        }
+        note_instances(lst);
+        for (const auto &in : lst.value("instances", json::array()))
+            for (auto &l : started)
+                if (in.value("pid", 0u) == l.pid && in.value("state", "") != "crashed") {
+                    if (!seen.count(l.pid)) {
+                        l.id = in.value("id", "");
+                        progress(token, (double)ready.size(), count, l.id + " answers, loading");
+                    }
+                    seen[l.pid] = in;
+                    if (!ready.count(l.pid) && in.value("map", "") == map && !in.value("loading", false)) {
+                        ready[l.pid] = in;
+                        ready_at[l.pid] = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_procs).count();
+                        progress(token, (double)ready.size(), count, l.id + " ready");
+                    }
+                }
+        for (auto &l : started)
+            if (WaitForSingleObject(l.h, 0) == WAIT_OBJECT_0 && !ready.count(l.pid)) {
+                json alive_sibs = json::array();
+                std::string sib_text;
+                for (auto &o : started) {
+                    if (&o == &l || WaitForSingleObject(o.h, 0) != WAIT_TIMEOUT) continue;
+                    json x{{"pid", o.pid}, {"state", ready.count(o.pid) ? "ready" : "still starting"}};
+                    if (seen.count(o.pid)) x["instance"] = seen[o.pid].value("id", "");
+                    alive_sibs.push_back(x);
+                    sib_text += (sib_text.empty() ? "" : ", ") + std::string("pid ") + std::to_string(o.pid);
+                }
+                json ce = launched_crash_error(l);
+                if (ce.is_null()) ce = json{{"code", "launch_failed"}, {"message", "server pid " + std::to_string(l.pid) + " exited during startup (see " + root + "\\garrysmod\\console.log if it exists; a port, a missing map or a broken addon are the usual causes)"}};
+                json res_err{{"error", ce}};
+                if (!alive_sibs.empty()) {
+                    if (!ce.contains("details") || !ce["details"].is_object()) ce["details"] = json::object();
+                    ce["details"]["still_running"] = alive_sibs;
+                    res_err["error"] = ce;
+                    res_err["warning"] = "the other server(s) of this call are NOT closed and keep running: " + sib_text + ". Close them with instances_close {pids: [...]}" +
+                                         (owner.empty() ? "" : " or instances_close {owner: \"" + owner + "\"}") + ", or they leak.";
+                }
+                return tool_text(res_err, true);
+            }
+        if ((int)ready.size() < count) std::this_thread::sleep_for(std::chrono::seconds(1));
+    }
+    const double ready_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_procs).count();
+    {
+        std::lock_guard<std::mutex> lk(g_launch_mu);
+        for (auto &g : g_launched)
+            for (auto &l : started)
+                if (g.pid == l.pid) g.id = l.id;
+    }
+    if ((int)ready.size() < count) {
+        json silent = json::array(), loading = json::array(), answered = json::array();
+        for (auto &l : started) {
+            if (ready.count(l.pid)) answered.push_back(json{{"instance", l.id}, {"pid", l.pid}});
+            else if (seen.count(l.pid)) loading.push_back(json{{"instance", l.id}, {"pid", l.pid}});
+            else silent.push_back(l.pid);
+        }
+        json terr{{"code", "timeout"},
+                  {"message", std::to_string(ready.size()) + " of " + std::to_string(count) + " servers ready on " + map + " within " + std::to_string((int)std::min(timeout, elapsed() + 0.5)) +
+                                  " s (still loading the map, or gmod-mcp did not load in them: see garrysmod/console.log, and that garrysmod/lua/autorun/server/mcpagent_boot.lua and "
+                                  "lua/bin/" + module_file_name() + " are installed). They keep running: close them with instances_close {pids}." +
+                                  (g_conflict ? " port_conflict: " + port_conflict_text() : "")}};
+        return tool_text(json{{"error", terr}, {"silent_pids", silent}, {"loading", loading}, {"answered", answered}}, true);
+    }
+    // Remember where the server is (and steamcmd.exe when it sits near it): the next launch needs no server_dir.
+    cache_put("srcds_root", root);
+    {
+        // steamcmd.exe: the remembered one while it exists, else one near the server (steamapps/common/<server> sits in a SteamCMD folder: up to
+        // three folders up) or in the usual places (not when the search is limited by GMOD_MCP_SRCDS_SEARCH).
+        std::string cmd = cached_str("steamcmd");
+        if (cmd.empty() || !fs.is_file(cmd)) {
+            std::vector<std::string> near_dirs{root, parent_of(root), parent_of(parent_of(root)), parent_of(parent_of(parent_of(root)))};
+            if (!std::getenv("GMOD_MCP_SRCDS_SEARCH"))
+                for (const auto &c : common_steamcmd_places()) near_dirs.push_back(c);
+            cmd = srcds::find_steamcmd(near_dirs, fs);
+            if (!cmd.empty()) cache_put("steamcmd", cmd);
+        }
+    }
+    // Bots: the module's own bots_add on each server (a console `bot` before the map would do nothing).
+    std::vector<json> bot_res(started.size());
+    if (bots > 0) {
+        progress(token, count, count, "adding " + std::to_string(bots) + " bot(s) on each server");
+        std::vector<std::thread> th;
+        for (size_t i = 0; i < started.size(); ++i)
+            th.emplace_back([&, i] { bot_res[i] = game_call("bots_add", json{{"n", bots}, {"instance", started[i].id}}, 30); });
+        for (auto &t : th) t.join();
+    }
+    json results = json::array();
+    bool all_ok = true;
+    for (size_t i = 0; i < started.size(); ++i) {
+        const json &in = ready[started[i].pid];
+        json e{{"instance", started[i].id}, {"pid", started[i].pid}, {"port", in.value("port", 0)}, {"game_port", ports[i]}, {"map", map}, {"load_s", std::round(ready_at[started[i].pid] * 10) / 10}};
+        if (!owner.empty()) e["owner"] = owner;
+        if (bots > 0) {
+            bool ok = !bot_res[i].contains("error");
+            all_ok = all_ok && ok;
+            e["bots"] = ok ? json(bots) : json(0);
+            if (!ok) e["bots_error"] = bot_res[i]["error"];
+        }
+        results.push_back(e);
+    }
+    json res{{"kind", "srcds"}, {"instances", results}, {"server_dir", root}, {"found_by", found.how}, {"keep", keep}, {"maxplayers", maxplayers},
+             {"cheats", so.cheats}, {"bench", so.bench}, {"address", "127.0.0.1"},
+             {"note", "dedicated test servers on loopback (-ip 127.0.0.1, +sv_lan 1): never public. Pass `instance` to target one; instances_close when done."},
+             {"next", "Pass `instance` to target one, or instance_select to make one the default; instances_close when done."}};
+    if (!extra_args.empty()) res["launch_args"] = extra_args;
+    res["duration_s"] = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_call).count();
+    res["load_s"] = ready_s;
+    if (module_chk.verdict.state != modcheck::State::Unknown) {
+        res["module"] = module_json(module_chk);
+        std::string w;
+        if (module_chk.verdict.outdated())
+            w = "the gmod-mcp module installed in the server folder (" + (module_chk.verdict.installed.empty() ? std::string("an older release") : module_chk.verdict.installed) +
+                ") is outdated against the one this plugin ships (" + module_chk.verdict.shipped + "): started anyway (ignore_outdated_module). " + module_update_steps(module_chk, root);
+        else if (module_chk.verdict.state == modcheck::State::Missing)
+            w = "no module file in " + module_chk.installed_file + ": the servers only answered because an addon carries the module. The shipped one is " + module_chk.shipped_file + ".";
+        if (!w.empty()) res["warning"] = w;
+    }
+    // The server against the game: warned about, never refused (the owner decides: the update is a download).
+    {
+        const srcds::SteamInf srv_inf = srcds::parse_steam_inf(read_text(root + "\\garrysmod\\steam.inf"));
+        const std::string buildid = srcds::manifest_buildid(read_text(root + "\\steamapps\\appmanifest_4020.acf"));
+        const srcds::Freshness fr = srcds::compare_inf(srv_inf, game_inf);
+        auto inf_json = [](const srcds::SteamInf &i) {
+            json j{{"patch", i.patch}};
+            if (!i.client.empty()) j["client"] = i.client;
+            if (!i.server.empty()) j["server"] = i.server;
+            return j;
+        };
+        json vs{{"server", srv_inf.known() ? inf_json(srv_inf) : json::object()}, {"game", game_inf.known() ? inf_json(game_inf) : json(nullptr)}, {"verdict", srcds::freshness_name(fr)}};
+        if (!buildid.empty()) vs["server"]["buildid"] = buildid;
+        auto warn = [&](const std::string &w) { res["warning"] = res.contains("warning") ? json(res["warning"].get<std::string>() + " " + w) : json(w); };
+        if (fr == srcds::Freshness::ServerOlder) {
+            std::string cmd = srcds::update_command(root, cached_str("steamcmd"));
+            res["server_outdated"] = true;
+            res["update_command"] = cmd;
+            warn("the dedicated server (" + srv_inf.patch + ") is older than the game (" + game_inf.patch + "): a SteamCMD server does not update itself, the game does through Steam, so tests may "
+                 "behave differently from the client. Started anyway. To update it (a download of several GB: ask the user first, close the servers first; this bridge never runs SteamCMD): " + cmd);
+        } else if (fr == srcds::Freshness::Unknown) {
+            res["server_outdated"] = nullptr;
+            std::string why = !game_inf.known() ? "the game's garrysmod/steam.inf could not be read (" + (game_root_dir.empty() ? std::string("game folder not found: ") + game_how : game_root_dir + "/garrysmod/steam.inf") + ")"
+                                                : "the server's garrysmod/steam.inf has no PatchVersion (" + root + ")";
+            vs["note"] = why + ": whether the server is up to date is unknown";
+            warn("cannot tell whether the dedicated server is as recent as the game: " + why + ".");
+        } else {
+            res["server_outdated"] = false;
+        }
+        res["versions"] = vs;
+    }
+    if (!all_ok) {
+        std::string why;
+        for (const auto &e : results)
+            if (e.contains("bots_error")) why += (why.empty() ? "" : "; ") + e.value("instance", std::string("a server")) + ": bots_add failed";
+        res["error"] = json{{"code", "launch_incomplete"}, {"message", "the servers were started (see instances), but not everything you asked for worked: " + why}};
+    }
+    json out_res = tool_text(res, !all_ok);
+    fp7137::annotate_result(out_res, 0, "", {}, false);  // issue #41: every launch answer says what it waited (nothing: servers are outside the FP7137 lock)
+    return out_res;
+#endif
+}
+
+
 json launch_tool(const json &args, const json &token) {
+    if (args.value("kind", "client") == "srcds") return launch_srcds(args, token);  // Issue #47
+    for (const char *k : {"server_dir", "bots", "cheats", "bench"})  // Issue #47: options of kind "srcds" only
+        if (args.contains(k)) return tool_error("invalid_params", std::string(k) + ": applies to kind \"srcds\" (a dedicated server) only");
 #ifndef _WIN32
     (void)args;
     (void)token;
@@ -1952,19 +2382,7 @@ json launch_tool(const json &args, const json &token) {
     // Issue #13: the module installed in this game folder against the one this bridge ships, before anything starts (a client of an older module
     // starts, answers, and only then says "version mismatch": the launch, its settle delay and its map load are wasted).
     ModuleCheck module_chk = check_installed_module(root);
-    if (module_chk.verdict.outdated() && !args.value("ignore_outdated_module", false)) {
-        std::string had = module_chk.verdict.installed.empty() ? "an older release (it carries no version marker)" : module_chk.verdict.installed;
-        json err{{"code", "module_outdated"},
-                 {"message", "instances_launch refused: the gmod-mcp module installed in the game (" + had + ", " + module_chk.installed_file +
-                                 ") is older than the one this plugin ships (" + module_chk.verdict.shipped + "). The clients would start with the old module and report a "
-                                 "version mismatch only afterwards. Nothing was started. " + module_update_steps(module_chk, root) +
-                                 " Or pass ignore_outdated_module: true to start anyway."},
-                 {"details", {{"installed", module_chk.verdict.installed.empty() ? json(nullptr) : json(module_chk.verdict.installed)},
-                              {"shipped", module_chk.verdict.shipped},
-                              {"installed_file", module_chk.installed_file},
-                              {"shipped_file", module_chk.shipped_file}}}};
-        return tool_text(json{{"error", err}}, true);
-    }
+    if (module_chk.verdict.outdated() && !args.value("ignore_outdated_module", false)) return module_outdated_result(module_chk, root, false);
     json peers_list = game_call("instances_list", json::object(), 3);  // an unreachable game is an error object: no ids
     // Issue #5 (live verification of 0.3.7): a program that is not gmod-mcp holds the base port. The module takes the next free port, which
     // this bridge never looks at (every call goes through the base port): the clients would start, never be seen and the launch would fail
@@ -2552,7 +2970,7 @@ json close_tool(const json &args) {
         for (const auto &e : lst.value("instances", json::array())) {
             if (!e.is_object() || e.value("owner", "") != owner || mine.count(e.value("pid", 0u)) || e.value("pid", 0u) == 0) continue;
             std::string st = e.value("state", "running");
-            if (st == "crashed" || e.value("mode", "client") == "srcds") continue;
+            if (st == "crashed") continue;  // issue #47: a test server (-mcp_test_client) is closed like a test client
             if (e.value("test_client", false) != true) {
                 refused.push_back(e.value("id", "?"));
                 not_test_clients += (not_test_clients.empty() ? "" : ", ") + e.value("id", std::string("?"));
@@ -2740,6 +3158,9 @@ void fp7137_gate_map_load(fp7137::Gate &gate, const json &msg, const std::atomic
     std::string map = a.is_object() && a.contains("map") && a["map"].is_string() ? a["map"].get<std::string>().substr(0, 64) : "";
     json token = params_of(msg).value("_meta", json::object()).value("progressToken", json());
     std::string target = a.is_object() && a.contains("instance") && a["instance"].is_string() ? a["instance"].get<std::string>() : "";  // FP7137 (issue #7)
+    // Issue #47: a dedicated server has no GPU: a map_load sent to it is not under the lock (nor counted in the 2 loads at a time).
+    // The module names an instance <mode>-<pid>; without a target the call goes to the coordinator (instances_list says what it is).
+    if (!target.empty() ? fp7137::targets_srcds(target, json::object()) : (g_link != Link::Down && fp7137::targets_srcds("", game_call("instances_list", json::object(), 3)))) return;
     gate.enter(fp7137::Kind::MapLoad, "map:" + map, t, t + 10, &cancelled, [&](double w, const std::string &why) { progress(token, w, 0, why); },
                [target] { return fp7137_loading_games(target); });  // FP7137 (issue #7): other games loading are reported, not waited for
 }
@@ -3111,7 +3532,11 @@ void handle_request(const json &msg) {
         // Remember where the game is (instances_launch can then start more without asking).
         if (tool == "status" && r.response.contains("result")) {
             json sc = r.response["result"].value("structuredContent", json::object());
-            if (sc.contains("game_dir") && sc["game_dir"].is_string()) cache_put("game_root", parent_of(sc["game_dir"].get<std::string>()));
+            if (sc.contains("game_dir") && sc["game_dir"].is_string()) {
+                // Issue #47: a dedicated server's folder is not the game's: it is remembered as srcds_root (the next kind: "srcds" launch needs no server_dir).
+                bool server = sc.value("mode", "") == "srcds";
+                cache_put(server ? "srcds_root" : "game_root", parent_of(sc["game_dir"].get<std::string>()));
+            }
         }
         out(r.response);
         return;

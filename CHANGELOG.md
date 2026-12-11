@@ -1,5 +1,28 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **`instances_launch {kind: "srcds"}` starts dedicated servers** (Refs #47). `srcds_win64.exe` of an installed Garry's Mod Dedicated Server
+  (Steam app 4020) from `server_dir`, else the folder the bridge remembers (`bridge-cache.json`: `srcds_root`, `steamcmd`, filled by a launch and
+  by `status` of a srcds instance), Steam's libraries, the usual SteamCMD places; none found: `srcds_not_found` (places searched, the game's
+  version, the install command: the plugin skill installs one). Options: `count`, `map` (default gm_construct), `maxplayers` (default 2),
+  `bots` (the server's own `bots_add`), `owner`, `cheats` (default true), `bench` (`-mcp_bench`), `launch_args`, `keep`, `timeout_s`. Fixed:
+  `-ip 127.0.0.1` (loopback only), `+sv_lan 1`, a free game port each, `+sv_hibernate_think 1`, `-nocrashdialog`, below normal priority, no
+  window, never the user's archived config. The answer has the instance ids, pids, MCP and game ports, `load_s` per server. Servers show in
+  `instances_list` (`mode: srcds`) and close with `instances_close {pids|owner}`. `lua_mount` stays refused on a server (see the guide).
+- **Server version check** (Refs #47): a SteamCMD server does not update itself while the game does. The launch compares
+  `garrysmod/steam.inf` (`PatchVersion`, `ClientVersion`, `ServerVersion`) of the server with the game's, reads the server's `buildid`, and reports
+  `versions` and `server_outdated`; an older server gets a `warning` with the exact SteamCMD update command (never run by the bridge).
+  An older module in the server folder is refused like a client's (`module_outdated`), with advice to keep a backup of the old files.
+
+### Changed
+
+- **Dedicated servers are outside the FP7137 lock** (Refs #47, docs/FP7137.md): a server launch does not wait or hold the lock, a `map_load`
+  sent to a server is not delayed nor counted in the 2 loads at a time, and a server loading its map no longer makes a client launch wait.
+  Clients are unchanged. `instances_close {owner}` now also closes `keep: true` test servers of an earlier session.
+
 ## 0.3.9
 
 ### Changed

@@ -156,6 +156,18 @@ int main(int argc, char **argv) {
 #endif
         append_line(out, u);
     }
+    // GMCP_FAKE_PRIORITY names a file that gets this process's priority class (decimal): a test checks that the bridge starts dedicated
+    // servers below normal priority (issue #47).
+#ifdef _WIN32
+    if (const char *pf = std::getenv("GMCP_FAKE_PRIORITY")) {
+        if (*pf) {
+            if (FILE *f = std::fopen(pf, "wb")) {
+                std::fprintf(f, "%lu", (unsigned long)GetPriorityClass(GetCurrentProcess()));
+                std::fclose(f);
+            }
+        }
+    }
+#endif
     // GMCP_FAKE_CWD names a file that gets the working directory (UTF-8): a test checks where the bridge started the game.
     const char *cwdf = std::getenv("GMCP_FAKE_CWD");
     if (cwdf && *cwdf) {
