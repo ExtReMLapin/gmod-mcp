@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(gmod_mcp VERSION 0.3.9 LANGUAGES CXX)
+project(gmod_mcp VERSION 0.3.10 LANGUAGES CXX)
 if(WIN32)
   enable_language(RC)  # version resources (gmod_mcp_version_resource)
 endif()

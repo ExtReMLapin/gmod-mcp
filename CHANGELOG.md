@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.10
 
 ### Added
 
@@ -53,6 +53,10 @@
 - **Dedicated servers are outside the FP7137 lock** (Refs #47, docs/FP7137.md): a server launch does not wait or hold the lock, a `map_load`
   sent to a server is not delayed nor counted in the 2 loads at a time, and a server loading its map no longer makes a client launch wait.
   Clients are unchanged. `instances_close {owner}` now also closes `keep: true` test servers of an earlier session.
+- **Windows version information** on `gmsv_mcpagent_win64.dll` and `gmod-mcp-bridge.exe` (right click > Properties > Details):
+  file and product version, product name, description.
+- **A tool call for a realm that does not exist answers at once** with `realm_unavailable` (no map loaded, the client realm of a
+  dedicated server). It used to wait its whole timeout first: `tests_run {realm: "both"}` waited about 500 s.
 
 ## 0.3.9
 
