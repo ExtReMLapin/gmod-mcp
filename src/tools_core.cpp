@@ -8,6 +8,7 @@
 #include "console.h"
 #include "coordinator.h"
 #include "jobs.h"
+#include "benchmode.h"
 #include "layout.h"
 #include "ljdump.h"
 #include "mcp.h"
@@ -393,6 +394,7 @@ static json status_tool(const json &args) {
            {"tmp_dir", c.tmp_dir},
            {"game_dir", c.game_dir},
            {"pending_jobs", jobs::pending()}};
+    if (c.mode == agent::Mode::Dedicated) s["bench_mode"] = benchmode::status();  // issue #46: dedicated server benchmark mode
     if (c.early_lua) {  // Issue #20: the early Lua of a test client: is its autorun file mounted (does it run before the addons)?
         json el{{"mounted", c.early_mount}};
         if (!c.early_error.empty()) el["error"] = c.early_error;

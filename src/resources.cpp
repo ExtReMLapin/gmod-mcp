@@ -31,19 +31,18 @@ std::string instructions() {
          "client_locked: no client realm while connected to a non-loopback server. (2) Effects take a frame: use wait_for / "
          "wait_frames, not guesses. (3) map_load run as a background task: wait for its result before any realm tool (an "
          "earlier call reaches the OLD map; results carry `generation`). (4) Every instance shares the game folder with the "
-         "user's own game (archived convars, data/, cookies): restore what a test changes. (5) A frozen game: status reports "
-         "it, game_terminate ends it. More: guide \"Pitfalls the instructions used to list\".\n";
-    s += "Lua files: working directory = " + c.tmp_dir +
-         " (lua/mcpagent_tmp/): if you share this disk write there, then lua_exec_file(realm, 'name.lua'); else lua_file_write.\n";
+         "user's own game (archived convars, data/, cookies): restore what a test changes. More: guide \"Pitfalls the instructions used to list\".\n";
+    s += "Lua files: if you share this disk, write them to " + c.tmp_dir +
+         " (lua/mcpagent_tmp/), then lua_exec_file(realm, 'name.lua'); else lua_file_write.\n";
     s += "Long Lua work (scans, timed tests): never loop inside lua_exec (the game freezes): use lua_job (job:step() in loops, "
          "job:progress, `return` the result); prompt write-lua-job.\n";
-    s += "Docs: api_search (what exists in each realm), wiki_search / wiki_page. Full guide: resource mcpagent://guide.\n";
+    s += "Docs: api_search (what exists per realm), wiki_search / wiki_page. Full guide: resource mcpagent://guide.\n";
     // Issue #3: live, Code Mode sessions first read a result as an object; the guide says it too, but only if it is read.
-    s += "Code Mode (calling these tools from a script): a call returns a JSON string, so JSON.parse it (accept an object too); "
-         "an error throws, e.detail.error.code / e.detail.error.message say why (guide section \"Code Mode\").\n";
+    s += "Code Mode (tools called from a script): a call returns a JSON string: JSON.parse it (accept an object too); an "
+         "error throws, e.detail.error.code / .message say why (guide \"Code Mode\").\n";
     s += "Multi-instance: instances_list; every tool accepts 'instance'. client_crashed / server_crashed = that game crashed "
          "(details.dump is for a human): relaunch and rerun; instance_hung = frozen: close it and relaunch; instances_launch "
-         "refuses with low_memory when the machine is full.\n";
+         "refuses with low_memory on a full machine.\n";
     // FP7137 (git grep FP7137: agent-facing text A1-A3, see docs/FP7137.md)
     s += "Launches and map loads (engine bug FP7137: a starting game makes the others release their GPU resources for 2-10 s, "
          "and a map load ending then crashes them): the bridge makes instances_launch and map_load wait for each other "
@@ -51,7 +50,10 @@ std::string instructions() {
          "change no map by hand meanwhile; other games can be unreachable for 15-18 s after a start. Guide \"Launches and map "
          "loads\".\n";
     s += "Testing an addon branch: lua_mount {path: <your worktree>} (or instances_launch {lua_mount}), effective at the next "
-         "map_load. Guide \"Mounted Lua folder\".";
+         "map_load. Guide \"Mounted Lua folder\".\n";
+    // Issue #46: agents reach for host_timescale first; one line, the details are in the guide and the plugin skill.
+    s += "Server-side tests: a dedicated server in benchmark mode is 15-50x faster, never host_timescale (guide \"Fast "
+         "server-side tests\").";
     return s;
 }
 
@@ -463,6 +465,28 @@ Facepunch garrysmod-issues #7137).
   (`instance_unreachable`, timeouts). That is expected: wait and retry. A dead game is `client_crashed`, not a timeout.
 - **Order.** Launch every client you need in ONE `instances_launch` call (with `map` it loads 2 at a time after the
   settle delay), then work. Avoid interleaving launches with map loads, yours or another session's.
+
+## Fast server-side tests (dedicated server, benchmark mode)
+
+Tests that only need the server realm (AI, NextBots, gamemode logic, entities, timers) run much faster on a dedicated server
+(srcds, Steam app 4020: about 300 MB and one core, against 1.6 GB for a client) in **benchmark mode**: the engine runs one tick
+per frame and stops waiting for real time, so the server runs as fast as the CPU allows (15-50x measured) while the game sees
+what it would see at real time. Claude Code's plugin skill `gmod-dedicated-server` has the whole procedure (install with SteamCMD,
+launch, pitfalls).
+
+- **Never** `host_timescale` / `host_framerate` (several ticks share one frame's budgets: NextBots update less often per game
+  second; `host_framerate` does not speed a dedicated server up at all) and never `-sv_benchmark` (it makes the system clock
+  false). Issue #46 has the measurements.
+- **Turn it on**: launch option `-mcp_bench` (dedicated servers only), or `mcpagent.bench_mode(true)` in the server realm
+  (`false` turns it off; `{keep_stressbots = true}` as second argument). The module calls the engine only after checking the code
+  of the slot (its shape, and that the ConVar it sets is `sv_stressbots`) and the flag it writes; then the server realm checks the
+  speed over 66 frames. A game update that changes any of it turns the mode off with a reason: `status.bench_mode`
+  (`supported`, `on`, `reason`) and the server realm's `bench_check` (`ticks_per_frame`, `speed`, `busy` = the CPU is the limit).
+- **Side effects**: the engine sets `sv_stressbots 1` with the mode; the module sets it back to 0. The mode sets
+  `sv_hibernate_think 1` (an empty server stops running Lua otherwise). It keeps one core busy: turn it off when idle.
+- **Write tests in game time**: `CurTime()`, timers and every game system run faster; `SysTime()` / `RealTime()` do not. Use
+  `lua_job {clock: "game"}` or the job's game-time helpers, and `CurTime()` / `engine.TickCount()` differences in your own code.
+  A human must not join such a server.
 
 ## UI input (ui_click, ui_key)
 For what has no console command: the buttons of VGUI2 dialogs ("Disconnected by the server" > Close), Derma panels, the menu's

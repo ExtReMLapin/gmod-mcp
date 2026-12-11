@@ -149,6 +149,7 @@ static bool start(lua_State *L) {
     }
     auto &cfg = agent::config();
     cfg.test_client = util::has_flag(args, "-mcp_test_client");
+    cfg.bench_requested = util::has_flag(args, "-mcp_bench");  // issue #46
     cfg.owner = launchopts::decode_owner(util::flag_value(args, "-mcp_owner", ""));  // issue #8 (G3): the launching bridge's owner label, carried in the heartbeat
     cfg.return_focus = cfg.test_client ? launchopts::parse_return_focus(util::flag_value(args, "-mcp_return_focus", "")) : 0;  // never for the user's own game
     // Issue #10: convars instances_launch {commands, launch_args, fps_max} may change; only names are kept (checked again here).

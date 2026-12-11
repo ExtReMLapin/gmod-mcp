@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **Dedicated server benchmark mode** (Refs #46): `-mcp_bench` on a dedicated server's command line, or `mcpagent.bench_mode(true)` in
+  its server realm, makes the engine run one tick per frame without waiting for real time (IVEngineServer::SetDedicatedServerBenchmarkMode):
+  server-side tests run 15-50x faster with the results they have at real time, unlike `host_timescale`. The module calls the engine slot
+  only after checking its code (shape, the ConVar it sets is `sv_stressbots`, the flag it writes reads back), then the server realm checks
+  the speed (one tick per frame, faster than real time unless the CPU is the limit); anything unexpected turns the mode off with a reason
+  in `status.bench_mode` / `bench_check`. It puts `sv_stressbots` back to 0 and sets `sv_hibernate_think 1`. Windows and Linux x86-64.
+- **Plugin skill `gmod-dedicated-server`** and a guide section "Fast server-side tests": when to use a dedicated server, installing one
+  with SteamCMD, benchmark mode, writing tests in game time; the server instructions point to them and say never to use
+  `host_timescale` / `host_framerate`.
+
 ## 0.3.9
 
 ### Changed

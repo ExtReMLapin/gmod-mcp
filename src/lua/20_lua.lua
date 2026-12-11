@@ -175,6 +175,7 @@ function H.status(args)
 		if A.realm == "server" then
 			s.dedicated = game.IsDedicated()
 			s.singleplayer = game.SinglePlayer()
+			if A.bench_last_check then s.bench_check = A.bench_last_check end  -- issue #46 (85_bench.lua)
 		else
 			s.local_player_valid = IsValid(LocalPlayer())
 		end

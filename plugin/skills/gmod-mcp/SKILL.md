@@ -217,6 +217,11 @@ The same module works in a Garry's Mod dedicated server (Steam app **4020**, a s
 when the user works on a server-side addon or gamemode, or asks for a dedicated server. Only the server realm exists
 there (no menu, no client, no screenshots).
 
+For **server-side tests** (AI, gamemode logic, entities: anything that needs no client), read the skill
+`gmod-dedicated-server` first: `instances_launch {kind: "srcds", bench: true}` starts a server that runs them 15-50x
+faster than a client, and it says how to write tests that stay valid at that speed. Never speed tests up with
+`host_timescale`.
+
 **Install the server** (ask first: it is a download of several GB, and the user picks the folder). With SteamCMD
 (https://developer.valvesoftware.com/wiki/SteamCMD), in a folder of its own:
 

@@ -1549,5 +1549,56 @@ do
 	check(r.ok and names.prnit and names.expect and r.result.notes == nil, "lua_check: expect stays unknown in a normal file")
 end
 
+-- Issue #46: the benchmark mode's Lua side (85_bench.lua): the verdict of the speed check, and mcpagent.bench_mode's calls to the
+-- module (stubbed natives) with the temporary check timer.
+do
+	local calls, refused, timers = {}, nil, {}
+	local nat = A.native
+	nat.bench_mode = function(on, keep) calls[#calls + 1] = { on, keep } return J.encode({ ok = true, on = on, stressbots_reset = not keep }) end
+	nat.bench_refuse = function(why) refused = why end
+	nat.frames = nat.frames or function() return 0 end
+	local frame, clock, curtime, ticks = 0, 0, 0, 0
+	local frames0, sys0, cur0, eng0, timer0, mcp_print = nat.frames, SysTime, CurTime, engine, timer, MsgN
+	nat.frames = function() return frame end
+	local cpu = 0
+	nat.thread_cpu = function() return cpu end
+	SysTime = function() return clock end
+	CurTime = function() return curtime end
+	engine = { TickCount = function() return ticks end, TickInterval = function() return 0.015 end }
+	timer = { Create = function(n, d, r, f) timers[n] = f end, Remove = function(n) timers[n] = nil end, Simple = function() end }
+	MsgN = function() end
+	assert(loadfile(dir .. "/85_bench.lua"))()
+	local V = A.bench_verdict
+	local v = V(66, 66, 0.05, 0.99, 0.05)
+	check(v.ok and not v.busy and math.abs(v.speed - 19.8) < 0.01, "bench verdict: 1 tick per frame, 20x real time is a pass")
+	v = V(66, 66, 0.99, 0.99, 0.05)
+	check(not v.ok and v.reason:find("frame limiter", 1, true), "bench verdict: 1x real time with an idle main thread = the limiter still waits")
+	v = V(66, 132, 0.05, 1.98, 0.05)
+	check(not v.ok and v.reason:find("2.00 ticks per frame", 1, true), "bench verdict: 2 ticks per frame is a failure")
+	v = V(66, 66, 1.5, 0.99, 1.45)
+	check(v.ok and v.busy, "bench verdict: slower than real time with a busy main thread is the CPU limit, not a failure")
+	check(not V(66, 66, 0.99, 0.99, nil).ok, "bench verdict: 1x real time and no CPU figure is refused")
+	check(not V(0, 0, 0, 0, 0).ok, "bench verdict: no frame is a failure")
+	local r = mcpagent.bench_mode(true)
+	check(r.ok and r.on and r.checking_frames == 66 and calls[1][1] == true and calls[1][2] == false, "bench_mode(true): the module is called, the check starts")
+	check(timers.mcpagent_bench_check ~= nil, "bench_mode(true): a temporary check timer exists")
+	-- 66 frames at 1 tick per frame, 20x real time: the timer removes itself, nothing refused.
+	frame, ticks, clock, curtime = 66, 66, 0.05, 0.99
+	timers.mcpagent_bench_check()
+	check(timers.mcpagent_bench_check == nil and refused == nil and A.bench_status().check.ok, "bench check passes and removes its timer")
+	-- A second run where the engine still waits for real time: refused through the module.
+	frame, ticks, clock, curtime = 0, 0, 0, 0
+	mcpagent.bench_mode(true)
+	frame, ticks, clock, curtime, cpu = 66, 66, 0.99, 0.99, 0.02
+	timers.mcpagent_bench_check()
+	check(refused and refused:find("speed check failed", 1, true), "bench check failure turns the mode off through the module")
+	r = mcpagent.bench_mode(false, {})
+	check(r.ok and calls[#calls][1] == false and A.bench_status().check == nil, "bench_mode(false): off, no check left")
+	mcpagent.bench_mode(true, { keep_stressbots = true })
+	check(calls[#calls][2] == true, "bench_mode keep_stressbots is passed to the module")
+	nat.frames, SysTime, CurTime, engine, timer, MsgN = frames0, sys0, cur0, eng0, timer0, mcp_print
+	nat.bench_mode, nat.bench_refuse, nat.thread_cpu = nil, nil, nil
+end
+
 print(string.format("runtime_test: %d passed, %d failed", passes, fails))
 os.exit(fails == 0 and 0 or 1)
