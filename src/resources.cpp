@@ -472,7 +472,8 @@ Tests that only need the server realm (AI, NextBots, gamemode logic, entities, t
 (srcds, Steam app 4020: about 300 MB and one core, against 1.6 GB for a client) in **benchmark mode**: the engine runs one tick
 per frame and stops waiting for real time, so the server runs as fast as the CPU allows (15-50x measured) while the game sees
 what it would see at real time. Claude Code's plugin skill `gmod-dedicated-server` has the whole procedure (install with SteamCMD,
-launch, pitfalls).
+launch, pitfalls). On Windows with WSL 2, the Linux server inside WSL runs these tests about 2x faster than the Windows server
+(skill section "Linux server in WSL").
 
 - **Never** `host_timescale` / `host_framerate` (several ticks share one frame's budgets: NextBots update less often per game
   second; `host_framerate` does not speed a dedicated server up at all) and never `-sv_benchmark` (it makes the system clock

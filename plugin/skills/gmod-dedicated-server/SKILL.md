@@ -43,6 +43,20 @@ never updates by itself. The launch result compares both (`PatchVersion` of each
 not valid: ask the user, then run the command it gives (the same `app_update 4020 -beta x86-64 validate` as the
 install, in the same folder; SteamCMD updates itself when it starts). Check it at least once per testing session.
 
+**Linux server in WSL: about twice as fast.** On Windows with WSL 2, the Linux build of the server runs benchmark-mode
+tests about 2x faster than the Windows build on the same machine (measured 2026-12-11, both servers at the same time,
+gm_construct, no player: median 361x real time in WSL against 175x on Windows; the Windows server still pauses about a
+fifth of each frame, and each frame costs more). Prefer it when `wsl --status` shows a distribution and the tests are
+long:
+
+- Install inside the distribution with the Linux SteamCMD, same command and branch (`+app_update 4020 -beta x86-64
+  validate`); copy the Linux module (`gmsv_mcpagent_linux64.dll`) into `garrysmod/lua/bin/`.
+- Launch inside WSL: `./srcds_run_x64 -console -mcp -mcp_bench -mcpport <port> +sv_lan 1 +maxplayers 2 +map <map>`.
+  Keep stdin open (for example `sleep <seconds> | ./srcds_run_x64 ...`), or the console reads end-of-file and quits.
+- The module answers only on 127.0.0.1 inside WSL: from Windows the port does not answer today. Call it from inside WSL
+  (a small script, with the token in `$XDG_CONFIG_HOME/gmod-mcp/token`, or `~/.config/gmod-mcp/token`).
+- Stop only your own server (by its port in the command line) and keep the server on the game's version, as above.
+
 ## 2. No server installed (`srcds_not_found`)
 
 The error lists the places searched. Ask the user once, with the size (several GB) and the folder they want:
