@@ -114,6 +114,29 @@ static void test_cmdline() {
     CHECK(!cmdline::leave_game_first("echo killserver"));
     CHECK(!cmdline::leave_game_first("killserver_x"));
     CHECK(!cmdline::leave_game_first(""));
+    // Issue #47: the lines the engine prints when it refuses a command (the texts are in engine.dll: cheat command / cheat cvar
+    // without sv_cheats, forbidden command, replicated cvar, cheats off, unknown command). `kind` classifies, `name` is the command.
+    {
+        cmdline::Refusal r;
+        CHECK(cmdline::console_refusal("Can't use cheat command ai_disable in multiplayer, unless the server has sv_cheats set to 1.", r) &&
+              r.kind == "cheat_command" && r.name == "ai_disable");
+        CHECK(cmdline::console_refusal("Can't use cheat cvar sv_stressbots in multiplayer, unless the server has sv_cheats set to 1.", r) &&
+              r.kind == "cheat_cvar" && r.name == "sv_stressbots");
+        CHECK(cmdline::console_refusal("Can't use command quit in multiplayer.", r) && r.kind == "command_refused" && r.name == "quit");
+        CHECK(cmdline::console_refusal("Can't change replicated ConVar sv_gravity from console of client, only server operator can change its value", r) &&
+              r.kind == "replicated_cvar" && r.name == "sv_gravity");
+        CHECK(cmdline::console_refusal("Convar mat_fullbright is marked as cheat and cheats are off", r) && r.kind == "cheat_cvar" && r.name == "mat_fullbright");
+        CHECK(cmdline::console_refusal("Unknown command: pba_typo", r) && r.kind == "unknown_command" && r.name == "pba_typo");
+        CHECK(cmdline::console_refusal("Unknown command \"Other\"", r) && r.kind == "unknown_command" && r.name == "other");
+        // Not refusals: other texts that look alike, an engine line quoted inside another, empty and long lines.
+        CHECK(!cmdline::console_refusal("Can't use $bumpmap with $seamless_scale for lightmappedgeneric_dx8.  Implicitly disabling $bumpmap: x", r));
+        CHECK(!cmdline::console_refusal("echo Can't use cheat command x in multiplayer, unless the server has sv_cheats set to 1.", r));
+        CHECK(!cmdline::console_refusal("[ERROR] lua/x.lua:3: Unknown command: y", r));
+        CHECK(!cmdline::console_refusal("", r));
+        CHECK(!cmdline::console_refusal("Can't use cheat command ", r));
+        CHECK(!cmdline::console_refusal("Unknown command: ", r));
+        CHECK(!cmdline::console_refusal(std::string(5000, 'x'), r));
+    }
     CHECK(cmdline::own_log_line("[mcpagent] initialize (protocol 2026-07-28)"));
     CHECK(!cmdline::own_log_line("x [mcpagent] y"));
     CHECK(!cmdline::own_log_line("pba_enable = 1"));
@@ -1991,6 +2014,106 @@ static void test_job_cross_realm() {
     std::string err;
     json p = prompts::get("write-lua-job", json{{"goal", "x"}}, err);
     CHECK(err.empty() && p.dump().find("job:call(") != std::string::npos && p.dump().find("job:dt()") != std::string::npos);
+}
+
+// Issue #47: a command the engine refuses (cheat command or cvar without sv_cheats, unknown command) only prints a line in the
+// console, and the call that ran it reports success. The line becomes an entry of errors_since (realm "console", with `refusal` and
+// `command`), so the `new_errors` of lua_job / lua_exec / tests_run, and errors_since, show it with no extra call.
+static void test_console_refusals() {
+    if (mcp::tools().empty()) tools::register_all();
+    static bool registered = false;
+    if (!registered) {
+        registered = true;
+        mcp::register_tool({"zz_probe_console", "Probe", "Test only: prints console lines.", json::parse(R"({"properties": {"lines": {"type": "array"}}})"),
+                            json::object(), [](const json &a) {
+                                for (const auto &l : a.value("lines", json::array())) console::push_line("message", l.get<std::string>());
+                                return tools::ok(json{{"done", true}});
+                            }});
+        mcp::set_reports_new_errors("zz_probe_console");
+    }
+    const std::string cheat = "Can't use cheat command ai_disable in multiplayer, unless the server has sv_cheats set to 1.";
+    console::errors_clear();
+    agent::note_map_load_start("gm_refusal");
+    // A call that runs a refused command: its result says so.
+    json r = mcp::call_tool("zz_probe_console", json{{"lines", json::array({"hello", cheat, "Unknown command: pba_typo"})}});
+    const json &sc = r["structuredContent"];
+    CHECK(sc.contains("new_errors") && sc["new_errors"].value("count", 0) == 2);
+    if (sc.contains("new_errors") && sc["new_errors"]["groups"].size() == 2) {
+        bool saw_cheat = false;
+        for (const auto &g : sc["new_errors"]["groups"])
+            if (g.value("message", "") == cheat) saw_cheat = g.value("realm", "") == "console" && g.value("refusal", "") == "cheat_command";
+        CHECK(saw_cheat);
+    } else {
+        CHECK(false);
+    }
+    // The tools that run code say where refusals show up.
+    const mcp::Tool *es = mcp::find_tool("errors_since");
+    CHECK(es != nullptr && es->description.find("refused a command") != std::string::npos && es->description.find("\"console\"") != std::string::npos);
+    json gd = resources::read("mcpagent://guide");
+    std::string guide = gd.is_object() && gd.contains("text") ? gd["text"].get<std::string>() : "";
+    CHECK(guide.find("Refused commands (Issue #47)") != std::string::npos && guide.find("cheat_command") != std::string::npos &&
+          guide.find("sv_cheats") != std::string::npos);
+    // errors_since lists them with the command and the kind, grouped or raw.
+    json raw = mcp::call_tool("errors_since", json{{"cursor", 0}, {"group_by", "none"}})["structuredContent"];
+    CHECK(raw["errors"].size() == 2 && raw["errors"][0].value("realm", "") == "console" && raw["errors"][0].value("command", "") == "ai_disable" &&
+          raw["errors"][0].value("refusal", "") == "cheat_command" && raw["errors"][1].value("refusal", "") == "unknown_command");
+    json grouped = mcp::call_tool("errors_since", json{{"cursor", 0}})["structuredContent"];
+    CHECK(grouped["groups"].size() == 2 && grouped["groups"][0].value("refusal", "") != "");
+    // Lines that are not refusals add nothing.
+    uint64_t c = console::errors_cursor();
+    mcp::call_tool("zz_probe_console", json{{"lines", json::array({"Can't use $envmap with x", "plain line", "echo " + cheat})}});
+    CHECK(console::errors_cursor() == c);
+    // A flood of the same refusal (a loop that runs the command every frame) cannot push the real Lua errors out of the 2000 kept.
+    console::errors_clear();
+    console::push_error(json{{"realm", "server"}, {"message", "lua/real.lua:1: real error"}});
+    json lines = json::array();
+    for (int i = 0; i < 500; ++i) lines.push_back(cheat);
+    json fr = mcp::call_tool("zz_probe_console", json{{"lines", lines}});
+    // ...and the summary of the call says that its count is partial.
+    CHECK(fr["structuredContent"].contains("new_errors") && fr["structuredContent"]["new_errors"]["groups"].size() == 1 &&
+          fr["structuredContent"]["new_errors"]["groups"][0].value("suppressed", 0) >= 400);
+    json flood = mcp::call_tool("errors_since", json{{"cursor", 0}, {"group_by", "none"}, {"limit", 1000}})["structuredContent"];
+    CHECK(flood["errors"].size() <= 25 && flood["errors"][0].value("message", "") == "lua/real.lua:1: real error");
+    json fg = mcp::call_tool("errors_since", json{{"cursor", 0}})["structuredContent"];
+    bool counted = false;  // what was not kept is counted, not lost silently
+    for (const auto &g : fg["groups"])
+        if (g.value("message", "") == cheat) counted = g.value("count", 0) + g.value("suppressed", 0) >= 20;
+    CHECK(counted);
+    console::errors_clear();
+}
+
+// Issue #46: a server in benchmark mode runs 15-50x faster than real time, and job:sleep / job:elapsed / job:wait / job:dt count REAL
+// seconds. The lua_job argument `clock: "game"`, the game-clock helpers, and what an agent reads about them (lua_job description,
+// write-lua-job prompt, guide).
+static void test_job_game_clock() {
+    if (mcp::tools().empty()) tools::register_all();
+    const mcp::Tool *job = mcp::find_tool("lua_job");
+    CHECK(job != nullptr);
+    if (job) {
+        const json &clock = job->input_schema["properties"]["clock"];
+        CHECK(clock.is_object() && clock.value("type", "") == "string" && clock["enum"] == json::array({"real", "game"}));
+        CHECK(job->description.find("sleep_game") != std::string::npos && job->description.find("clock") != std::string::npos);
+        CHECK(job->description.find("real") != std::string::npos);
+        // A bad clock is refused before anything runs.
+        json r = mcp::call_tool("lua_job", json{{"code", "return 1"}, {"clock", "fast"}});
+        CHECK(r.value("structuredContent", json::object()).value("error", json::object()).value("code", "") == "invalid_params");
+    }
+    std::string err;
+    json p = prompts::get("write-lua-job", json{{"goal", "x"}}, err);
+    CHECK(err.empty() && p.dump().find("sleep_game") != std::string::npos && p.dump().find("faster than real time") != std::string::npos);
+    json gd = resources::read("mcpagent://guide");
+    std::string guide = gd.is_object() && gd.contains("text") ? gd["text"].get<std::string>() : "";
+    CHECK(guide.find("job:sleep_game(") != std::string::npos && guide.find("job:game_elapsed()") != std::string::npos &&
+          guide.find("job:ticks(") != std::string::npos && guide.find("game_elapsed_s") != std::string::npos &&
+          guide.find("clock: \"game\"") != std::string::npos);
+    // The result schemas know the new timing fields.
+    for (const char *tool : {"lua_job", "lua_job_status"}) {
+        const mcp::Tool *t = mcp::find_tool(tool);
+        CHECK(t != nullptr);
+        if (!t) continue;
+        std::string os = t->output_schema.dump();
+        CHECK(os.find("game_elapsed_s") != std::string::npos && os.find("\"ticks\"") != std::string::npos);
+    }
 }
 
 // Issue #8: frame rate over a time window, hung / stalled assessment, how long the frame rate stayed low.
@@ -4571,6 +4694,8 @@ int main(int argc, char **argv) {
     test_close_names();
     test_job_ids();
     test_job_cross_realm();
+    test_job_game_clock();
+    test_console_refusals();
     test_lua_mount_paths();
     test_fs_vtable_layout();
     test_issue9_mount_reload();

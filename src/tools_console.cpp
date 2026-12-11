@@ -318,11 +318,13 @@ static std::vector<json> group_errors(const json &errors) {
             if (!hook.empty()) groups[it->second]["hook"] = hook;
             json hs = console::hook_stack_of(msg);
             if (hs.is_array() && !hs.empty()) groups[it->second]["stack"] = hs;
+            if (e.contains("refusal")) groups[it->second]["refusal"] = e["refusal"];  // Issue #47: a command the engine refused
             if (e.contains("addon")) groups[it->second]["addon"] = e["addon"];
             if (e.contains("addon_id")) groups[it->second]["addon_id"] = e["addon_id"];
         }
         json &g = groups[it->second];
         g["count"] = g["count"].get<int>() + 1;
+        if (e.contains("suppressed")) g["suppressed"] = g.value("suppressed", 0) + e.value("suppressed", 0);
         g["last_seq"] = e.value("seq", 0);
         g["last_time"] = e.value("time", 0.0);
         std::string m = agent::map_of_load(e.value("map_load", (uint64_t)0));
@@ -467,6 +469,8 @@ json new_errors_since(uint64_t from) {
         for (const auto &x : g["realms"]) realm += (realm.empty() ? "" : "+") + x.get<std::string>();
         json e{{"message", msg}, {"count", g["count"]}, {"realm", realm}};
         if (g.contains("source")) e["source"] = g["source"];
+        if (g.contains("refusal")) e["refusal"] = g["refusal"];
+        if (g.value("suppressed", 0) > 0) e["suppressed"] = g["suppressed"];  // refusals not kept (a flood): the count is partial
         out.push_back(std::move(e));
     }
     return json{{"count", errs.size()}, {"groups", out}, {"more_groups", groups.size() > kMaxGroups ? groups.size() - kMaxGroups : 0},
@@ -626,7 +630,8 @@ void register_console() {
                         "last_time, stack}], groups_total, next_cursor, lost}, most frequent first, 20 groups unless "
                         "`limit`. group_by: \"none\" gives the raw list {errors: [{seq, realm, message, stack, "
                         "addon, time, map}], ...}. Filters: since_map_load, source / exclude_source (a file prefix "
-                        "such as \"lua/my_addon/client/\"), pattern / exclude_pattern (a regex on the message).\n"
+                        "such as \"lua/my_addon/client/\"), pattern / exclude_pattern (a regex on the message). Also lists the console lines "
+                        "where the engine refused a command (cheat command without sv_cheats, unknown command): realm \"console\", refusal, command.\n"
                         "Details: guide, Tool details, errors_since.",
                         json{{"properties", {{"cursor", {{"type", "integer"}, {"minimum", 0}, {"description", "Start here (default 0 = the oldest kept error)."}}},
                                              {"limit", {{"type", "integer"}, {"minimum", 1}, {"maximum", 2000}, {"description", "Max groups (default 20), or errors with "

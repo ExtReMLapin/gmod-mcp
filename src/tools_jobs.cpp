@@ -18,7 +18,8 @@ static const char *kJobProtocol =
     "in loops, job:progress(done, total, msg), job:yield() / job:frames(n) / job:sleep(s) / job:wait(fn), "
     "job:report(value), job:elapsed(), job:dt() (real seconds since the last resume: not FrameTime()), "
     "job:call(realm, code) (runs code in ANOTHER realm right now and returns its values), job.args; `return value` "
-    "ends it. Realm server by default; `code` or `path`. timeout_s (default 300) cancels a job still running. "
+    "ends it. job:sleep/elapsed/wait/dt count REAL seconds: when the server may run faster than real time, wait in game time "
+    "(job:sleep_game(s), job:game_elapsed(), job:ticks(n)) or pass clock:\"game\". Realm server by default; `code` or `path`. timeout_s (default 300) cancels a job still running. "
     "Errors: lua_syntax_error, lua_error, realm_reset (map change), cancelled, timeout. With timeout_s >= 15 it runs "
     "as a background task and the result is delivered ONCE (a later lua_job_status answers not_found with "
     "details.delivered_at); async: true returns the job id at once: follow with lua_job_status (wait_s >= 15 comes "
@@ -45,6 +46,13 @@ static void add_report_window(json &out, const json &s, bool final_result) {
     }
 }
 
+// Issue #46: the game clock and the engine ticks since the job started, next to elapsed_s (absent in the menu realm): their ratio
+// to elapsed_s is the speed of the server.
+static void add_game_timing(json &out, const json &s) {
+    if (s.contains("game_elapsed_s")) out["game_elapsed_s"] = s["game_elapsed_s"];
+    if (s.contains("ticks")) out["ticks"] = s["ticks"];
+}
+
 // Final result of a finished job (from job_poll), shared by lua_job and lua_job_status.
 static json job_result(const json &s, const json &args) {
     std::string state = s.value("state", "running");
@@ -54,6 +62,7 @@ static json job_result(const json &s, const json &args) {
                  {"reports", s.value("reports", json::array())}, {"output", s.value("output", "")},
                  {"frames", s["frames"]}, {"resumes", s["resumes"]}, {"cpu_ms", s["cpu_ms"]}, {"elapsed_s", s["elapsed_s"]},
                  {"generation", s.value("generation", json())}};
+        add_game_timing(out, s);
         if (s.contains("blocked_console_commands")) {  // issue #11: RunConsoleCommand of a command the engine blocks from Lua
             out["blocked_console_commands"] = s["blocked_console_commands"];
             out["warning"] = s.value("warning", "");
@@ -75,6 +84,7 @@ static json job_result(const json &s, const json &args) {
         json e = s.value("error", json::object());
         json details{{"job_id", id}, {"traceback", s.value("traceback", "")}, {"reports", s.value("reports", json::array())},
                      {"output", s.value("output", "")}, {"frames", s["frames"]}, {"elapsed_s", s["elapsed_s"]}};
+        add_game_timing(details, s);
         add_report_window(details, s, true);
         return agent::err(e.value("code", "lua_error"), e.value("message", "job failed"), details);
     }
@@ -132,7 +142,7 @@ static json lua_job_tool(const json &args) {
     bool async = args.value("async", false);
     json p{{"code", code}, {"chunkname", args.value("chunkname", chunk)}, {"args", args.value("args", json::object())},
            {"slice_ms", args.value("slice_ms", 8.0)}, {"fresh_env", args.value("fresh_env", false)}, {"async", async}};
-    for (const char *k : {"resume_limit_s", "jit", "depth", "limit", "max_string", "hook_guard"})
+    for (const char *k : {"resume_limit_s", "jit", "depth", "limit", "max_string", "hook_guard", "clock"})
         if (args.contains(k)) p[k] = args[k];
     json start = agent::rt(realm, "job_start", p);
     if (!start.value("ok", false)) return start;
@@ -255,6 +265,7 @@ static json lua_job_status_tool(const json &args) {
             if (f.value("state", "running") != "running") return job_result(f, args);
             json out{{"job_id", id}, {"state", "running"}, {"frames", f["frames"]}, {"elapsed_s", f["elapsed_s"]},
                      {"cpu_ms", f.value("cpu_ms", json())}, {"progress", f.value("progress", json())}, {"chunkname", f.value("chunkname", json())}};
+            add_game_timing(out, f);
             add_report_window(out, f, false);
             if (f.contains("reports") && f["reports"].is_array() && !f["reports"].empty()) out["reports"] = f["reports"];
             // elapsed_s is the job's own age, not the time this call waited.
@@ -301,6 +312,9 @@ void register_jobs() {
                 {"resume_limit_s", {{"type", "number"}, {"minimum", 0.1}, {"maximum", 600},
                                     {"description", "Abort a resume running this long without yielding (best effort; "
                                                     "the script is then interpreted)."}}},
+                {"clock", {{"type", "string"}, {"enum", json::array({"real", "game"})},
+                           {"description", "\"game\": job:sleep, job:elapsed, job:wait's timeout and job:dt count game seconds (CurTime), "
+                                           "valid at any server speed (default \"real\"; not in the menu realm)."}}},
                 {"async", {{"type", "boolean"},
                            {"description", "true: return the job id at once (poll with lua_job_status)."}}},
                 {"fresh_env", {{"type", "boolean"},

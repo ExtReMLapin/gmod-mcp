@@ -13,6 +13,26 @@
 - **Plugin skill `gmod-dedicated-server`** and a guide section "Fast server-side tests": when to use a dedicated server, installing one
   with SteamCMD, benchmark mode, writing tests in game time; the server instructions point to them and say never to use
   `host_timescale` / `host_framerate`.
+- **Game-clock helpers for `lua_job`, valid when the server runs faster than real time** (Refs #46). `job:sleep`, `job:elapsed`,
+  `job:wait`'s timeout and `job:dt` count REAL seconds (SysTime): on a server that runs 15-50x faster (benchmark mode,
+  `host_timescale`) a job that waits "1.5 s for the smoke to appear" looks at the world long after it is gone. New:
+  `job:sleep_game(s)` (resumes once `CurTime()` advanced `s`), `job:game_elapsed()` (`CurTime()` since the start),
+  `job:ticks(n)` (resumes after `n` engine ticks), `job:wait(fn, timeout, {game = true})` (timeout in game seconds), and
+  `job:real_elapsed()`. The new `clock: "game"` argument of `lua_job` (default `"real"`, unchanged) makes the plain `job:sleep`,
+  `job:elapsed`, `job:wait` timeout and `job:dt` count game seconds, so an existing job works unchanged at any speed.
+  `resume_limit_s`, `slice_ms` and `timeout_s` stay in real time (they protect the real CPU). The menu realm has no game clock:
+  `clock: "game"` and the game helpers answer `invalid_params` there. `lua_job` and `lua_job_status` results carry
+  `game_elapsed_s` and `ticks` (engine ticks since the start) next to `elapsed_s`, so the speed is visible. The `lua_job`
+  description, the `write-lua-job` prompt and the guide say that `job:sleep` / `job:elapsed` are real time.
+- **A command the engine refuses is no longer invisible** (Refs #47). `Can't use cheat command ai_disable in multiplayer, unless the
+  server has sv_cheats set to 1.`, `Can't use cheat cvar ...`, `Can't use command ...`, `Can't change replicated ConVar ...`,
+  `Convar ... is marked as cheat and cheats are off` and `Unknown command: x` only printed a console line, and the call that ran the
+  command reported success. Each such line is now an entry of `errors_since` (`realm: "console"`, with `refusal`: `cheat_command`,
+  `cheat_cvar`, `command_refused`, `replicated_cvar`, `cheat_range` or `unknown_command`, and `command`), so the `new_errors` summary
+  of `lua_job`, `lua_exec`, `lua_exec_file`, `tests_run`, `lua_reload` and `map_load` lists it with no extra call. A refusal repeated
+  every frame is capped at 20 entries per message per 10 s (the rest is counted in `suppressed`), so it cannot push the Lua errors
+  out of the 2000 kept. `lua_exec` waits two frames when its code queued console commands (`RunConsoleCommand` runs at the end of the
+  frame), so a refusal shows in its own `new_errors`.
 
 ## 0.3.9
 
