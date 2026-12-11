@@ -149,10 +149,10 @@ json build(const std::string &tool) {
                               {"engine_serves_folder", nullable("boolean")}, {"engine_serves", Obj}, {"folder_missing", B}});
         // --- jobs
         s["lua_job"] = obj({{"job_id", S}, {"state", S}, {"realm", S}, {"generation", N}, {"concurrent_jobs", ANYS}, {"values", ANYS},
-                            {"n", N}, {"reports", ANYS}, {"output", S}, {"frames", N}, {"resumes", N}, {"cpu_ms", N}, {"elapsed_s", N},
+                            {"n", N}, {"reports", ANYS}, {"output", S}, {"frames", N}, {"resumes", N}, {"cpu_ms", N}, {"elapsed_s", N}, {"game_elapsed_s", N}, {"ticks", N},
                             {"truncated", N}, {"reports_dropped", N}, {"reports_truncated", N}, {"projected", STRS}, {"fields_note", S}, {"blocked_console_commands", STRS}, {"include_failed", STRS}, {"new_errors", new_errors()}},
                            {"job_id"});
-        s["lua_job_status"] = obj({{"job_id", S}, {"state", S}, {"frames", N}, {"elapsed_s", N}, {"jobs", ANYS}, {"generation", N},
+        s["lua_job_status"] = obj({{"job_id", S}, {"state", S}, {"frames", N}, {"elapsed_s", N}, {"game_elapsed_s", N}, {"ticks", N}, {"jobs", ANYS}, {"generation", N},
                                    {"values", ANYS}, {"n", N}, {"reports", ANYS}, {"output", S}, {"resumes", N}, {"cpu_ms", N},
                                    {"truncated", N}, {"reports_from", N}, {"reports_total", N}, {"reports_already_delivered", N}, {"reports_note", S}, {"progress", ANY}, {"projected", STRS}, {"fields_note", S}, {"blocked_console_commands", STRS}, {"include_failed", STRS},
                                    {"waited_s", N}, {"wait_s", N}, {"stopped", S}});

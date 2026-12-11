@@ -205,6 +205,117 @@ do
 	check(math.abs((v[4] or 0) - 2.45) < 1e-6, "Issue #31: job:dt() after a sleep is the whole interval")
 end
 
+-- Issue #46: on a server that runs faster than real time (benchmark mode), job:sleep / job:elapsed / job:wait / job:dt count
+-- REAL seconds (SysTime) while the game runs 15-50x faster. The game-clock helpers (job:sleep_game, job:game_elapsed, job:ticks,
+-- job:wait {game = true}) and `clock: "game"` count CurTime() instead. The clocks are driven by hand here: `sys` is the real
+-- clock, `cur` the game clock, `tick` the engine tick counter.
+do
+	local real_sys, real_cur, real_engine = SysTime, CurTime, engine
+	local sys, cur, tick = 1000, 50, 0
+	SysTime = function() return sys end
+	CurTime = function() return cur end
+	engine = { TickCount = function() return tick end }
+	local function advance(real_s, game_s, ticks)
+		sys, cur, tick = sys + real_s, cur + game_s, tick + (ticks or 0)
+		H.job_tick()
+	end
+	local function state(id) return call("job_poll", { id = id, peek = true }).result.state end
+
+	-- job:sleep_game(s) resumes once CurTime() advanced s, however much real time passed.
+	local st = call("job_start", { code = "job:sleep_game(2) return 'woke'" })
+	advance(0.1, 0.0)  -- first resume: starts the sleep
+	advance(100, 1.0)  -- 100 real seconds, 1 game second
+	check(state(st.result.id) == "running", "Issue #46: sleep_game(2) still sleeps after 100 real s and 1 game s")
+	advance(0.01, 1.5)
+	check(state(st.result.id) == "done", "Issue #46: sleep_game(2) wakes once the game clock advanced 2 s")
+
+	-- job:game_elapsed() is CurTime() since the job started.
+	st = call("job_start", { code = "job:sleep_game(3) return job:game_elapsed(), job:elapsed()" })
+	advance(0.1, 0.0) advance(1, 3.5)
+	local out = call("job_poll", { id = st.result.id })
+	check(out.ok and out.result.state == "done" and math.abs(out.result.values[1] - 3.5) < 1e-6, "Issue #46: job:game_elapsed() counts CurTime")
+	check(out.ok and math.abs(out.result.values[2] - 1.1) < 1e-6, "Issue #46: job:elapsed() still counts real seconds by default")
+	check(out.ok and math.abs(out.result.game_elapsed_s - 3.5) < 1e-6 and out.result.ticks == 0,
+		"Issue #46: the result reports game_elapsed_s and ticks next to elapsed_s")
+
+	-- job:ticks(n) resumes after n engine ticks.
+	st = call("job_start", { code = "job:ticks(5) return 'ticked'" })
+	advance(0.1, 0.1, 0)
+	advance(0.1, 0.1, 4)
+	check(state(st.result.id) == "running", "Issue #46: ticks(5) waits after 4 ticks")
+	advance(0.1, 0.1, 1)
+	out = call("job_poll", { id = st.result.id })
+	check(out.ok and out.result.state == "done" and out.result.ticks == 5, "Issue #46: ticks(5) resumes after 5 engine ticks, and the result counts them")
+
+	-- job:wait(cond, timeout, {game = true}): the timeout is in game seconds.
+	st = call("job_start", { code = "return job:wait(function() return false end, 2, { game = true })" })
+	advance(0.1, 0.0)
+	advance(100, 1.0)
+	check(state(st.result.id) == "running", "Issue #46: wait {game = true} does not time out after 100 real s (1 game s)")
+	advance(0.1, 1.5)
+	out = call("job_poll", { id = st.result.id })
+	check(out.ok and out.result.state == "done" and out.result.values[1] == false, "Issue #46: wait {game = true} times out after 2 game seconds")
+	-- Without the option the timeout stays real.
+	st = call("job_start", { code = "return job:wait(function() return false end, 2)" })
+	advance(0.1, 0.0)
+	advance(100, 0.0)
+	out = call("job_poll", { id = st.result.id })
+	check(out.ok and out.result.state == "done" and out.result.values[1] == false, "Issue #46: wait without {game = true} times out in real seconds")
+
+	-- clock = "game": the plain helpers use the game clock; the job's CPU guard stays real.
+	st = call("job_start", { code = "local d = job:dt() job:sleep(2) return job:elapsed(), job:dt(), job:wait(function() return false end, 1)", clock = "game" })
+	check(st.ok, "Issue #46: clock \"game\" accepted")
+	advance(0.1, 0.5)
+	advance(100, 1.0)
+	check(state(st.result.id) == "running", "Issue #46: clock game: job:sleep(2) counts game seconds")
+	advance(0.1, 1.5)  -- game elapsed since the start: 3.0; the sleep ended; the dt of this resume is 2.5 game s
+	advance(100, 0.4)
+	check(state(st.result.id) == "running", "Issue #46: clock game: job:wait timeout counts game seconds")
+	advance(0.1, 0.7)
+	out = call("job_poll", { id = st.result.id })
+	local v = out.ok and out.result.values or {}
+	check(out.ok and out.result.state == "done" and math.abs(v[1] - 3.0) < 1e-6 and math.abs(v[2] - 2.5) < 1e-6 and v[3] == false,
+		"Issue #46: clock game: job:elapsed() and job:dt() count CurTime (" .. tostring(v[1]) .. ", " .. tostring(v[2]) .. ")")
+	-- A job at clock "real" is unchanged: 100 real seconds end a 2 s job:sleep.
+	st = call("job_start", { code = "job:sleep(2) return 'real'" })
+	advance(0.1, 0.0) advance(100, 0.0)
+	check(state(st.result.id) == "done", "Issue #46: default clock stays real (job:sleep(2) ends after 100 real s)")
+	-- A running job reports both clocks in its status.
+	st = call("job_start", { code = "job:sleep_game(1000) return 1" })
+	advance(0.1, 0.0) advance(7, 3, 12)
+	out = call("job_poll", { id = st.result.id })
+	check(out.ok and out.result.state == "running" and math.abs(out.result.game_elapsed_s - 3.0) < 1e-6 and out.result.ticks == 12
+		and math.abs(out.result.elapsed_s - 7.1) < 1e-6, "Issue #46: lua_job_status of a running job reports elapsed_s, game_elapsed_s and ticks")
+	local l = call("job_list", {})
+	local seen = false
+	for _, j in ipairs(l.result.jobs) do if j.id == st.result.id then seen = j.game_elapsed_s ~= nil end end
+	check(seen, "Issue #46: job_list reports game_elapsed_s")
+	call("job_cancel", { id = st.result.id }) H.job_tick() call("job_poll", { id = st.result.id })
+	-- clock = "game" with a resume limit: the limit is still real CPU time (a runaway loop is stopped).
+	SysTime, CurTime = real_sys, real_cur
+	r = run_job({ code = "local x = 0 while true do x = x + 1 end", resume_limit_s = 0.3, clock = "game" })
+	check(r.ok and r.result.state == "failed", "Issue #46: resume_limit_s stays in real time under clock game")
+	SysTime, CurTime = function() return sys end, function() return cur end
+
+	-- Errors: a bad clock, and no game clock in the menu realm.
+	local e = call("job_start", { code = "return 1", clock = "fast" })
+	check(not e.ok and e.error.code == "invalid_params", "Issue #46: an unknown clock is invalid_params")
+	local saved_realm = A.realm
+	A.realm = "menu"
+	e = call("job_start", { code = "return 1", clock = "game" })
+	check(not e.ok and e.error.code == "invalid_params" and e.error.message:find("menu", 1, true), "Issue #46: clock game is refused in the menu realm")
+	st = call("job_start", { code = "job:sleep_game(1)" })
+	advance(0.1, 0.1)
+	out = call("job_poll", { id = st.result.id })
+	check(out.ok and out.result.state == "failed" and out.result.error.code == "invalid_params", "Issue #46: job:sleep_game fails with invalid_params in the menu realm")
+	st = call("job_start", { code = "return 1" })
+	advance(0.1, 0.1)
+	out = call("job_poll", { id = st.result.id })
+	check(out.ok and out.result.game_elapsed_s == nil and out.result.ticks == nil, "Issue #46: the menu realm reports no game clock")
+	A.realm = saved_realm
+	SysTime, CurTime, engine = real_sys, real_cur, real_engine
+end
+
 -- Issue #30 / #13 item 2 / #18 item 5: job:call(realm, code, opts) runs a chunk in another realm of the same instance and
 -- hands its values back. The module does the crossing (native.call_realm, same main thread); here it is a stub.
 do

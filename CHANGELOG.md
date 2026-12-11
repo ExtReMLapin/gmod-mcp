@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **Game-clock helpers for `lua_job`, valid when the server runs faster than real time** (Refs #46). `job:sleep`, `job:elapsed`,
+  `job:wait`'s timeout and `job:dt` count REAL seconds (SysTime): on a server that runs 15-50x faster (benchmark mode,
+  `host_timescale`) a job that waits "1.5 s for the smoke to appear" looks at the world long after it is gone. New:
+  `job:sleep_game(s)` (resumes once `CurTime()` advanced `s`), `job:game_elapsed()` (`CurTime()` since the start),
+  `job:ticks(n)` (resumes after `n` engine ticks), `job:wait(fn, timeout, {game = true})` (timeout in game seconds), and
+  `job:real_elapsed()`. The new `clock: "game"` argument of `lua_job` (default `"real"`, unchanged) makes the plain `job:sleep`,
+  `job:elapsed`, `job:wait` timeout and `job:dt` count game seconds, so an existing job works unchanged at any speed.
+  `resume_limit_s`, `slice_ms` and `timeout_s` stay in real time (they protect the real CPU). The menu realm has no game clock:
+  `clock: "game"` and the game helpers answer `invalid_params` there. `lua_job` and `lua_job_status` results carry
+  `game_elapsed_s` and `ticks` (engine ticks since the start) next to `elapsed_s`, so the speed is visible. The `lua_job`
+  description, the `write-lua-job` prompt and the guide say that `job:sleep` / `job:elapsed` are real time.
+
 ## 0.3.9
 
 ### Changed

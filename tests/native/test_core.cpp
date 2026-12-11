@@ -1993,6 +1993,40 @@ static void test_job_cross_realm() {
     CHECK(err.empty() && p.dump().find("job:call(") != std::string::npos && p.dump().find("job:dt()") != std::string::npos);
 }
 
+// Issue #46: a server in benchmark mode runs 15-50x faster than real time, and job:sleep / job:elapsed / job:wait / job:dt count REAL
+// seconds. The lua_job argument `clock: "game"`, the game-clock helpers, and what an agent reads about them (lua_job description,
+// write-lua-job prompt, guide).
+static void test_job_game_clock() {
+    if (mcp::tools().empty()) tools::register_all();
+    const mcp::Tool *job = mcp::find_tool("lua_job");
+    CHECK(job != nullptr);
+    if (job) {
+        const json &clock = job->input_schema["properties"]["clock"];
+        CHECK(clock.is_object() && clock.value("type", "") == "string" && clock["enum"] == json::array({"real", "game"}));
+        CHECK(job->description.find("sleep_game") != std::string::npos && job->description.find("clock") != std::string::npos);
+        CHECK(job->description.find("real") != std::string::npos);
+        // A bad clock is refused before anything runs.
+        json r = mcp::call_tool("lua_job", json{{"code", "return 1"}, {"clock", "fast"}});
+        CHECK(r.value("structuredContent", json::object()).value("error", json::object()).value("code", "") == "invalid_params");
+    }
+    std::string err;
+    json p = prompts::get("write-lua-job", json{{"goal", "x"}}, err);
+    CHECK(err.empty() && p.dump().find("sleep_game") != std::string::npos && p.dump().find("faster than real time") != std::string::npos);
+    json gd = resources::read("mcpagent://guide");
+    std::string guide = gd.is_object() && gd.contains("text") ? gd["text"].get<std::string>() : "";
+    CHECK(guide.find("job:sleep_game(") != std::string::npos && guide.find("job:game_elapsed()") != std::string::npos &&
+          guide.find("job:ticks(") != std::string::npos && guide.find("game_elapsed_s") != std::string::npos &&
+          guide.find("clock: \"game\"") != std::string::npos);
+    // The result schemas know the new timing fields.
+    for (const char *tool : {"lua_job", "lua_job_status"}) {
+        const mcp::Tool *t = mcp::find_tool(tool);
+        CHECK(t != nullptr);
+        if (!t) continue;
+        std::string os = t->output_schema.dump();
+        CHECK(os.find("game_elapsed_s") != std::string::npos && os.find("\"ticks\"") != std::string::npos);
+    }
+}
+
 // Issue #8: frame rate over a time window, hung / stalled assessment, how long the frame rate stayed low.
 static void test_health() {
     using health::fps_over_window;
@@ -4571,6 +4605,7 @@ int main(int argc, char **argv) {
     test_close_names();
     test_job_ids();
     test_job_cross_realm();
+    test_job_game_clock();
     test_lua_mount_paths();
     test_fs_vtable_layout();
     test_issue9_mount_reload();
