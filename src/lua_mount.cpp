@@ -146,10 +146,12 @@ static std::string ilua_refusal(const layout::IluaShared &ls, bool cache_only) {
 static bool ensure(std::string &err, bool need_layout = true) {
     if (!g_fs) g_fs = get_iface(plat::filesystem_names(), "VFileSystem022");
     if (!g_ls) g_ls = static_cast<GarrysMod::Lua::ILuaShared *>(get_iface(plat::lua_shared_names(), GMOD_LUASHARED_INTERFACE));
+    // A dedicated server has no filesystem_stdio.dll (its file system is inside dedicated.dll, not reachable through CreateInterface):
+    // take the object lua_shared itself changes, found from the code of its UnMountLua wrapper (shape checked). Issue #47.
+    if (!g_fs && g_ls) g_fs = layout::file_system_of_lua_shared(g_ls);
     if (!g_fs)
         err = agent::config().mode == agent::Mode::Dedicated
-                  ? "the Lua mount is not supported on a dedicated server yet (its filesystem interface is not found); use "
-                    "it on a game client (instances_launch {lua_mount})"
+                  ? "IFileSystem (VFileSystem022) not found: not in filesystem_stdio (a dedicated server has none) and not through lua_shared's UnMountLua"
                   : "IFileSystem (VFileSystem022) not found in filesystem_stdio";
     else if (!g_ls) err = "ILuaShared (" GMOD_LUASHARED_INTERFACE ") not found in lua_shared";
     if (!g_fs || !g_ls) return false;
@@ -261,10 +263,7 @@ static bool hook(bool on, std::string &err) {
 bool supported(std::string *) { return true; }
 
 void verify_layout(bool dedicated) {
-    if (dedicated) {
-        layout::publish("ifilesystem", layout::State::NotApplicable, "dedicated server: the Lua mount is not supported there");
-        return;
-    }
+    (void)dedicated;
     std::string err;
     if (!ensure(err) && !g_fs) layout::publish("ifilesystem", layout::State::Refused, err);
 }

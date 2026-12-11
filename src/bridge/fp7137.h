@@ -67,6 +67,15 @@ Verdict map_load_verdict(const State &s, int64_t now_ms, int64_t settle_ms, size
 // True when the verdict's known earliest moment already lies beyond the deadline: waiting is pointless.
 bool exceeds_deadline(const Verdict &v, int64_t deadline_ms);
 
+// Issue #47: a dedicated server (srcds) has no GPU, so the bug does not touch it: its launch and the map loads sent to it are not
+// under the lock (docs/FP7137.md). Measured: 4 servers started together, ready in 21-23 s, a client beside them kept running.
+// Does a call to `target` (an instance id, "" = the instance that serves the call: the coordinator) go to a dedicated server?
+// instances_list is the answer of that tool (may be empty or damaged: then only the id's "srcds-" prefix counts, and no target
+// means "not a server", i.e. gated as before).
+bool targets_srcds(const std::string &target, const nlohmann::json &instances_list);
+// Ids of the running CLIENTS that report a map load in progress (a server's own load never makes a client start wait), except `except`.
+std::vector<std::string> loading_client_ids(const nlohmann::json &instances_list, const std::string &except);
+
 // How many maps at once for n clients (n when the workaround is off).
 size_t parallel_limit(size_t n, bool workaround_enabled);
 // Runs fn(0..n-1) on threads, at most parallel_limit(n, enabled()) at a time; returns when all are done.

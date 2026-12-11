@@ -184,6 +184,9 @@ there is no such path and `game_quit` answers the error `blocked` (stop the serv
 like a game: a server alone takes port 27080; next to a client game, use `instances_list` and pass `instance`
 (see [Several games at once](#several-games-at-once)). The plugin's skill can also set a server up for you.
 
+On Windows, `instances_launch {kind: "srcds"}` starts test servers (loopback only, own ports) from an installed Garry's Mod
+Dedicated Server and warns when that server is older than your game: a SteamCMD server does not update itself.
+
 ## Updates
 
 - **What updates by itself.** With auto-update on (`/plugin` → **Marketplaces** → `gmod-mcp` → **Enable auto-update**),
