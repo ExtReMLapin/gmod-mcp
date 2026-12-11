@@ -66,8 +66,10 @@ long:
   validate`); copy the Linux module (`gmsv_mcpagent_linux64.dll`) into `garrysmod/lua/bin/`.
 - Launch inside WSL: `./srcds_run_x64 -console -mcp -mcp_bench -mcpport <port> +sv_lan 1 +maxplayers 2 +map <map>`.
   Keep stdin open (for example `sleep <seconds> | ./srcds_run_x64 ...`), or the console reads end-of-file and quits.
-- The module answers only on 127.0.0.1 inside WSL: from Windows the port does not answer today. Call it from inside WSL
-  (a small script, with the token in `$XDG_CONFIG_HOME/gmod-mcp/token`, or `~/.config/gmod-mcp/token`).
+- The module answers only on 127.0.0.1 inside WSL: from Windows the port does not answer today. An MCP client that runs
+  inside WSL (Claude Code with the Linux plugin) drives it normally: the Linux bridge finds the running server by itself
+  (checked 2026-12-11: `instances_list`, `status`, `lua_exec`, `lua_job {clock: "game"}`, `errors_since`). From Windows,
+  call it from inside WSL with a small script (token in `$XDG_CONFIG_HOME/gmod-mcp/token`, or `~/.config/gmod-mcp/token`).
 - Stop only your own server (by its port in the command line) and keep the server on the game's version, as above.
 
 ## 2. No server installed (`srcds_not_found`)
