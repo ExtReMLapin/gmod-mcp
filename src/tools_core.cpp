@@ -473,8 +473,18 @@ static double exec_timeout(const json &args) {
     return 60.0;
 }
 
+// Issue #47: RunConsoleCommand / game.ConsoleCommand only queue the command; the engine runs it at the end of the frame and prints a
+// refusal (cheat command without sv_cheats, unknown command) then. When the code queued some, wait two frames so that the refusal is
+// in the console (and in this call's `new_errors`) before the answer goes out.
+static void wait_for_queued_console_commands(const json &r) {
+    if (r.value("ok", false) && r["result"].is_object() && r["result"].value("queued_console_commands", 0) > 0)
+        wait_frames_tool(json{{"n", 2}, {"timeout_s", 2.0}});
+}
+
 static json lua_exec_tool(const json &args) {
-    return project_values(rt_realm(args, "realm", default_host_realm(), "lua_exec", exec_payload(args, args["code"], "=mcpagent:lua_exec", "lua_exec"), exec_timeout(args)), args);
+    json r = rt_realm(args, "realm", default_host_realm(), "lua_exec", exec_payload(args, args["code"], "=mcpagent:lua_exec", "lua_exec"), exec_timeout(args));
+    wait_for_queued_console_commands(r);
+    return project_values(std::move(r), args);
 }
 
 static json lua_exec_file_tool(const json &args) {
@@ -483,6 +493,7 @@ static json lua_exec_file_tool(const json &args) {
     std::string code;
     if (!plat::read_file(abs, code)) return agent::err("io_error", "cannot read: " + abs);
     json r = rt_realm(args, "realm", default_host_realm(), "lua_exec", exec_payload(args, code, chunk, "lua_exec_file"), exec_timeout(args));
+    wait_for_queued_console_commands(r);
     if (r.value("ok", false)) {
         // Issue #29: which file ran (the first match of the lookup order), and whether it is the mounted folder's copy.
         std::vector<std::string> all = lua_matches(args["path"]);

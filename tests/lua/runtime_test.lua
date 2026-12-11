@@ -940,6 +940,24 @@ IsConCommandBlocked = nil
 r = call("lua_exec", { code = "RunConsoleCommand('fps_max', '30') return 1" })
 check(r.ok and r.result.blocked_console_commands == nil, "without IsConCommandBlocked (older game) nothing is claimed")
 
+-- Issue #47: RunConsoleCommand and game.ConsoleCommand only queue the command (the engine runs it at the end of the frame and prints
+-- a refusal then): lua_exec counts the ones its code queued, so the module can wait for the frame; nothing queued, no field.
+do
+	local gran = {}
+	local old_gcc = game.ConsoleCommand
+	local mine = function(s) gran[#gran + 1] = s end
+	game.ConsoleCommand = mine
+	r = call("lua_exec", { code = "RunConsoleCommand('ai_disable', '1') RunConsoleCommand('sv_cheats', '1') game.ConsoleCommand('ai_disable 1\\n') return 1" })
+	check(r.ok and r.result.queued_console_commands == 3, "Issue #47: lua_exec counts the console commands it queued")
+	check(#gran == 1 and gran[1] == "ai_disable 1\n", "Issue #47: game.ConsoleCommand still reaches the engine")
+	check(RunConsoleCommand == real_rcc and game.ConsoleCommand == mine, "Issue #47: both functions are put back after the call")
+	r = call("lua_exec", { code = "game.ConsoleCommand('x') error('boom')" })
+	check(not r.ok and game.ConsoleCommand == mine, "Issue #47: game.ConsoleCommand is put back after an error")
+	r = call("lua_exec", { code = "return 1" })
+	check(r.ok and r.result.queued_console_commands == nil, "Issue #47: no field when nothing was queued")
+	game.ConsoleCommand = old_gcc
+end
+
 -- Issue #3 (live fuzz): debug_draw had no "arrow" primitive. A.arrow_segments(from, to) is the shaft plus two head wings
 -- as plain {x,y,z} pairs (the render hook turns them into lines): the shaft ends at the tip, the wings start at the tip
 -- and lie behind it, a zero-length arrow has no head, and a vertical arrow still gets wings.

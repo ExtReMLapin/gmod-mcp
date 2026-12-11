@@ -28,7 +28,7 @@ function H.lua_exec(args)
 	local ok, res, err, tb, exceeded = A.run_budget(fn, budget)
 	local dt = (SysTime() - t0) * 1000
 	A.guard_end()
-	local output, blocked, failed_includes = A.capture_end()
+	local output, blocked, failed_includes, queued = A.capture_end()
 	if not ok then
 		if A.is_fail(err) then A.fail(err.code, err.message, err.details) end
 		A.fail(exceeded and "budget_exceeded" or "lua_error", tostring(err),
@@ -36,7 +36,7 @@ function H.lua_exec(args)
 	end
 	local out = A.serialize_values(res, opts, { output = output, duration_ms = dt, compile_ms = compile_ms, chunk_bytes = #code,
 		chunkname = chunk, budget_s = budget, generation = A.generation })
-	A.apply_capture_fields(out, blocked, failed_includes)
+	A.apply_capture_fields(out, blocked, failed_includes, queued)
 	if assign then
 		if res.n >= 1 and res[1] ~= nil then
 			_G[assign] = res[1]

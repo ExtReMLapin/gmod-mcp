@@ -78,7 +78,7 @@ json console_line() { return obj({{"seq", N}, {"t", N}, {"level", S}, {"text", S
 json values_props_note() { return S; }
 // Fewer turns: `new_errors`, the summary of the Lua errors recorded during a call (tools::new_errors_since); only present when there were some.
 json new_errors() {
-    return obj({{"count", N}, {"groups", arr(obj({{"message", S}, {"count", N}, {"source", S}, {"realm", S}}, {"message", "count", "realm"}))},
+    return obj({{"count", N}, {"groups", arr(obj({{"message", S}, {"count", N}, {"source", S}, {"realm", S}, {"refusal", S}, {"suppressed", N}}, {"message", "count", "realm"}))},
                 {"more_groups", N}, {"cursor", N}},
                {"count", "groups", "more_groups", "cursor"});
 }
@@ -115,7 +115,7 @@ json build(const std::string &tool) {
         // --- Lua execution
         json exec = obj({{"values", ANYS}, {"n", N}, {"output", S}, {"duration_ms", N}, {"chunk_bytes", N}, {"chunkname", S},
                          {"budget_s", N}, {"generation", N}, {"truncated", N}, {"projected", STRS}, {"fields_note", S}, {"file", S},
-                         {"blocked_console_commands", STRS}, {"compile_ms", N}, {"include_failed", STRS}, {"assigned_to", S},
+                         {"blocked_console_commands", STRS}, {"queued_console_commands", N}, {"compile_ms", N}, {"include_failed", STRS}, {"assigned_to", S},
                          {"assigned_type", S}, {"from_mount", B}, {"other_matches", STRS}, {"new_errors", new_errors()}},
                         {"values", "n"});
         s["lua_exec"] = exec;

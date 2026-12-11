@@ -7,6 +7,9 @@
 #include <regex>
 #include <thread>
 
+#include <unordered_map>
+
+#include "cmdline.h"
 #include "log.h"
 #include "platform/platform.h"
 
@@ -126,10 +129,58 @@ static void push_line_locked(const std::string &level, const std::string &text) 
     while (g_lines.size() > g_capacity) g_lines.pop_front();
 }
 
+// Issue #47: a command the engine refuses (cheat command or cvar without sv_cheats, unknown command...) only prints a console line, and
+// the call that ran it reports success. The line becomes an entry of the errors (realm "console", `refusal` kind, `command`), so
+// errors_since and the `new_errors` of the tools that run code show it with no extra call. A loop that repeats the same refusal
+// every frame must not push the Lua errors out of the 2000 kept: per message, 20 entries per 10 s, the rest counted in the
+// newest entry's `suppressed`.
+static void note_refusal(const std::string &line) {
+    if (line.empty() || line.size() > 1024 || (line[0] != 'C' && line[0] != 'U' && line[0] != 's')) return;  // cheap test first
+    cmdline::Refusal rf;
+    if (!cmdline::console_refusal(line, rf)) return;
+    static std::mutex mu;
+    struct Track {
+        double window_start = 0;
+        int pushed = 0;
+        uint64_t last_seq = 0;
+    };
+    static std::unordered_map<std::string, Track> track;
+    const size_t kMaxPerWindow = 20;
+    double now = uptime();
+    std::lock_guard<std::mutex> lk(mu);
+    if (track.size() > 64) track.clear();
+    Track &t = track[line];
+    if (t.pushed == 0 || now - t.window_start > 10.0) {
+        t.window_start = now;
+        t.pushed = 0;
+    }
+    if ((size_t)t.pushed >= kMaxPerWindow) {
+        std::lock_guard<std::mutex> ek(g_emu);  // count it in the newest entry of this message, when it is still kept
+        if (!g_errors.empty()) {
+            uint64_t front = g_errors.front()["seq"].get<uint64_t>();
+            if (t.last_seq >= front && t.last_seq - front < g_errors.size()) {
+                json &e = g_errors[(size_t)(t.last_seq - front)];
+                if (e.value("seq", (uint64_t)0) == t.last_seq) e["suppressed"] = e.value("suppressed", 0) + 1;
+            }
+        }
+        return;
+    }
+    ++t.pushed;
+    push_error(json{{"realm", "console"}, {"message", line}, {"stack", json::array()}, {"kind", "console_refusal"}, {"refusal", rf.kind},
+                    {"command", rf.name}});
+    t.last_seq = errors_cursor() - 1;
+}
+
 void push_line(const std::string &level, const std::string &text) {
-    std::lock_guard<std::mutex> lk(g_mu);
-    push_line_locked(level, text);
-    if (g_parse_errors) parse_error_line(text);
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        push_line_locked(level, text);
+        if (g_parse_errors) parse_error_line(text);
+    }
+    try {
+        note_refusal(text);
+    } catch (...) {
+    }
 }
 
 static const char *level_name(int t) {
@@ -167,6 +218,12 @@ static void feed_impl(int type, const char *msg) {
         if (buf.size() > 65536) {  // endless line: cut it
             push_line_locked(level_name(type), buf);
             buf.clear();
+        }
+    }
+    for (const auto &l : done) {
+        try {
+            note_refusal(l);  // outside the console lock: it takes the errors lock
+        } catch (...) {
         }
     }
     // Observer is called outside the console lock (it may publish events).

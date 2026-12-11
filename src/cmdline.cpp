@@ -69,6 +69,38 @@ std::vector<std::string> unknown_commands(const std::vector<std::string> &lines)
     return out;
 }
 
+bool console_refusal(const std::string &line, Refusal &out) {
+    if (line.empty() || line.size() > 1024) return false;
+    struct Pat {
+        const char *prefix, *kind, *must_contain;
+    };
+    static const Pat pats[] = {
+        {"Can't use cheat command ", "cheat_command", " in multiplayer"},
+        {"Can't use cheat cvar ", "cheat_cvar", " in multiplayer"},
+        {"Can't use command ", "command_refused", " in multiplayer"},
+        {"Can't change replicated ConVar ", "replicated_cvar", " from console of client"},
+        {"Convar ", "cheat_cvar", " is marked as cheat and cheats are off"},
+        {"sv_cheats=0 prevented changing ", "cheat_range", " outside of the range"},
+    };
+    for (const Pat &p : pats) {
+        size_t n = std::char_traits<char>::length(p.prefix);
+        if (line.compare(0, n, p.prefix) != 0 || line.find(p.must_contain, n) == std::string::npos) continue;
+        size_t end = line.find_first_of(" \t", n);
+        std::string name = line.substr(n, end == std::string::npos ? std::string::npos : end - n);
+        if (name.empty()) return false;
+        out.kind = p.kind;
+        out.name = util::to_lower(name);
+        return true;
+    }
+    auto unk = unknown_commands({line});
+    if (unk.size() == 1) {
+        out.kind = "unknown_command";
+        out.name = unk[0];
+        return true;
+    }
+    return false;
+}
+
 bool own_log_line(const std::string &line) { return line.compare(0, 11, "[mcpagent] ") == 0; }
 
 }  // namespace cmdline
