@@ -38,9 +38,9 @@ bool ends(const std::string &s, const std::string &tail) { return s.size() >= ta
 void test_srcds() {
     // Steam's library list: the "path" entries, with the doubled backslashes of the file un-doubled.
     std::string vdf = "\"libraryfolders\"\n{\n\t\"0\"\n\t{\n\t\t\"path\"\t\t\"C:\\\\Program Files (x86)\\\\Steam\"\n\t\t\"label\"\t\t\"\"\n\t}\n"
-                      "\t\"1\"\n\t{\n\t\t\"path\"\t\t\"D:\\\\SteamLibrary\"\n\t}\n}\n";
+                      "\t\"1\"\n\t{\n\t\t\"path\"\t\t\"E:\\\\Games\\\\Steam\"\n\t}\n}\n";
     std::vector<std::string> libs = vdf_library_paths(vdf);
-    CHECK(libs.size() == 2 && libs[0] == "C:\\Program Files (x86)\\Steam" && libs[1] == "D:\\SteamLibrary");
+    CHECK(libs.size() == 2 && libs[0] == "C:\\Program Files (x86)\\Steam" && libs[1] == "E:\\Games\\Steam");
     CHECK(vdf_library_paths("").empty());
     CHECK(vdf_library_paths("garbage \"path\"").empty());
 
@@ -53,19 +53,19 @@ void test_srcds() {
 
     // A server folder holds srcds_win64.exe and garrysmod/.
     Disk d;
-    d.server("D:/gmod-srcds/server");
-    CHECK(is_server_dir("D:/gmod-srcds/server", d.fs()));
-    CHECK(is_server_dir("D:/gmod-srcds/server/", d.fs()));  // a trailing slash is the same folder
-    CHECK(!is_server_dir("D:/gmod-srcds", d.fs()));
+    d.server("E:/servers/gmodds");
+    CHECK(is_server_dir("E:/servers/gmodds", d.fs()));
+    CHECK(is_server_dir("E:/servers/gmodds/", d.fs()));  // a trailing slash is the same folder
+    CHECK(!is_server_dir("E:/servers", d.fs()));
 
     // find_server: the roots in order; a root that is itself a server, or a Steam library / SteamCMD folder.
-    Found f = find_server({"D:/gmod-srcds/server"}, d.fs());
-    CHECK(f.dir == "D:/gmod-srcds/server" && has(f.how, "D:/gmod-srcds/server"));
-    d.server("D:/SteamLibrary/steamapps/common/GarrysModDS");
-    f = find_server({"C:/nowhere", "D:/SteamLibrary"}, d.fs());
-    CHECK(f.dir == "D:/SteamLibrary/steamapps/common/GarrysModDS" && has(f.how, "Steam app 4020"));
-    f = find_server({"D:/SteamLibrary", "D:/gmod-srcds/server"}, d.fs());
-    CHECK(f.dir == "D:/SteamLibrary/steamapps/common/GarrysModDS");  // the first root that has one wins
+    Found f = find_server({"E:/servers/gmodds"}, d.fs());
+    CHECK(f.dir == "E:/servers/gmodds" && has(f.how, "E:/servers/gmodds"));
+    d.server("E:/Games/Steam/steamapps/common/GarrysModDS");
+    f = find_server({"C:/nowhere", "E:/Games/Steam"}, d.fs());
+    CHECK(f.dir == "E:/Games/Steam/steamapps/common/GarrysModDS" && has(f.how, "Steam app 4020"));
+    f = find_server({"E:/Games/Steam", "E:/servers/gmodds"}, d.fs());
+    CHECK(f.dir == "E:/Games/Steam/steamapps/common/GarrysModDS");  // the first root that has one wins
     // The manifest names another folder.
     Disk m;
     m.files["E:/lib/steamapps/appmanifest_4020.acf"] = "\"installdir\"\t\"DS Gmod\"";
@@ -76,7 +76,7 @@ void test_srcds() {
     c.server("C:/steamcmd/server");
     CHECK(find_server({"C:/steamcmd"}, c.fs()).dir == "C:/steamcmd/server");
     // The same folder given twice (a library listed twice) is looked at once, without trouble.
-    CHECK(find_server({"D:/SteamLibrary", "D:/SteamLibrary"}, d.fs()).dir == "D:/SteamLibrary/steamapps/common/GarrysModDS");
+    CHECK(find_server({"E:/Games/Steam", "E:/Games/Steam"}, d.fs()).dir == "E:/Games/Steam/steamapps/common/GarrysModDS");
     // Nothing: empty, and a 32-bit-only server is named so that the error can say what to do.
     Disk none;
     CHECK(find_server({"C:/x", ""}, none.fs()).dir.empty());
@@ -92,17 +92,17 @@ void test_srcds() {
     CHECK(f.dir == "C:/new" && f.only_32 == "C:/old");
 
     // Where to look: the given folder alone, else what was remembered first, then Steam's libraries, then the usual places.
-    CHECK(search_roots("E:/srv", "D:/old", "D:/steamcmd/steamcmd.exe", {"C:/lib"}, {"C:/steamcmd"}) == std::vector<std::string>{"E:/srv"});
-    std::vector<std::string> order = search_roots("", "D:/gmod-srcds/server", "D:/steamcmd/steamcmd.exe", {"C:/lib", "D:/gmod-srcds/server"}, {"C:/steamcmd", "c:/LIB"});
-    CHECK((order == std::vector<std::string>{"D:/gmod-srcds/server", "D:/steamcmd", "C:/lib", "C:/steamcmd"}));  // no repeat, case-insensitive
+    CHECK(search_roots("E:/srv", "D:/old", "E:/steamcmd/steamcmd.exe", {"C:/lib"}, {"C:/steamcmd"}) == std::vector<std::string>{"E:/srv"});
+    std::vector<std::string> order = search_roots("", "E:/servers/gmodds", "E:/steamcmd/steamcmd.exe", {"C:/lib", "E:/servers/gmodds"}, {"C:/steamcmd", "c:/LIB"});
+    CHECK((order == std::vector<std::string>{"E:/servers/gmodds", "E:/steamcmd", "C:/lib", "C:/steamcmd"}));  // no repeat, case-insensitive
     CHECK((search_roots("", "", "", {"C:/lib"}, {}) == std::vector<std::string>{"C:/lib"}));
     CHECK(search_roots("", "", "", {}, {}).empty());
     CHECK((search_roots("", "", "steamcmd.exe", {}, {}).empty()));  // a bare name has no folder
     // steamcmd.exe: in the folder or in its steamcmd/ subfolder; the first folder that has one.
     Disk sc;
-    sc.files["D:/steamcmd/steamcmd.exe"] = "MZ";
+    sc.files["E:/steamcmd/steamcmd.exe"] = "MZ";
     sc.files["D:/tools/steamcmd/steamcmd.exe"] = "MZ";
-    CHECK(find_steamcmd({"C:/none", "D:/steamcmd", "D:/tools"}, sc.fs()) == "D:/steamcmd/steamcmd.exe");
+    CHECK(find_steamcmd({"C:/none", "E:/steamcmd", "D:/tools"}, sc.fs()) == "E:/steamcmd/steamcmd.exe");
     CHECK(find_steamcmd({"D:/tools"}, sc.fs()) == "D:/tools/steamcmd/steamcmd.exe");
     CHECK(find_steamcmd({"C:/none", ""}, sc.fs()).empty());
     CHECK(find_steamcmd({}, sc.fs()).empty());
@@ -126,8 +126,8 @@ void test_srcds() {
     SteamInf c1 = parse_steam_inf("PatchVersion=1\nClientVersion=5"), c2 = parse_steam_inf("PatchVersion=1\nClientVersion=6"), c3 = parse_steam_inf("PatchVersion=1");
     CHECK(compare_inf(c1, c2) == Freshness::ServerOlder && compare_inf(c2, c1) == Freshness::ServerNewer && compare_inf(c1, c3) == Freshness::Same);
     CHECK(std::string(freshness_name(Freshness::ServerOlder)) == "server_older" && std::string(freshness_name(Freshness::Unknown)) == "unknown");
-    CHECK(update_command("D:/gmod-srcds/server", "D:/steamcmd/steamcmd.exe") ==
-          "\"D:/steamcmd/steamcmd.exe\" +force_install_dir \"D:/gmod-srcds/server\" +login anonymous +app_update 4020 -beta x86-64 validate +quit");
+    CHECK(update_command("E:/servers/gmodds", "E:/steamcmd/steamcmd.exe") ==
+          "\"E:/steamcmd/steamcmd.exe\" +force_install_dir \"E:/servers/gmodds\" +login anonymous +app_update 4020 -beta x86-64 validate +quit");
     CHECK(update_command("C:/srv", "") == "steamcmd +force_install_dir \"C:/srv\" +login anonymous +app_update 4020 -beta x86-64 validate +quit");
 
     // Game ports: free ones, in order, never twice.
