@@ -31,15 +31,28 @@ It looks for a server in this order: the folder it remembers (in the bridge's ca
 one holding `srcds_win64.exe`); after a successful launch it is remembered for every later session. `cheats` is on by
 default (test servers only), so `ai_disable`, `sv_stressbots`, `ent_*` and other cheat commands work from Lua.
 
+Other arguments: `count` (1-8 servers), `bots` (bots added once the map runs; `maxplayers` defaults to 2 or the number
+of bots), `lua_mount` (your addon worktree: works on srcds too; the launch reloads the map once so the mount takes effect),
+`launch_args` (extra options; the ones the bridge sets itself, such as `-ip`, `-port`, `+map`, `+maxplayers`,
+`+sv_cheats`, `-console` or `-mcp_bench`, are refused: use the arguments instead), `keep`, `owner`, `timeout_s`.
+
 The answer gives the instance id (`srcds-<pid>`): pass it as `instance` to every tool. Close it with
 `instances_close {pids}` when done (or `owner`).
+
+A server that never answers (error `timeout`): the server has no console log by default; relaunch with
+`launch_args: ["-condebug"]` and read `garrysmod/console.log` in its folder. A server killed while the module loaded makes
+the next one skip gmod-mcp once (crash guard, `garrysmod/data/mcpagent/last_crash.txt`): launch again.
+
+`instances_launch {kind: "srcds"}` starts Windows servers only for now (`unsupported` elsewhere); for a Linux server see
+"Linux server in WSL" below.
 
 If the module in the server folder is missing or older than the plugin, the answer says so: install it as the `gmod-mcp`
 skill says (section 3, into `<server folder>/garrysmod/...`).
 
 **Keep the server on the game's version.** Steam updates the user's game by itself; a server installed with SteamCMD
 never updates by itself. The launch result compares both (`PatchVersion` of each `garrysmod/steam.inf`) and says
-`server_outdated: true` with the update command when the server is behind. Tests on an older server than the game are
+`server_outdated: true` (and `versions.verdict: "server_older"`) with the command in `update_command` when the server is
+behind. Tests on an older server than the game are
 not valid: ask the user, then run the command it gives (the same `app_update 4020 -beta x86-64 validate` as the
 install, in the same folder; SteamCMD updates itself when it starts). Check it at least once per testing session.
 
