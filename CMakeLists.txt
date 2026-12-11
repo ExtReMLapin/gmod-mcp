@@ -1,5 +1,8 @@
 cmake_minimum_required(VERSION 3.24)
 project(gmod_mcp VERSION 0.3.9 LANGUAGES CXX)
+if(WIN32)
+  enable_language(RC)  # version resources (gmod_mcp_version_resource)
+endif()
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -17,6 +20,21 @@ elseif(APPLE)
 else()
   set(MCP_PLATFORM linux64)
 endif()
+
+# Windows version resource: right-click > Properties > Details shows the gmod-mcp version of the DLL and of the bridge.
+function(gmod_mcp_version_resource target filename description filetype)
+  if(WIN32)
+    set(RC_NAME ${target})
+    set(RC_FILENAME ${filename})
+    set(RC_DESCRIPTION "${description}")
+    set(RC_FILETYPE ${filetype})
+    set(rc ${CMAKE_BINARY_DIR}/generated/${target}_version.rc)
+    configure_file(${CMAKE_SOURCE_DIR}/cmake/version.rc.in ${rc} @ONLY)
+    # A library of its own, so the target's C++ compile options (/W4 /EHsc...) never reach rc.exe.
+    add_library(${target}-version OBJECT ${rc})
+    target_sources(${target} PRIVATE $<TARGET_OBJECTS:${target}-version>)
+  endif()
+endfunction()
 
 # --- Dependencies: downloaded automatically at configure time, pinned versions verified by SHA-256 ---
 include(FetchContent)
@@ -87,6 +105,7 @@ set_target_properties(mcpagent PROPERTIES
   PREFIX ""
   OUTPUT_NAME "gmsv_mcpagent_${MCP_PLATFORM}"
   SUFFIX ".dll")
+gmod_mcp_version_resource(mcpagent "gmsv_mcpagent_${MCP_PLATFORM}.dll" "gmod-mcp: MCP server inside Garry's Mod (native module)" VFT_DLL)
 
 if(MSVC)
   target_link_libraries(mcpagent PRIVATE ws2_32 bcrypt)
@@ -119,9 +138,10 @@ add_custom_command(
   COMMENT "Building the bridge's offline snapshot")
 
 # --- gmod-mcp-bridge: stdio MCP server started by the MCP client, relays to the module (works while the game is closed) ---
-add_executable(gmod-mcp-bridge src/bridge/bridge.cpp src/crashinfo.cpp src/lowmem.cpp src/gamedir.cpp src/util.cpp src/lua_mount_path.cpp src/argcheck.cpp src/modcheck.cpp src/launch_opts.cpp src/early_lua.cpp src/cmdline.cpp src/next_call.cpp src/mdmp.cpp ${PLATFORM_SOURCES} ${SNAPSHOT_H}
+add_executable(gmod-mcp-bridge src/bridge/bridge.cpp src/crashinfo.cpp src/lowmem.cpp src/gamedir.cpp src/util.cpp src/lua_mount_path.cpp src/argcheck.cpp src/modcheck.cpp src/srcds.cpp src/launch_opts.cpp src/early_lua.cpp src/cmdline.cpp src/next_call.cpp src/mdmp.cpp ${PLATFORM_SOURCES} ${SNAPSHOT_H}
   src/bridge/fp7137.cpp)  # FP7137: the launch/map_load lock, see docs/FP7137.md
 target_include_directories(gmod-mcp-bridge PRIVATE src ${httplib_SOURCE_DIR} ${CMAKE_BINARY_DIR}/generated)
+gmod_mcp_version_resource(gmod-mcp-bridge "gmod-mcp-bridge.exe" "gmod-mcp bridge: stdio MCP server that relays to Garry's Mod" VFT_APP)
 target_link_libraries(gmod-mcp-bridge PRIVATE nlohmann_json::nlohmann_json)
 if(MSVC)
   target_compile_options(gmod-mcp-bridge PRIVATE /W4 /utf-8 /EHsc /permissive- /wd4100 /wd4996)
@@ -138,8 +158,10 @@ add_executable(gmod-mcp-unittests tests/native/test_crashguard.cpp tests/native/
   tests/native/test_mdmp.cpp src/mdmp.cpp  # FP7137: its tests and the code they test; mdmp: the minidump reader
   tests/native/test_uiinput.cpp src/uiinput.cpp  # ui_click / ui_key: the pure part
   tests/native/test_modcheck.cpp src/modcheck.cpp  # Issue #13: module installed vs shipped
+  tests/native/test_srcds.cpp src/srcds.cpp  # Issue #47: dedicated servers started by instances_launch
   tests/native/test_enginejpeg.cpp src/enginejpeg.cpp  # screenshot through the engine's jpeg command: the pure part and the capture sequence
-  tests/native/test_imagecap.cpp src/imagecap.cpp src/jpegcodec.cpp src/util.cpp)  # image size cap, PNG decode/scale/encode (Issues #17, #11); util: base64
+  tests/native/test_imagecap.cpp src/imagecap.cpp src/jpegcodec.cpp src/util.cpp  # image size cap, PNG decode/scale/encode (Issues #17, #11); util: base64
+  tests/native/test_benchmode.cpp src/benchmode_shape.cpp)  # Issue #46: dedicated server benchmark mode slot check
 target_include_directories(gmod-mcp-unittests PRIVATE src ${httplib_SOURCE_DIR})
 if(NOT WIN32)
   # A shared object without SONAME that the platform test loads by full path (see tests/native/test_platform.cpp).

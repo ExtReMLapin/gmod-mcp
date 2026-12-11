@@ -48,6 +48,10 @@ Check mount_lua_shape(const Bytes &code, const StrAt &str_at);
 Check mount_lua_add_shape(const Bytes &code);
 // UnMountLua (slot 11): `return g_pFullFileSystem->RemoveSearchPaths(pathID)` as a tail call. `slot` is that IFileSystem slot.
 Check unmount_lua_shape(const Bytes &code);
+// Where UnMountLua's wrapper (the code accepted by unmount_lua_shape, else false) loads the file system object from: `rel` is the
+// distance from the first byte of the function to the global (`mov rcx,[rip+disp32]`: 7 + disp32). Issue #47: a dedicated server has
+// no filesystem_stdio.dll to ask for the interface, but lua_shared holds the very object the mount must change.
+bool fs_global_rel(const Bytes &code, int64_t &rel);
 // EmptyCache (slot 17): walks the file cache list (count at +0x18, entries at +8), frees every entry and sets the count to 0.
 Check empty_cache_shape(const Bytes &code);
 
@@ -113,6 +117,9 @@ const IluaShared &iluashared(void *obj);
 Bytes slot_code(void *obj, int slot, size_t n = 16);
 // Same, for a function address.
 Bytes code_at(const void *fn, size_t n);
+// The file system object lua_shared uses (the global its UnMountLua loads, found from that wrapper's code once it passed unmount_lua_shape),
+// or null: not the shape, or the global is not set yet. Issue #47: a dedicated server has no filesystem_stdio.dll to ask for it.
+void *file_system_of_lua_shared(void *lua_shared_obj);
 // The reader of the text at a function's RIP-relative references.
 StrAt str_reader(const void *fn);
 

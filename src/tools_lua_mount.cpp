@@ -8,9 +8,6 @@
 namespace tools {
 
 static json lua_mount_tool(const json &args) {
-    // The engine's file system is not reached on a dedicated server: say so before anything else (nothing to chase).
-    if (agent::config().mode != agent::Mode::Client)
-        return agent::err("unsupported", "the Lua mount is not supported on a dedicated server (srcds): use it on a game client (instances_launch {lua_mount})");
     bool set = args.contains("path");
     std::string root;
     // The path is checked first, on any platform, before touching the game's main thread.

@@ -1,5 +1,59 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **Dedicated server benchmark mode** (Refs #46): `-mcp_bench` on a dedicated server's command line, or `mcpagent.bench_mode(true)` in
+  its server realm, makes the engine run one tick per frame without waiting for real time (IVEngineServer::SetDedicatedServerBenchmarkMode):
+  server-side tests run 15-50x faster with the results they have at real time, unlike `host_timescale`. The module calls the engine slot
+  only after checking its code (shape, the ConVar it sets is `sv_stressbots`, the flag it writes reads back), then the server realm checks
+  the speed (one tick per frame, faster than real time unless the CPU is the limit); anything unexpected turns the mode off with a reason
+  in `status.bench_mode` / `bench_check`. It puts `sv_stressbots` back to 0 and sets `sv_hibernate_think 1`. Windows and Linux x86-64.
+- **Plugin skill `gmod-dedicated-server`** and a guide section "Fast server-side tests": when to use a dedicated server, installing one
+  with SteamCMD, benchmark mode, writing tests in game time; the server instructions point to them and say never to use
+  `host_timescale` / `host_framerate`.
+- **Game-clock helpers for `lua_job`, valid when the server runs faster than real time** (Refs #46). `job:sleep`, `job:elapsed`,
+  `job:wait`'s timeout and `job:dt` count REAL seconds (SysTime): on a server that runs 15-50x faster (benchmark mode,
+  `host_timescale`) a job that waits "1.5 s for the smoke to appear" looks at the world long after it is gone. New:
+  `job:sleep_game(s)` (resumes once `CurTime()` advanced `s`), `job:game_elapsed()` (`CurTime()` since the start),
+  `job:ticks(n)` (resumes after `n` engine ticks), `job:wait(fn, timeout, {game = true})` (timeout in game seconds), and
+  `job:real_elapsed()`. The new `clock: "game"` argument of `lua_job` (default `"real"`, unchanged) makes the plain `job:sleep`,
+  `job:elapsed`, `job:wait` timeout and `job:dt` count game seconds, so an existing job works unchanged at any speed.
+  `resume_limit_s`, `slice_ms` and `timeout_s` stay in real time (they protect the real CPU). The menu realm has no game clock:
+  `clock: "game"` and the game helpers answer `invalid_params` there. `lua_job` and `lua_job_status` results carry
+  `game_elapsed_s` and `ticks` (engine ticks since the start) next to `elapsed_s`, so the speed is visible. The `lua_job`
+  description, the `write-lua-job` prompt and the guide say that `job:sleep` / `job:elapsed` are real time.
+- **A command the engine refuses is no longer invisible** (Refs #47). `Can't use cheat command ai_disable in multiplayer, unless the
+  server has sv_cheats set to 1.`, `Can't use cheat cvar ...`, `Can't use command ...`, `Can't change replicated ConVar ...`,
+  `Convar ... is marked as cheat and cheats are off` and `Unknown command: x` only printed a console line, and the call that ran the
+  command reported success. Each such line is now an entry of `errors_since` (`realm: "console"`, with `refusal`: `cheat_command`,
+  `cheat_cvar`, `command_refused`, `replicated_cvar`, `cheat_range` or `unknown_command`, and `command`), so the `new_errors` summary
+  of `lua_job`, `lua_exec`, `lua_exec_file`, `tests_run`, `lua_reload` and `map_load` lists it with no extra call. A refusal repeated
+  every frame is capped at 20 entries per message per 10 s (the rest is counted in `suppressed`), so it cannot push the Lua errors
+  out of the 2000 kept. `lua_exec` waits two frames when its code queued console commands (`RunConsoleCommand` runs at the end of the
+  frame), so a refusal shows in its own `new_errors`.
+- **`instances_launch {kind: "srcds"}` starts dedicated servers** (Refs #47). `srcds_win64.exe` of an installed Garry's Mod Dedicated Server
+  (Steam app 4020) from `server_dir`, else the folder the bridge remembers (`bridge-cache.json`: `srcds_root`, `steamcmd`, filled by a launch and
+  by `status` of a srcds instance), Steam's libraries, the usual SteamCMD places; none found: `srcds_not_found` (places searched, the game's
+  version, the install command: the plugin skill installs one). Options: `count`, `map` (default gm_construct), `maxplayers` (default 2),
+  `bots` (the server's own `bots_add`), `owner`, `cheats` (default true), `bench` (`-mcp_bench`), `launch_args`, `keep`, `timeout_s`. Fixed:
+  `-ip 127.0.0.1` (loopback only), `+sv_lan 1`, a free game port each, `+sv_hibernate_think 1`, `-nocrashdialog`, below normal priority, no
+  window, never the user's archived config. The answer has the instance ids, pids, MCP and game ports, `load_s` per server. Servers show in
+  `instances_list` (`mode: srcds`) and close with `instances_close {pids|owner}`. `lua_mount` works on a server too (the module takes the
+  file system object `lua_shared` itself uses: a server has no `filesystem_stdio.dll`, so the old lookup found nothing; the slot layout is
+  checked as for a client): the launch mounts the folder, loads the map again and checks it.
+- **Server version check** (Refs #47): a SteamCMD server does not update itself while the game does. The launch compares
+  `garrysmod/steam.inf` (`PatchVersion`, `ClientVersion`, `ServerVersion`) of the server with the game's, reads the server's `buildid`, and reports
+  `versions` and `server_outdated`; an older server gets a `warning` with the exact SteamCMD update command (never run by the bridge).
+  An older module in the server folder is refused like a client's (`module_outdated`), with advice to keep a backup of the old files.
+
+### Changed
+
+- **Dedicated servers are outside the FP7137 lock** (Refs #47, docs/FP7137.md): a server launch does not wait or hold the lock, a `map_load`
+  sent to a server is not delayed nor counted in the 2 loads at a time, and a server loading its map no longer makes a client launch wait.
+  Clients are unchanged. `instances_close {owner}` now also closes `keep: true` test servers of an earlier session.
+
 ## 0.3.9
 
 ### Changed

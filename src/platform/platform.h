@@ -81,6 +81,10 @@ void sleep_ms(int ms);
 // Protected memory read: copies n bytes if the address is readable.
 bool safe_read(const void *addr, void *out, size_t n);
 
+// CPU time used by the calling thread so far, in seconds (issue #46: the benchmark mode check tells a busy main thread from a
+// sleeping one). -1 when unknown.
+double thread_cpu_seconds();
+
 // IPv4 addresses of this machine's network interfaces (dotted strings, loopback excluded).
 std::vector<std::string> local_ipv4_addresses();
 

@@ -184,6 +184,9 @@ there is no such path and `game_quit` answers the error `blocked` (stop the serv
 like a game: a server alone takes port 27080; next to a client game, use `instances_list` and pass `instance`
 (see [Several games at once](#several-games-at-once)). The plugin's skill can also set a server up for you.
 
+On Windows, `instances_launch {kind: "srcds"}` starts test servers (loopback only, own ports) from an installed Garry's Mod
+Dedicated Server and warns when that server is older than your game: a SteamCMD server does not update itself.
+
 ## Updates
 
 - **What updates by itself.** With auto-update on (`/plugin` → **Marketplaces** → `gmod-mcp` → **Enable auto-update**),
@@ -284,7 +287,7 @@ return { props = props }
 ```
 
 Also available: `job:sleep(seconds)`, `job:frames(n)`, `job:wait(fn, timeout)`, `job:report(value)` for intermediate
-results, `job:dt()` (real seconds since the last resume; `FrameTime()` on the server is the tick step, not that interval), `job:call(realm, code)` (runs a chunk in the other realm of the instance and returns its values, so one job can move the player on the server and check what the client sees), and `args` (also `job.args`) for the call's arguments. `async: true` returns at once with a job id
+results, `job:dt()` (real seconds since the last resume; `FrameTime()` on the server is the tick step, not that interval), `job:call(realm, code)` (runs a chunk in the other realm of the instance and returns its values, so one job can move the player on the server and check what the client sees), and `args` (also `job.args`) for the call's arguments. `job:sleep`, `job:elapsed` and `job:wait`'s timeout count real seconds: when the server runs faster than real time (benchmark mode, `host_timescale`), wait in game time with `job:sleep_game(s)`, `job:game_elapsed()`, `job:ticks(n)` and `job:wait(fn, timeout, {game = true})`, or pass `clock: "game"` so the plain helpers count game seconds. `async: true` returns at once with a job id
 (`lua_job_status` returns only the reports added since your previous call and, with `wait_s` of 15 or more, comes back by itself; `lua_job_cancel`), and `fresh_env: true` keeps the script's globals out of the game's `_G`. The agent learns this protocol from the tool description and the
 `write-lua-job` prompt.
 

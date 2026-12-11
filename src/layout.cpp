@@ -145,6 +145,12 @@ Check unmount_lua_shape(const Bytes &c) {
     return pass(slot);
 }
 
+bool fs_global_rel(const Bytes &c, int64_t &rel) {
+    if (!unmount_lua_shape(c).ok) return false;
+    rel = 7 + (int64_t)le32(c, 3);
+    return true;
+}
+
 Check empty_cache_shape(const Bytes &c) {
     if (c.size() < 0x100) return fail("code shorter than EmptyCache");
     // Loops over the file cache list: count (dword at +0x18) compared, and set to 0 at the end; entries freed with one call
@@ -371,6 +377,16 @@ Bytes slot_code(void *obj, int slot, size_t n) {
     void **vt = nullptr, *fn = nullptr;
     if (!obj || slot < 0 || !plat::safe_read(obj, &vt, sizeof vt) || !vt || !plat::safe_read(&vt[slot], &fn, sizeof fn) || !fn) return {};
     return code_at(fn, n);
+}
+
+void *file_system_of_lua_shared(void *obj) {
+    void **vt = nullptr, *fn = nullptr;
+    if (!obj || !plat::safe_read(obj, &vt, sizeof vt) || !vt || !plat::safe_read(&vt[11], &fn, sizeof fn) || !fn) return nullptr;
+    int64_t rel = 0;
+    if (!fs_global_rel(code_at(fn, 32), rel)) return nullptr;
+    void *fs = nullptr;
+    if (!plat::safe_read(static_cast<const char *>(fn) + rel, &fs, sizeof fs) || !fs) return nullptr;
+    return fs;
 }
 
 StrAt str_reader(const void *fn) {

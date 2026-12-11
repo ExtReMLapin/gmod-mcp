@@ -182,6 +182,13 @@ bool random_bytes(void *buf, size_t n) {
     return BCryptGenRandom(nullptr, static_cast<PUCHAR>(buf), (ULONG)n, BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0;
 }
 
+double thread_cpu_seconds() {
+    FILETIME c, e, k, u;
+    if (!GetThreadTimes(GetCurrentThread(), &c, &e, &k, &u)) return -1;
+    auto v = [](const FILETIME &f) { return (double)(((unsigned long long)f.dwHighDateTime << 32) | f.dwLowDateTime) / 1e7; };
+    return v(k) + v(u);
+}
+
 bool safe_read(const void *addr, void *out, size_t n) {
     SIZE_T got = 0;
     return ReadProcessMemory(GetCurrentProcess(), addr, out, n, &got) && got == n;

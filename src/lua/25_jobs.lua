@@ -87,30 +87,74 @@ function Job:report(value, channel)
 	A.send_report(channel or ("job:" .. self.id), item)
 end
 
+-- Issue #46: two clocks. "real" (SysTime) is the default; "game" (CurTime) stays valid when the server runs faster than real time
+-- (benchmark mode: 15-50x). The menu realm has no game clock: the game helpers fail there with invalid_params. The resume-time
+-- guard (resume_limit_s) and the slice (slice_ms) are always real time: they protect the real CPU.
+local function need_game_clock(what)
+	if A.realm == "menu" then A.fail("invalid_params", what .. ": the menu realm has no game clock (CurTime); run the job in the server or client realm") end
+end
+local function game_now() return CurTime() end
+local function engine_ticks()
+	if type(engine) ~= "table" or type(engine.TickCount) ~= "function" then A.fail("unsupported", "job:ticks: engine.TickCount is not available in this realm") end
+	return engine.TickCount()
+end
+
 -- Yielding helpers: the job resumes on a later frame.
-function Job:sleep(seconds) coroutine.yield("sleep", tonumber(seconds) or 0) end
+function Job:sleep(seconds)
+	if self.clock == "game" then return self:sleep_game(seconds) end
+	coroutine.yield("sleep", tonumber(seconds) or 0)
+end
+-- Resumes once CurTime() has advanced `seconds` (game time: stays valid when the server runs faster than real time).
+function Job:sleep_game(seconds)
+	need_game_clock("job:sleep_game")
+	coroutine.yield("sleep_game", tonumber(seconds) or 0)
+end
+-- Resumes after `n` engine ticks (engine.TickCount()).
+function Job:ticks(n)
+	need_game_clock("job:ticks")
+	coroutine.yield("ticks", math.max(1, math.floor(tonumber(n) or 1)))
+end
 function Job:frames(n) coroutine.yield("frames", math.max(1, math.floor(tonumber(n) or 1))) end
 function Job:yield() coroutine.yield("frames", 1) end
 -- Cheap to call in tight loops: yields only once the current frame's slice (slice_ms) is used up.
 function Job:step()
 	if SysTime() - self._resume_t0 >= self.slice then coroutine.yield("frames", 1) end
 end
--- Waits until cond() returns true (checked once per frame). Returns false on timeout.
-function Job:wait(cond, timeout)
-	local t0 = SysTime()
+-- Waits until cond() returns true (checked once per frame). Returns false on timeout. `opts.game` (default: the job's clock
+-- is "game"): the timeout counts game seconds (CurTime) instead of real ones.
+function Job:wait(cond, timeout, opts)
+	local game = self.clock == "game"
+	if type(opts) == "table" and opts.game ~= nil then game = opts.game == true end
+	if game then need_game_clock("job:wait {game = true}") end
+	local now = game and game_now or SysTime
+	local t0 = now()
 	while not cond() do
-		if timeout and SysTime() - t0 > timeout then return false end
+		if timeout and now() - t0 > timeout then return false end
 		coroutine.yield("frames", 1)
 	end
 	return true
 end
-function Job:elapsed() return SysTime() - self.started end
--- Issue #31: real seconds between the previous resume and this one (since the start on the first resume). FrameTime() is
--- the engine's tick step on the server, not the interval between two resumes of a job.
+-- Seconds since the job started: on the job's clock (real by default, game with clock = "game"). game_elapsed / real_elapsed are
+-- explicit.
+function Job:elapsed()
+	if self.clock == "game" then return self:game_elapsed() end
+	return SysTime() - self.started
+end
+function Job:real_elapsed() return SysTime() - self.started end
+function Job:game_elapsed()
+	need_game_clock("job:game_elapsed")
+	return game_now() - self.started_game
+end
+-- Issue #31: seconds between the previous resume and this one (since the start on the first resume). FrameTime() is
+-- the engine's tick step on the server, not the interval between two resumes of a job. Issue #46: game seconds under clock "game".
 function Job:dt() return self._dt or 0 end
 
 function H.job_start(args)
 	if type(args.code) ~= "string" then A.fail("invalid_params", "code: expected a string") end
+	-- Issue #46: the clock the plain helpers (sleep, elapsed, wait timeout, dt) count in.
+	local clock = args.clock == nil and "real" or args.clock
+	if clock ~= "real" and clock ~= "game" then A.fail("invalid_params", "clock: expected \"real\" or \"game\"") end
+	if clock == "game" then need_game_clock("clock \"game\"") end
 	local chunk = args.chunkname or ("=mcpagent:job:" .. A.realm)
 	local fn, cerr = A.compile(args.code, chunk)
 	if not fn then A.fail("lua_syntax_error", tostring(cerr), { chunkname = chunk, line = (A.compile_error_line(cerr)) }) end
@@ -124,7 +168,8 @@ function H.job_start(args)
 		-- No resume limit unless asked: a resume that never yields freezes the game (the caller notices).
 		limit = args.jit ~= true and tonumber(args.resume_limit_s) or nil,
 		hook_guard = args.hook_guard, depth = tonumber(args.depth), items = tonumber(args.limit), maxstr = tonumber(args.max_string),
-		started = SysTime(), _frames = 0, _resumes = 0, _cpu = 0, _blocked = {}, _blocked_seen = {}, _inc_failed = {}, _inc_seen = {},
+		started = SysTime(), clock = clock, started_game = A.realm ~= "menu" and CurTime() or nil, started_ticks = A.game_ticks(),
+			_frames = 0, _resumes = 0, _cpu = 0, _blocked = {}, _blocked_seen = {}, _inc_failed = {}, _inc_seen = {},
 		wake_t = 0, wake_frame = 0, state = "running",
 		_reports = {}, _reports_dropped = 0, _reports_truncated = 0, _reports_bytes = 0, _output = {}, _output_size = 0,
 	}, Job)
@@ -219,9 +264,34 @@ function Job:call(realm, code, opts)
 	return unpack(unpacked, 1, n)
 end
 
+-- Issue #46: the game clock and the engine ticks since the job started (nil in the menu realm), frozen when it ends, next to
+-- elapsed_s: with a server that runs faster than real time, the ratio is the speed.
+function A.game_ticks()
+	if A.realm == "menu" or type(engine) ~= "table" or type(engine.TickCount) ~= "function" then return nil end
+	return engine.TickCount()
+end
+
+local function stamp_finish(job)
+	job.finished_game = job.started_game and CurTime() or nil
+	job.finished_ticks = A.game_ticks()
+end
+
+local function add_timing(out, job)
+	if job.started_game then out.game_elapsed_s = (job.finished_game or CurTime()) - job.started_game end
+	local now = job.finished_ticks or A.game_ticks()
+	if now and job.started_ticks then out.ticks = now - job.started_ticks end
+	return out
+end
+
 local function resume(job)
 	local t0 = SysTime()
-	job._dt = t0 - (job._resume_t0 or job.started)
+	if job.clock == "game" then
+		local g = CurTime()
+		job._dt = g - (job._resume_g or job.started_game)
+		job._resume_g = g
+	else
+		job._dt = t0 - (job._resume_t0 or job.started)
+	end
 	local deadline = t0 + (job.limit or 0)
 	local oldf, oldmask, oldcount = debug.gethook()
 	if job.limit then
@@ -249,11 +319,13 @@ local function resume(job)
 	if not oldf then debug.sethook() end
 	job._resumes = job._resumes + 1
 	job._cpu = job._cpu + (SysTime() - t0)
+	job.wake_t, job.wake_game, job.wake_ticks = 0, nil, nil
 	if not res[1] then
 		job.state = "failed"
 		job.error = A.is_fail(res[2]) and res[2] or { code = "lua_error", message = tostring(res[2]) }
 		job.traceback = A.trim_traceback(debug.traceback(job.co, tostring(res[2])))
 		job.finished = SysTime()
+		stamp_finish(job)
 	elseif coroutine.status(job.co) == "dead" then
 		job.state = "done"
 		local r = { n = res.n - 1 }
@@ -261,9 +333,12 @@ local function resume(job)
 		local o = A.serialize_values(r, { depth = job.depth, limit = job.items, maxstr = job.maxstr }, {})
 		job.values, job.n, job.truncated, job.truncated_note = o.values, o.n, o.truncated, o.truncated_note
 		job.finished = SysTime()
+		stamp_finish(job)
 	else
 		local kind, amount = res[2], res[3]
 		if kind == "sleep" then job.wake_t = SysTime() + (amount or 0)
+		elseif kind == "sleep_game" then job.wake_game = CurTime() + (amount or 0)
+		elseif kind == "ticks" then job.wake_ticks = A.game_ticks() + (amount or 1)
 		elseif kind == "frames" then job.wake_frame = job._frames + (amount or 1)
 		else job.wake_frame = job._frames + 1 end  -- plain coroutine.yield(): next frame
 	end
@@ -277,7 +352,9 @@ function H.job_tick()
 			job._frames = job._frames + 1
 			if job._cancel then
 				job.state, job.finished = "cancelled", now
-			elseif now >= job.wake_t and job._frames >= job.wake_frame then
+				stamp_finish(job)
+			elseif now >= job.wake_t and job._frames >= job.wake_frame
+				and (not job.wake_game or CurTime() >= job.wake_game) and (not job.wake_ticks or A.game_ticks() >= job.wake_ticks) then
 				resume(job)
 			end
 			if job.state == "running" then active = active + 1 end
@@ -309,7 +386,7 @@ function H.job_poll(args)
 	local job = jobs[args.id]
 	if not job then unknown_job(args.id) end
 	if args.peek and job.state ~= "running" then
-		return { id = job.id, state = job.state, frames = job._frames, elapsed_s = (job.finished or SysTime()) - job.started, progress = job._progress }
+		return add_timing({ id = job.id, state = job.state, frames = job._frames, elapsed_s = (job.finished or SysTime()) - job.started, progress = job._progress }, job)
 	end
 	local out = {
 		id = job.id, state = job.state, frames = job._frames, resumes = job._resumes,
@@ -317,6 +394,7 @@ function H.job_poll(args)
 		progress = job._progress, reports_count = #job._reports, reports_dropped = job._reports_dropped, reports_truncated = job._reports_truncated,
 		chunkname = job.chunkname, async = job.async, generation = A.generation,
 	}
+	add_timing(out, job)
 	if args.incremental then take_reports(job, args, out) end
 	if job.state ~= "running" then
 		if not args.incremental then out.reports = J.array(job._reports) end
@@ -336,8 +414,8 @@ function H.job_list(args)
 	prune()
 	local out = J.array({})
 	for id, job in pairs(jobs) do
-		out[#out + 1] = { id = id, state = job.state, async = job.async, chunkname = job.chunkname, frames = job._frames,
-			elapsed_s = (job.finished or SysTime()) - job.started, progress = job._progress }
+		out[#out + 1] = add_timing({ id = id, state = job.state, async = job.async, chunkname = job.chunkname, frames = job._frames,
+			elapsed_s = (job.finished or SysTime()) - job.started, progress = job._progress }, job)
 	end
 	return { jobs = out, generation = A.generation }
 end

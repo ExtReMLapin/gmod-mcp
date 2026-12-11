@@ -435,6 +435,10 @@ class Fake(http.server.BaseHTTPRequestHandler):
                 srv.map_active -= 1; entry[2] = time.time()
             sc = {"map": args.get("map"), "duration_s": time.time() - t0}
             return self.reply_json(res({"content": [{"type": "text", "text": json.dumps(sc)}], "structuredContent": sc, "isError": False}))
+        if name == "bots_add":  # Issue #47: instances_launch {kind: srcds, bots}
+            with srv.lock: srv.bots_calls.append(args)
+            sc = {"added": [{"index": i} for i in range(args.get("n", 0))], "count": args.get("n", 0)}
+            return self.reply_json(res({"content": [{"type": "text", "text": json.dumps(sc)}], "structuredContent": sc}))
         if name == "console_exec" and srv.exec_answer:  # Issue #10: instances_launch {commands}
             with srv.lock:
                 srv.exec_calls.append(args); srv.order.append(("console_exec", args.get("cmd")))
@@ -478,6 +482,7 @@ class FakeServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
         self.status_answer = None  # chaos tests: what `status` says ({map, loading}), a function of the arguments
         self.exec_answer, self.exec_calls, self.order = None, [], []  # Issue #10: console_exec answers and the order of console_exec / map_load calls
         self.pid_dir, self.map_hold, self.map_log, self.map_active, self.map_max = None, None, [], 0, 0  # FP7137 tests
+        self.bots_calls = []  # Issue #47: the bots_add calls of instances_launch {kind: srcds, bots}
         self.tasks = {}  # Issue #41: map_load run as a task: id -> {end, result}
         self.extra_instances = []  # FP7137 tests (issue #7): games the bridge never started, as instances_list shows them (with "loading")
         threading.Thread(target=self.serve_forever, daemon=True).start()
@@ -4206,8 +4211,342 @@ def case_chaos_close():
         import shutil; shutil.rmtree(work, ignore_errors=True)
 
 
-CASES = {"a": case_a, "f": case_f, "m": case_m, "multi": case_multi, "session": case_session, "launch": case_launch, "orphans": case_orphans, "lua_mount": case_lua_mount, "win64_layout": case_win64_layout, "lua_mount_verify": case_lua_mount_verify, "launch_options": case_launch_options, "crash": case_crash, "lowmem": case_lowmem, "fp7137": case_fp7137, "orphan": case_orphan, "fuzz": case_fuzz, "fslow": lambda: case_f(slow=True), "b": case_b, "c": case_c, "retex": case_retex, "lua_mount_live": case_lua_mount_live, "edge_live": case_edge_live, "lua_mount_ecosystem": case_lua_mount_ecosystem, "edge": case_edge, "version": case_version, "errwarn": case_errwarn, "version_live": case_version_live, "observe": case_observe, "feedback": case_feedback, "codemode_tasks": case_codemode_tasks, "convar_crash": case_convar_crash, "fixes_live": case_fixes_live, "portconflict": case_portconflict, "unseen": case_unseen_loads, "handover": case_handover, "task_handover": case_task_handover, "tasks_coordinator_live": case_tasks_coordinator_live, "launch_mount_first": case_launch_mount_first, "close_coordinator": case_close_coordinator, "chaos_health": case_chaos_health, "chaos_launch": case_chaos_launch, "chaos_owner": case_chaos_owner, "chaos_final": case_chaos_final, "chaos_nogame": case_chaos_nogame, "return_focus": case_return_focus, "private_desktop": case_private_desktop, "module_check": case_module_check, "chaos_memory": case_chaos_memory, "chaos_relay": case_chaos_relay, "chaos_maps": case_chaos_maps, "chaos_job": case_chaos_job, "chaos_close": case_chaos_close, "early_lua": case_early_lua}
-DEFAULT = ["a", "f", "m", "multi", "session", "orphans", "lua_mount", "win64_layout", "lua_mount_verify", "launch_options", "crash", "lowmem", "fp7137", "orphan", "edge", "version", "errwarn", "feedback", "codemode_tasks", "portconflict", "unseen", "handover", "task_handover", "launch_mount_first", "close_coordinator", "chaos_health", "chaos_launch", "chaos_owner", "chaos_final", "chaos_nogame", "return_focus", "private_desktop", "module_check", "chaos_memory", "chaos_relay", "chaos_maps", "chaos_job", "chaos_close", "early_lua", "fuzz"]
+def case_srcds_launch():
+    """Issue #47: instances_launch {kind: "srcds"} starts dedicated servers (srcds_win64.exe) instead of clients. The stand-in game plays
+    the server: it records its command line and its priority class; the fake game server lists it as a `srcds` instance. Checks: the
+    command line of a test server (loopback, LAN mode, own game ports, cheats, bench, bots left to the module), refusals before anything
+    starts, the search for an installed server (srcds_not_found), the FP7137 lock not applying to servers (and still applying to
+    clients), the module version check, and closing by owner / pid."""
+    print("== SRCDS_LAUNCH: instances_launch {kind: srcds} starts dedicated servers, outside the FP7137 lock (Issue #47)", flush=True)
+    if os.name != "nt":
+        print("   (Windows only: instances_launch is Windows only)", flush=True)
+        return
+    fake = os.path.join(os.path.dirname(BRIDGE), "gmod-mcp-fakegame.exe")
+    if not os.path.exists(fake):
+        check("SRCDS_LAUNCH stand-in game built next to the bridge", False, fake)
+        return
+    import shutil
+    work = tempfile.mkdtemp(prefix="gmcp-srcds-")
+    srvdir = os.path.join(work, "server")           # a dedicated server install: srcds_win64.exe next to garrysmod/
+    os.makedirs(os.path.join(srvdir, "garrysmod"))
+    shutil.copy(fake, os.path.join(srvdir, "srcds_win64.exe"))
+    pid_dir, argv_file, prio_file = os.path.join(work, "pids"), os.path.join(work, "argv.txt"), os.path.join(work, "prio.txt")
+    os.makedirs(pid_dir)
+    shipped = os.path.join(work, "shipped")
+    dll = "gmsv_mcpagent_win64.dll"
+    fake_module(os.path.join(shipped, "garrysmod", "lua", "bin", dll), "0.9.0")
+    nowhere = os.path.join(work, "empty-library")   # the places the search looks in when the test sets GMOD_MCP_SRCDS_SEARCH
+    os.makedirs(nowhere)
+    port, env = free_port(), isolated_config(with_token=True)
+    game0 = os.path.join(work, "game0")  # the game the bridge compares the servers with: the same version as the servers below
+    os.makedirs(os.path.join(game0, "garrysmod")); shutil.copy(fake, os.path.join(game0, "gmod_win64.exe"))
+    open(os.path.join(game0, "garrysmod", "steam.inf"), "w").write("PatchVersion=2026.04.29\n")
+    open(os.path.join(srvdir, "garrysmod", "steam.inf"), "w").write("PatchVersion=2026.04.29\n")
+    os.makedirs(os.path.join(env["_TEST_CONFIG_DIR"], "gmod-mcp"), exist_ok=True)
+    with open(os.path.join(env["_TEST_CONFIG_DIR"], "gmod-mcp", "bridge-cache.json"), "w") as f: json.dump({"game_root": game0}, f)
+    env.update(GMCP_FAKE_PID_DIR=pid_dir, GMCP_FAKE_ARGV=argv_file, GMCP_FAKE_PRIORITY=prio_file, GMOD_MCP_MODULE_DIR=shipped,
+               GMOD_MCP_SRCDS_SEARCH=nowhere, GMOD_MCP_FP7137_SETTLE_MS="60000")
+    srv = FakeServer(port, version=bridge_version())
+    srv.pid_dir = pid_dir
+    def listing():
+        pids = []
+        for f in os.listdir(pid_dir):
+            try: pids.append(int(open(os.path.join(pid_dir, f)).read().strip()))
+            except (OSError, ValueError): pass
+        return {"coordinator_id": "client-1", "instances": [{"id": "srcds-%d" % p, "pid": p, "port": 1, "mode": "srcds", "map": srv.srv_map, "state": "running",
+                                                             "loading": False} for p in pids] + [dict(e) for e in srv.extra_instances]}
+    srv.srv_map = "gm_construct"
+    srv.instances_answer = listing
+    b = Bridge(port, env)
+    pids_all = []
+
+    def call(tool, args, timeout=60):
+        r = b.req("tools/call", {"name": tool, "arguments": args}, timeout)
+        res = (r or {}).get("result", {})
+        return res.get("structuredContent", {}), res.get("isError"), res
+
+    def launch(extra=None, **kw):
+        for f in (argv_file, prio_file):
+            if os.path.exists(f): os.remove(f)
+        args = {"kind": "srcds", "server_dir": srvdir, "owner": "srv", "timeout_s": 30}
+        args.update(extra or {}); args.update(kw)
+        sc, err, res = call("instances_launch", args)
+        lines = open(argv_file, encoding="utf-8", errors="replace").read().splitlines() if os.path.exists(argv_file) else []
+        for i in sc.get("instances", []): pids_all.append(i.get("pid"))
+        return sc, err, lines
+
+    def close_owner():
+        call("instances_close", {"owner": "srv"}, 30)
+        time.sleep(0.5)
+
+    def ports_of(lines):
+        out = []
+        for l in lines:
+            w = l.split()
+            out.append(int(w[w.index("-port") + 1]) if "-port" in w else None)
+        return out
+
+    try:
+        # 1. defaults: one server, the command line of a test server.
+        sc, err, lines = launch()
+        inst = (sc.get("instances") or [{}])[0]
+        line = lines[0] if lines else ""
+        check("SRCDS_LAUNCH one server starts: instance srcds-<pid>, pid alive, map gm_construct, no error", not err and len(sc.get("instances", [])) == 1 and inst.get("instance") == "srcds-%d" % inst.get("pid", 0) and alive(inst.get("pid", 0)) and inst.get("map") == "gm_construct" and inst.get("owner") == "srv", sc)
+        check("SRCDS_LAUNCH the answer says it is a server and where it was started from", sc.get("kind") == "srcds" and sc.get("server_dir", "").replace("\\", "/").lower() == srvdir.replace("\\", "/").lower() and "duration_s" in sc and "load_s" in sc, sc)
+        exe_ok = line.lower().replace("/", "\\").lstrip().startswith('"' + os.path.join(srvdir, "srcds_win64.exe").lower().replace("/", "\\") + '"')
+        check("SRCDS_LAUNCH the started file is srcds_win64.exe of the server folder", exe_ok, line)
+        for tok in ("-mcp ", "-mcp_test_client", "-ip 127.0.0.1", "+sv_lan 1", "+sv_cheats 1", "+sv_hibernate_think 1", "-nocrashdialog", "+maxplayers 2", "-mcp_owner srv"):
+            check("SRCDS_LAUNCH command line has %s" % tok.strip(), tok in line + " ", line)
+        check("SRCDS_LAUNCH ... and ends with +map gm_construct, a game port chosen", line.endswith(" +map gm_construct") and ports_of(lines)[0] and ports_of(lines)[0] >= 27015, line)
+        check("SRCDS_LAUNCH ... none of the client options (-multirun, -dxlevel, -windowed, fps caps, -condebug), no bench, this bridge's -mcpport passed on",
+              not any(t in line for t in ("-multirun", "-dxlevel", "-windowed", "fps_max", "-condebug", "-mcp_bench")) and "-mcpport %d" % port in line, line)
+        check("SRCDS_LAUNCH ... -console is passed (without it srcds_win64 waits on its own dialog)", " -console -mcp " in line, line)
+        prio = open(prio_file).read().strip() if os.path.exists(prio_file) else ""
+        check("SRCDS_LAUNCH the server runs below normal priority (class 0x4000)", prio == "16384", prio)
+        sc2, err2, res2 = call("instances_list", {})
+        mine = [i for i in sc2.get("instances", []) if i.get("pid") == inst.get("pid")]
+        check("SRCDS_LAUNCH instances_list shows it with mode srcds", len(mine) == 1 and mine[0].get("mode") == "srcds", sc2)
+        sc, err, res = call("instances_close", {"owner": "srv"}, 30)
+        time.sleep(0.5)
+        check("SRCDS_LAUNCH instances_close {owner} closes the server (process gone)", [c.get("pid") for c in sc.get("closed", [])] == [inst.get("pid")] and not alive(inst.get("pid", 0)), sc)
+
+        # 2. several servers, their own game ports, options.
+        srv.srv_map = "gm_flatgrass"
+        sc, err, lines = launch(count=3, map="gm_flatgrass", maxplayers=8, bots=4, cheats=False, bench=True, launch_args=["+sv_gravity", "400"])
+        ports = ports_of(lines)
+        check("SRCDS_LAUNCH three servers start, each with its own game port", not err and len(sc.get("instances", [])) == 3 and len(lines) == 3 and len(set(ports)) == 3 and all(p for p in ports), (sc, ports))
+        check("SRCDS_LAUNCH ... the ports are reported", sorted(i.get("game_port") for i in sc.get("instances", [])) == sorted(ports), sc)
+        l0 = lines[0] if lines else ""
+        check("SRCDS_LAUNCH cheats: false drops +sv_cheats; bench: true adds -mcp_bench; maxplayers 8; the extra argument comes before +map",
+              "sv_cheats" not in l0 and "-mcp_bench" in l0 and "+maxplayers 8" in l0 and "+sv_gravity 400" in l0 and l0.index("+sv_gravity") < l0.index("+map gm_flatgrass"), l0)
+        check("SRCDS_LAUNCH bots: 4 are added on each server through its own bots_add, reported per instance",
+              sorted(c.get("instance") for c in srv.bots_calls) == sorted(i.get("instance") for i in sc.get("instances", [])) and all(c.get("n") == 4 for c in srv.bots_calls)
+              and all(i.get("bots") == 4 for i in sc.get("instances", [])), (sc, srv.bots_calls))
+        close_owner()
+        srv.srv_map = "gm_construct"
+
+        # 3. refusals before anything starts.
+        bad = [({"maxplayers": 2, "bots": 5}, "do not fit"), ({"launch_args": ["+maxplayers", "9"]}, "maxplayers option"), ({"launch_args": ["-ip", "0.0.0.0"]}, "loopback"),
+               ({"launch_args": ["-port", "27015"]}, "game ports"), ({"launch_args": ["-mcp_bench"]}, "-mcp_bench"), ({"fps_max": 60}, "fps_max"),
+               ({"preset": "normal"}, "preset"), ({"early_lua": "print(1)"}, "early_lua"), ({"commands": ["echo hi"]}, "commands"),
+               ({"allow_shadow": True}, "allow_shadow"), ({"lua_mount": os.path.join(work, "gone")}, "lua_mount"),
+               ({"lua_mount": os.path.join(srvdir, "garrysmod")}, "lua_mount")]
+        for extra, word in bad:
+            sc, err, lines = launch(extra)
+            check("SRCDS_LAUNCH refused before anything starts: %s" % json.dumps(extra)[:60], err and word in json.dumps(sc) and not lines, sc)
+        # 3b. lua_mount on a server (Issue #47): mounted, the map loaded again, the engine's answer checked.
+        addon = os.path.join(work, "addon"); os.makedirs(os.path.join(addon, "lua"))
+        mounted = {}
+        def mount_answer(a):
+            if "path" in a: mounted["p"] = a["path"]
+            return {"lua_mount": mounted.get("p"), "base_lua_mounted": True, "engine_serves_folder": True}
+        srv.lua_mount_answer = mount_answer
+        srv.order.clear(); srv.lua_mount_calls.clear(); srv.map_hold = {"*": 0.2}  # records the map_load calls
+        sc, err, lines = launch(lua_mount=addon)
+        inst = (sc.get("instances") or [{}])[0]
+        lm = inst.get("lua_mount", {})
+        check("SRCDS_LAUNCH lua_mount: the server got the folder, then the map again, and the answer says active", not err and lm.get("active") is True and lm.get("map_reloaded") is True
+              and any("path" in c and c.get("instance") == inst.get("instance") for c in srv.lua_mount_calls) and ("map_load", "gm_construct") in srv.order and "-mcp_lua_mount" not in (lines[0] if lines else ""), (sc, srv.lua_mount_calls, srv.order))
+        check("SRCDS_LAUNCH ... the result repeats the folder", sc.get("lua_mount", "").replace("\\", "/").lower() == addon.replace("\\", "/").lower(), sc)
+        mounted["p"] = None
+        srv.lua_mount_answer = lambda a: {"lua_mount": None, "base_lua_mounted": True}  # the engine does not keep it
+        sc, err, lines = launch(lua_mount=addon)
+        check("SRCDS_LAUNCH lua_mount not active in the engine: launch_incomplete naming the server, servers kept running", err and sc.get("error", {}).get("code") == "launch_incomplete" and "lua_mount" in json.dumps(sc.get("error")) and sc.get("instances"), sc)
+        srv.lua_mount_answer = None; srv.map_hold = None
+        close_owner()
+        sc, err, lines = launch(kind="client", bench=True)
+        check("SRCDS_LAUNCH a server option on a client launch is refused too (bench, server_dir, bots, cheats)", err and "srcds" in json.dumps(sc) and not lines, sc)
+
+        # 4. no installed server, the search, and what the bridge remembers (bridge-cache.json: srcds_root, steamcmd).
+        def cache_of(e):
+            try: return json.load(open(os.path.join(e["_TEST_CONFIG_DIR"], "gmod-mcp", "bridge-cache.json")))
+            except (OSError, ValueError): return {}
+        check("SRCDS_LAUNCH a successful launch with server_dir remembers the folder (cache srcds_root)", os.path.normcase(os.path.normpath(cache_of(env).get("srcds_root", ""))) == os.path.normcase(os.path.normpath(srvdir)), cache_of(env))
+        sc, err, lines = launch(server_dir=os.path.join(work, "nope"))
+        e = sc.get("error", {})
+        check("SRCDS_LAUNCH a server_dir without srcds_win64.exe: srcds_not_found naming the folder", err and e.get("code") == "srcds_not_found" and "nope" in e.get("message", "") and not lines, sc)
+        check("SRCDS_LAUNCH ... and a wrong server_dir is not remembered", "nope" not in json.dumps(cache_of(env)), cache_of(env))
+        def fresh(search, cache=None):  # a bridge with its own config folder (nothing remembered unless `cache` says so)
+            cfg = isolated_config(with_token=True)
+            e2 = dict(env, APPDATA=cfg["APPDATA"], XDG_CONFIG_HOME=cfg["XDG_CONFIG_HOME"], _TEST_CONFIG_DIR=cfg["_TEST_CONFIG_DIR"])
+            if cache is not None: json.dump(cache, open(os.path.join(e2["_TEST_CONFIG_DIR"], "gmod-mcp", "bridge-cache.json"), "w"))
+            e2["GMOD_MCP_SRCDS_SEARCH"] = search
+            return e2, Bridge(port, e2)
+        def launch_on(bx, **kw):
+            args = {"kind": "srcds", "owner": "srv", "timeout_s": 30}; args.update(kw)
+            r = bx.req("tools/call", {"name": "instances_launch", "arguments": args}, 60)
+            res = (r or {}).get("result", {}); scx = res.get("structuredContent", {})
+            for i in scx.get("instances", []): pids_all.append(i.get("pid"))
+            return scx, res.get("isError")
+        e4, b4 = fresh(nowhere)
+        if os.path.exists(argv_file): os.remove(argv_file)
+        sc, err = launch_on(b4)
+        e = sc.get("error", {})
+        check("SRCDS_LAUNCH nothing installed anywhere searched: srcds_not_found, nothing started", err and e.get("code") == "srcds_not_found" and not os.path.exists(argv_file), sc)
+        check("SRCDS_LAUNCH ... the message lists the places searched, tells to load the gmod-mcp skill (Dedicated server section) to install one with SteamCMD, and names server_dir",
+              nowhere.replace("\\", "/").lower() in e.get("message", "").replace("\\", "/").lower() and "skill" in e.get("message", "").lower() and "steamcmd" in e.get("message", "").lower() and "server_dir" in e.get("message", "")
+              and isinstance(e.get("details", {}).get("searched"), list) and len(e["details"]["searched"]) >= 1, sc)
+        b4.close()
+        # remembered from a former session: the first place looked at, before the search places.
+        e5, b5 = fresh(nowhere, cache={"srcds_root": srvdir})
+        sc, err = launch_on(b5)
+        check("SRCDS_LAUNCH the remembered srcds_root is used when server_dir is absent, and the answer says so", not err and len(sc.get("instances", [])) == 1 and "remembered" in sc.get("found_by", "").lower(), sc)
+        b5.req("tools/call", {"name": "instances_close", "arguments": {"owner": "srv"}}, 30); b5.close(); time.sleep(0.5)
+        # a remembered folder that is gone does not stop the search (the next places are tried).
+        steamcmd = os.path.join(work, "steamcmd-like")
+        os.makedirs(os.path.join(steamcmd, "steamapps", "common", "GarrysModDS", "garrysmod"))
+        shutil.copy(fake, os.path.join(steamcmd, "steamapps", "common", "GarrysModDS", "srcds_win64.exe"))
+        open(os.path.join(steamcmd, "steamcmd.exe"), "wb").write(b"MZ")
+        e6, b6 = fresh(nowhere + os.pathsep + steamcmd, cache={"srcds_root": os.path.join(work, "deleted-server")})
+        sc, err = launch_on(b6)
+        check("SRCDS_LAUNCH a remembered folder that is gone is skipped; the search finds the Steam app 4020 folder (steamapps/common/GarrysModDS) and says how",
+              not err and len(sc.get("instances", [])) == 1 and sc.get("server_dir", "").replace("\\", "/").endswith("steamapps/common/GarrysModDS") and "4020" in sc.get("found_by", ""), sc)
+        c6 = cache_of(e6)
+        check("SRCDS_LAUNCH ... it remembers the server folder and the steamcmd.exe next to it (cache srcds_root, steamcmd)",
+              os.path.normcase(os.path.normpath(c6.get("srcds_root", ""))).endswith(os.path.normcase(os.path.join("steamapps", "common", "GarrysModDS")))
+              and os.path.normcase(os.path.normpath(c6.get("steamcmd", ""))) == os.path.normcase(os.path.normpath(os.path.join(steamcmd, "steamcmd.exe"))), c6)
+        b6.req("tools/call", {"name": "instances_close", "arguments": {"owner": "srv"}}, 30); b6.close(); time.sleep(0.5)
+        # a status answered by a server records its folder (an instance the user started by hand is found next time too).
+        e7, b7 = fresh(nowhere)
+        srv.status_answer = lambda a: {"mode": "srcds", "game_dir": os.path.join(srvdir, "garrysmod"), "map": "gm_construct"}
+        r = b7.req("tools/call", {"name": "status", "arguments": {"instance": "srcds-1"}}, 20)
+        time.sleep(0.5)
+        check("SRCDS_LAUNCH a status answered by a srcds instance remembers its folder (srcds_root = the folder above garrysmod), not game_root",
+              os.path.normcase(os.path.normpath(cache_of(e7).get("srcds_root", ""))) == os.path.normcase(os.path.normpath(srvdir)) and "game_root" not in cache_of(e7), cache_of(e7))
+        srv.status_answer = lambda a: {"mode": "client", "game_dir": os.path.join(work, "gameX", "garrysmod")}
+        r = b7.req("tools/call", {"name": "status", "arguments": {}}, 20)
+        time.sleep(0.5)
+        check("SRCDS_LAUNCH a status of a client still records game_root only", "game_root" in cache_of(e7) and os.path.normcase(os.path.normpath(cache_of(e7).get("srcds_root", ""))) == os.path.normcase(os.path.normpath(srvdir)), cache_of(e7))
+        srv.status_answer = None
+        b7.close()
+        time.sleep(0.5)
+
+        # 5. the module in the server folder: older than the bridge's, refused; same, started.
+        mod = os.path.join(srvdir, "garrysmod", "lua", "bin", dll)
+        fake_module(mod, "0.3.2")
+        sc, err, lines = launch()
+        e = sc.get("error", {})
+        check("SRCDS_LAUNCH an older module in the server folder: module_outdated, nothing started, the message gives the update steps and asks for a backup",
+              err and e.get("code") == "module_outdated" and not lines and "--module-dir" in e.get("message", "") and "backup" in e.get("message", "").lower() and "0.3.2" in e.get("message", ""), sc)
+        sc, err, lines = launch(ignore_outdated_module=True)
+        check("SRCDS_LAUNCH ignore_outdated_module starts it and still warns", not err and len(lines) == 1 and sc.get("module", {}).get("state") == "outdated" and "outdated" in sc.get("warning", ""), sc)
+        close_owner()
+        fake_module(mod, "0.9.0")
+        sc, err, lines = launch()
+        check("SRCDS_LAUNCH the current module starts without a warning", not err and len(lines) == 1 and sc.get("module", {}).get("state") == "current" and "warning" not in sc, sc)
+        close_owner()
+        os.remove(mod)
+
+        # 5b. versions: a server installed with SteamCMD does not update itself, the game does: warn (never refuse) when the server is older.
+        gamev = os.path.join(work, "gamev"); os.makedirs(os.path.join(gamev, "garrysmod")); shutil.copy(fake, os.path.join(gamev, "gmod_win64.exe"))
+        def put_inf(folder, text):
+            with open(os.path.join(folder, "garrysmod", "steam.inf"), "w") as f: f.write(text)
+        put_inf(srvdir, "PatchVersion=2026.04.29\nProductName=garrysmod\nappID=4000\n")
+        os.makedirs(os.path.join(srvdir, "steamapps"), exist_ok=True)
+        with open(os.path.join(srvdir, "steamapps", "appmanifest_4020.acf"), "w") as f: f.write('"AppState"\n{\n\t"buildid"\t\t"25375525"\n\t"TargetBuildID"\t\t"25375526"\n}\n')
+        fake_cmd = os.path.join(work, "tools", "steamcmd.exe"); os.makedirs(os.path.dirname(fake_cmd)); open(fake_cmd, "wb").write(b"MZ")
+        def versions_of(game_text, steamcmd=None):
+            if game_text is not None: put_inf(gamev, game_text)
+            elif os.path.exists(os.path.join(gamev, "garrysmod", "steam.inf")): os.remove(os.path.join(gamev, "garrysmod", "steam.inf"))
+            cache = {"srcds_root": srvdir, "game_root": gamev}
+            if steamcmd: cache["steamcmd"] = steamcmd
+            ex, bx = fresh(nowhere, cache=cache)
+            scx, errx = launch_on(bx)
+            bx.req("tools/call", {"name": "instances_close", "arguments": {"owner": "srv"}}, 30); bx.close(); time.sleep(0.5)
+            return scx, errx
+        sc, err = versions_of("PatchVersion=2026.10.02\n", steamcmd=fake_cmd)
+        v = sc.get("versions", {})
+        cmd = '"%s" +force_install_dir "%s" +login anonymous +app_update 4020 -beta x86-64 validate +quit' % (fake_cmd, srvdir)
+        norm = lambda t: t.replace("\\", "/").lower()
+        check("SRCDS_LAUNCH a server older than the game: the launch still happens (not refused) with server_outdated true", not err and len(sc.get("instances", [])) == 1 and sc.get("server_outdated") is True, sc)
+        check("SRCDS_LAUNCH ... both versions and the server's buildid are in the result",
+              v.get("server", {}).get("patch") == "2026.04.29" and v.get("game", {}).get("patch") == "2026.10.02" and v.get("server", {}).get("buildid") == "25375525" and v.get("verdict") == "server_older", sc)
+        check("SRCDS_LAUNCH ... the warning gives the exact SteamCMD update command (steamcmd path from the cache) and says the user must be asked (a download)",
+              norm(cmd) in norm(sc.get("warning", "")) and "ask" in sc.get("warning", "").lower() and norm(cmd) in norm(sc.get("update_command", "")), sc.get("warning"))
+        sc, err = versions_of("PatchVersion=2026.04.29\n")
+        check("SRCDS_LAUNCH same version: server_outdated false, no update warning", not err and sc.get("server_outdated") is False and "update" not in sc.get("warning", "").lower() and sc.get("versions", {}).get("verdict") == "same", sc)
+        sc, err = versions_of("PatchVersion=2026.01.01\n")
+        check("SRCDS_LAUNCH a server newer than the game: not outdated (the game is the one behind), said in the verdict", not err and sc.get("server_outdated") is False and sc.get("versions", {}).get("verdict") == "server_newer", sc)
+        sc, err = versions_of(None)
+        check("SRCDS_LAUNCH the game's version unknown: server_outdated null, versions.game null, and the result says so (no claim either way)",
+              not err and sc.get("server_outdated") is None and "server_outdated" in sc and sc.get("versions", {}).get("game") is None and "steam.inf" in json.dumps(sc.get("versions", {}).get("note", "")) and sc.get("versions", {}).get("verdict") == "unknown", sc)
+        # srcds_not_found carries the game's version, the install command and the steamcmd path when known, for the skill.
+        put_inf(gamev, "PatchVersion=2026.10.02\n")
+        en, bn = fresh(nowhere, cache={"game_root": gamev, "steamcmd": fake_cmd})
+        scn, errn = launch_on(bn)
+        d = scn.get("error", {}).get("details", {})
+        check("SRCDS_LAUNCH srcds_not_found details: the game's PatchVersion, the places searched, steamcmd (cached) and the install command",
+              errn and scn.get("error", {}).get("code") == "srcds_not_found" and d.get("game_version") == "2026.10.02" and d.get("steamcmd") == fake_cmd and "app_update 4020 -beta x86-64" in d.get("install_command", "") and isinstance(d.get("searched"), list), scn)
+        bn.close()
+        os.remove(os.path.join(srvdir, "garrysmod", "steam.inf")); shutil.rmtree(os.path.join(srvdir, "steamapps"), ignore_errors=True)
+
+        # 6. FP7137: a map load registered (a client loading) does not make a server start wait, and the state file is not written for it.
+        live = subprocess.Popen([fake], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=dict(os.environ))
+        try:
+            fp_seed(env, [("M", live.pid, 60, "map:gm_construct")], last_start=int(time.time() * 1000))
+            before = open(fp_state_file(env)).read()
+            t0 = time.time()
+            sc, err, lines = launch()
+            took = time.time() - t0
+            check("SRCDS_LAUNCH FP7137: a client's map load and a recent start do not delay a server launch (waited_s 0, no settle wait)", not err and len(lines) == 1 and nowait(sc) and took < 20, (took, sc))
+            after = open(fp_state_file(env)).read()
+            check("SRCDS_LAUNCH FP7137: the server launch leaves the shared lock state untouched (it registers nothing, last start unchanged)", after == before, (before, after))
+            srv_id = (sc.get("instances") or [{}])[0].get("instance", "srcds-0")
+            # map_load sent to the server: not held by a launch in progress nor by the 2-loads limit; sent to a client: still held.
+            fp_seed(env, [("L", live.pid, 60, "launch"), ("M", live.pid, 60, "map:a"), ("M", live.pid, 60, "map:b")], last_start=int(time.time() * 1000))
+            srv.order.clear(); srv.map_hold = {"*": 0.2}
+            t0 = time.time()
+            r = b.req("tools/call", {"name": "map_load", "arguments": {"map": "gm_flatgrass", "instance": srv_id, "timeout_s": 20}}, 30)
+            sc = (r or {}).get("result", {}).get("structuredContent", {})
+            check("SRCDS_LAUNCH FP7137: map_load to a server goes at once (not held by a launch in progress, the settle delay or 2 loads), waited_s 0",
+                  r is not None and not (r or {}).get("result", {}).get("isError") and nowait(sc) and time.time() - t0 < 8 and ("map_load", "gm_flatgrass") in srv.order, (sc, srv.order))
+            t0 = time.time()
+            r = b.req("tools/call", {"name": "map_load", "arguments": {"map": "gm_flatgrass", "instance": "client-77", "timeout_s": 12}}, 30)
+            sc = (r or {}).get("result", {}).get("structuredContent", {})
+            check("SRCDS_LAUNCH FP7137: map_load to a CLIENT is still held by the lock (a launch is in progress: it fails after its budget)",
+                  (r or {}).get("result", {}).get("isError") and sc.get("error", {}).get("code") in ("launch_in_progress", "map_load_in_progress") and time.time() - t0 >= 11, sc)
+            # the other way round: a server loading a map does not make a client launch wait.
+            fp_seed(env, [])
+            srv.extra_instances = [{"id": "srcds-4242", "pid": 4242, "port": 1, "mode": "srcds", "state": "running", "loading": True}]
+            game = os.path.join(work, "game"); os.makedirs(os.path.join(game, "garrysmod")); shutil.copy(fake, os.path.join(game, "gmod_win64.exe"))
+            env3 = dict(env, GMOD_MCP_FAKE_FREE_COMMIT_MB="100000", GMOD_MCP_FAKE_FREE_RAM_MB="100000")
+            b3 = Bridge(port, env3)
+            t0 = time.time()
+            r = b3.req("tools/call", {"name": "instances_launch", "arguments": {"count": 1, "owner": "srvc", "timeout_s": 25, "game_dir": game}}, 60)
+            sc = (r or {}).get("result", {}).get("structuredContent", {})
+            for i in sc.get("silent_pids", []): pids_all.append(i)
+            check("SRCDS_LAUNCH FP7137: a server loading its map does not make a CLIENT launch wait (no map_load_outside_bridge)", "map_load_outside_bridge" not in json.dumps(sc) and nowait(sc) and sc.get("error", {}).get("code") != "map_load_in_progress", sc)
+            b3.req("tools/call", {"name": "instances_close", "arguments": {"owner": "srvc"}}, 30)
+            b3.close()
+            srv.extra_instances = []
+        finally:
+            live.kill()
+        close_owner()
+
+        # 7. instances_close {pids} also closes a server.
+        sc, err, lines = launch()
+        pid = (sc.get("instances") or [{}])[0].get("pid", 0)
+        sc, err, res = call("instances_close", {"pids": [pid]}, 30)
+        time.sleep(0.5)
+        check("SRCDS_LAUNCH instances_close {pids} closes the server", [c.get("pid") for c in sc.get("closed", [])] == [pid] and not alive(pid), sc)
+
+        # 8. the tool description is short and the schema offers the server options.
+        r = b.req("tools/list", {})
+        tool = next((t for t in (r or {}).get("result", {}).get("tools", []) if t["name"] == "instances_launch"), {})
+        props = tool.get("inputSchema", {}).get("properties", {})
+        check("SRCDS_LAUNCH the schema offers kind, server_dir, bots, cheats, bench", all(k in props for k in ("kind", "server_dir", "bots", "cheats", "bench")) and props.get("kind", {}).get("enum") == ["client", "srcds"], list(props))
+        check("SRCDS_LAUNCH the description names the srcds kind", "srcds" in tool.get("description", ""), tool.get("description", "")[-300:])
+    finally:
+        b.close(); srv.stop()
+        for p in pids_all:
+            try:
+                if p and alive(p): subprocess.run(["taskkill", "/F", "/PID", str(p)], capture_output=True)
+            except Exception: pass
+        shutil.rmtree(work, ignore_errors=True)
+
+
+CASES = {"a": case_a, "f": case_f, "m": case_m, "multi": case_multi, "session": case_session, "launch": case_launch, "orphans": case_orphans, "lua_mount": case_lua_mount, "win64_layout": case_win64_layout, "lua_mount_verify": case_lua_mount_verify, "launch_options": case_launch_options, "crash": case_crash, "lowmem": case_lowmem, "fp7137": case_fp7137, "orphan": case_orphan, "fuzz": case_fuzz, "fslow": lambda: case_f(slow=True), "b": case_b, "c": case_c, "retex": case_retex, "lua_mount_live": case_lua_mount_live, "edge_live": case_edge_live, "lua_mount_ecosystem": case_lua_mount_ecosystem, "edge": case_edge, "version": case_version, "errwarn": case_errwarn, "version_live": case_version_live, "observe": case_observe, "feedback": case_feedback, "codemode_tasks": case_codemode_tasks, "convar_crash": case_convar_crash, "fixes_live": case_fixes_live, "portconflict": case_portconflict, "unseen": case_unseen_loads, "handover": case_handover, "task_handover": case_task_handover, "tasks_coordinator_live": case_tasks_coordinator_live, "launch_mount_first": case_launch_mount_first, "close_coordinator": case_close_coordinator, "chaos_health": case_chaos_health, "chaos_launch": case_chaos_launch, "chaos_owner": case_chaos_owner, "chaos_final": case_chaos_final, "chaos_nogame": case_chaos_nogame, "return_focus": case_return_focus, "private_desktop": case_private_desktop, "module_check": case_module_check, "chaos_memory": case_chaos_memory, "chaos_relay": case_chaos_relay, "chaos_maps": case_chaos_maps, "chaos_job": case_chaos_job, "chaos_close": case_chaos_close, "early_lua": case_early_lua, "srcds_launch": case_srcds_launch}
+DEFAULT = ["a", "f", "m", "multi", "session", "orphans", "lua_mount", "win64_layout", "lua_mount_verify", "launch_options", "crash", "lowmem", "fp7137", "orphan", "edge", "version", "errwarn", "feedback", "codemode_tasks", "portconflict", "unseen", "handover", "task_handover", "launch_mount_first", "close_coordinator", "chaos_health", "chaos_launch", "chaos_owner", "chaos_final", "chaos_nogame", "return_focus", "private_desktop", "module_check", "chaos_memory", "chaos_relay", "chaos_maps", "chaos_job", "chaos_close", "early_lua", "srcds_launch", "fuzz"]
 args = sys.argv[2:]
 if args[:1] == ["--serial"] or len(args) == 1:
     # One case at a time in this process (also what each parallel worker runs).

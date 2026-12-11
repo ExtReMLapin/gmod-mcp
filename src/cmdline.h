@@ -26,6 +26,16 @@ bool leave_game_first(const std::string &statement);
 // (the engine prints: Unknown command "name").
 std::vector<std::string> unknown_commands(const std::vector<std::string> &lines);
 
+// Issue #47: a console line in which the engine refuses a command. kind: cheat_command / cheat_cvar (cheat without sv_cheats),
+// command_refused ("Can't use command x in multiplayer"), replicated_cvar (a server convar set from a client), cheat_range
+// (sv_cheats 0 kept a value inside its range), unknown_command; name is the command or convar (lower case). The texts are the
+// engine's own (engine.dll; GMod prints `Unknown command: x`). The line must START with the engine's text: a line that merely
+// quotes it (an echo, a Lua error message) is no refusal.
+struct Refusal {
+    std::string kind, name;
+};
+bool console_refusal(const std::string &line, Refusal &out);
+
 // gmod-mcp's own log lines ("[mcpagent] ..."): not part of a command's output.
 bool own_log_line(const std::string &line);
 

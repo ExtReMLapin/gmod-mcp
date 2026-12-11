@@ -267,6 +267,32 @@ Verdict map_load_verdict(const State &s, int64_t now_ms, int64_t settle, size_t 
 
 bool exceeds_deadline(const Verdict &v, int64_t deadline_ms) { return v.wait && v.ready_at_ms > 0 && v.ready_at_ms > deadline_ms; }
 
+namespace {
+bool id_is_srcds(const std::string &id) { return id.rfind("srcds-", 0) == 0; }  // the module names an instance <mode>-<pid>
+}  // namespace
+
+bool targets_srcds(const std::string &target, const json &lst) {
+    std::string id = target;
+    if (id.empty() && lst.is_object() && lst.contains("coordinator_id") && lst["coordinator_id"].is_string()) id = lst["coordinator_id"].get<std::string>();
+    if (id.empty()) return false;
+    if (lst.is_object() && lst.contains("instances") && lst["instances"].is_array())
+        for (const auto &in : lst["instances"])
+            if (in.is_object() && in.value("id", "") == id && in.contains("mode") && in["mode"].is_string()) return in["mode"].get<std::string>() == "srcds";
+    return id_is_srcds(id);
+}
+
+std::vector<std::string> loading_client_ids(const json &lst, const std::string &except) {
+    std::vector<std::string> ids;
+    if (!lst.is_object() || !lst.contains("instances") || !lst["instances"].is_array()) return ids;
+    for (const auto &in : lst["instances"]) {
+        if (!in.is_object() || !in.value("loading", false) || in.value("state", "running") != "running" || in.value("id", "") == except) continue;
+        std::string id = in.value("id", "");
+        bool srcds = in.contains("mode") && in["mode"].is_string() ? in["mode"].get<std::string>() == "srcds" : id_is_srcds(id);
+        if (!srcds) ids.push_back(id.empty() ? "?" : id);
+    }
+    return ids;
+}
+
 size_t parallel_limit(size_t n, bool workaround_enabled) {
     if (!workaround_enabled) return n;
     return std::min(n, kMaxParallelMaps);

@@ -227,7 +227,7 @@ end
 function A.capture_begin()
 	local buf = {}
 	local saved = { print = print, Msg = Msg, MsgN = MsgN, MsgC = MsgC, RunConsoleCommand = RunConsoleCommand }
-	local frame = { buf = buf, saved = saved, size = 0, dropped = 0, blocked = {}, blocked_seen = {}, inc_failed = {}, inc_seen = {} }
+	local frame = { buf = buf, saved = saved, size = 0, dropped = 0, blocked = {}, blocked_seen = {}, inc_failed = {}, inc_seen = {}, queued = 0 }
 	capture_stack[#capture_stack + 1] = frame
 	-- Captured output is capped at 1 MiB (a print loop must not exhaust memory); the rest is counted as dropped.
 	local function add(s)
@@ -287,13 +287,24 @@ function A.capture_begin()
 			return unpack(r, 1, r.n)
 		end
 	end
-	if saved.RunConsoleCommand and IsConCommandBlocked then
+	-- Issue #47: RunConsoleCommand / game.ConsoleCommand only queue the command, which the engine runs at the end of the frame: a
+	-- refusal ("Can't use cheat command...") is printed after the call returns. Count them, so lua_exec can wait for the frame.
+	if saved.RunConsoleCommand then
 		RunConsoleCommand = function(cmd, ...)
-			if type(cmd) == "string" and not frame.blocked_seen[cmd] and IsConCommandBlocked(cmd) then
+			frame.queued = frame.queued + 1
+			if IsConCommandBlocked and type(cmd) == "string" and not frame.blocked_seen[cmd] and IsConCommandBlocked(cmd) then
 				frame.blocked_seen[cmd] = true
 				frame.blocked[#frame.blocked + 1] = cmd
 			end
 			return saved.RunConsoleCommand(cmd, ...)
+		end
+	end
+	if type(game) == "table" and type(game.ConsoleCommand) == "function" then
+		local real_cc = game.ConsoleCommand
+		frame.restore_game_cc = real_cc
+		game.ConsoleCommand = function(...)
+			frame.queued = frame.queued + 1
+			return real_cc(...)
 		end
 	end
 end
@@ -307,9 +318,10 @@ end
 
 -- Fields a result carries for what a capture noted: blocked_console_commands (Issue #11), include_failed (Issue #19) and the one
 -- `warning` that explains them. Nothing is set when nothing was noted.
-function A.apply_capture_fields(out, blocked, failed_includes)
+function A.apply_capture_fields(out, blocked, failed_includes, queued)
 	local arr, warn = A.blocked_fields(blocked)
 	out.blocked_console_commands, out.warning = arr, warn
+	if queued and queued > 0 then out.queued_console_commands = queued end  -- Issue #47: the module waits a frame for their refusals
 	if failed_includes and #failed_includes > 0 then
 		out.include_failed = J.array(failed_includes)
 		local w = "include(" .. table.concat(failed_includes, ", ") .. ") loaded nothing: include() only resolves paths under lua/ " ..
@@ -324,9 +336,10 @@ function A.capture_end()
 	local top = table.remove(capture_stack)
 	if not top then return "" end
 	for k, f in pairs(top.saved) do _G[k] = f end
+	if top.restore_game_cc then game.ConsoleCommand = top.restore_game_cc end
 	local out = table.concat(top.buf)
 	if top.dropped > 0 then out = out .. string.format("\n[mcpagent: output truncated, %d more bytes dropped]\n", top.dropped) end
-	return out, top.blocked, top.inc_failed
+	return out, top.blocked, top.inc_failed, top.queued
 end
 
 -- An error value as text: a string as is; a table through its __tostring, its message / msg / error field, or serialized

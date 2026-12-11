@@ -6,6 +6,7 @@
 #include <map>
 #include <mutex>
 
+#include "benchmode.h"
 #include "console.h"
 #include "events.h"
 #include "installer.h"
@@ -346,6 +347,30 @@ static int native_request_quit(lua_State *L) {
     return 1;
 }
 
+// native.bench_mode(on, keep_stressbots) -> json string; native.bench_refuse(why) (srcds only, server state): the dedicated server
+// benchmark mode (issue #46, benchmode.h). The Lua side (85_bench.lua) checks the speed after turning it on and calls bench_refuse
+// when the engine does not run one tick per frame faster than real time.
+static int native_bench_mode(lua_State *L) {
+    const auto &A = lua::api();
+    json r;
+    try {
+        r = benchmode::set(A.toboolean(L, 1) != 0, A.toboolean(L, 2) != 0);
+    } catch (...) {
+        r = json{{"ok", false}, {"error", "internal"}, {"reason", "benchmark mode call failed"}};
+    }
+    std::string s = r.dump(-1, ' ', false, json::error_handler_t::replace);
+    A.pushlstring(L, s.data(), s.size());
+    return 1;
+}
+static int native_thread_cpu(lua_State *L) {
+    lua::api().pushnumber(L, plat::thread_cpu_seconds());
+    return 1;
+}
+static int native_bench_refuse(lua_State *L) {
+    benchmode::refuse_after_check(lua::tostring(L, 1));
+    return 0;
+}
+
 // native.report(channel, json)
 static int native_report(lua_State *L) {
     std::string ch = lua::tostring(L, 1);
@@ -462,6 +487,14 @@ static bool inject(int realm, lua_State *L, std::string &e) {
     if (realm == realms::SERVER && g_cfg.mode == Mode::Dedicated) {
         A.pushcclosure(L, native_request_quit, 0);
         A.setfield(L, -2, "request_quit");
+        A.pushcclosure(L, native_bench_mode, 0);  // issue #46
+        A.setfield(L, -2, "bench_mode");
+        A.pushcclosure(L, native_bench_refuse, 0);
+        A.setfield(L, -2, "bench_refuse");
+        A.pushcclosure(L, native_thread_cpu, 0);
+        A.setfield(L, -2, "thread_cpu");
+        A.pushboolean(L, benchmode::requested_on_command_line() ? 1 : 0);
+        A.setfield(L, -2, "bench_requested");
     }
     if (realm == realms::MENU) {
         A.pushcclosure(L, native_engine_cmd, 0);
@@ -790,6 +823,9 @@ json call_runtime(int realm, const std::string &tool, const json &args) {
 }
 
 json rt(int realm, const std::string &tool, const json &args, double timeout_s) {
+    // A realm with no Lua state (no map loaded, srcds client realm, or no game frame yet) answers at once: queueing the call
+    // would wait the whole timeout for a main thread that has nothing to run it in (tests_run waited budget x 25 s per realm).
+    if (!realm_present(realm)) return realm_unavailable_err(realm);
     json r = jobs::run_on_main([=] { return call_runtime(realm, tool, args); }, timeout_s);
     if (jobs::is_timeout(r))
         return err("main_thread_timeout",

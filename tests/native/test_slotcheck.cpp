@@ -68,6 +68,18 @@ void test_iluashared_shapes() {
         CHECK(accepted(s, 18, unmount_lua_shape) == std::set<int>{11});
         CHECK(empty_cache_shape(code(s, 17)).ok);
         CHECK(accepted(s, 18, empty_cache_shape) == std::set<int>{17});
+        // Issue #47 (Lua mount on a dedicated server): the file system object lua_shared uses is the global UnMountLua loads
+        // (`mov rcx,[rip+disp32]`, 7 bytes): the offset is read from that wrapper and from no other slot.
+        Bytes un_code = code(s, 11);
+        int64_t rel = 0;
+        CHECK(fs_global_rel(un_code, rel));
+        CHECK(rel == 7 + (int32_t)(un_code[3] | (un_code[4] << 8) | (un_code[5] << 16) | ((uint32_t)un_code[6] << 24)));
+        for (int i = 0; i <= 18; ++i) {
+            int64_t other = 0;
+            CHECK(fs_global_rel(code(s, i), other) == (i == 11));
+        }
+        CHECK(!fs_global_rel(Bytes{0x48, 0x8b, 0x0d}, rel));  // cut short
+        CHECK(!fs_global_rel(Bytes{}, rel));
         // The IFileSystem slots lua_shared itself calls: RemoveSearchPaths = first slot + 5, MarkPathIDByRequestOnly = + 6.
         CHECK(b == 0 ? (un.slot == 10 && add.slot == 11) : (un.slot == 14 && add.slot == 15));
         CHECK(lua_top_shape(slotfx::bytes(kTop[b]), 8).ok);

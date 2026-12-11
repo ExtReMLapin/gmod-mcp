@@ -205,6 +205,117 @@ do
 	check(math.abs((v[4] or 0) - 2.45) < 1e-6, "Issue #31: job:dt() after a sleep is the whole interval")
 end
 
+-- Issue #46: on a server that runs faster than real time (benchmark mode), job:sleep / job:elapsed / job:wait / job:dt count
+-- REAL seconds (SysTime) while the game runs 15-50x faster. The game-clock helpers (job:sleep_game, job:game_elapsed, job:ticks,
+-- job:wait {game = true}) and `clock: "game"` count CurTime() instead. The clocks are driven by hand here: `sys` is the real
+-- clock, `cur` the game clock, `tick` the engine tick counter.
+do
+	local real_sys, real_cur, real_engine = SysTime, CurTime, engine
+	local sys, cur, tick = 1000, 50, 0
+	SysTime = function() return sys end
+	CurTime = function() return cur end
+	engine = { TickCount = function() return tick end }
+	local function advance(real_s, game_s, ticks)
+		sys, cur, tick = sys + real_s, cur + game_s, tick + (ticks or 0)
+		H.job_tick()
+	end
+	local function state(id) return call("job_poll", { id = id, peek = true }).result.state end
+
+	-- job:sleep_game(s) resumes once CurTime() advanced s, however much real time passed.
+	local st = call("job_start", { code = "job:sleep_game(2) return 'woke'" })
+	advance(0.1, 0.0)  -- first resume: starts the sleep
+	advance(100, 1.0)  -- 100 real seconds, 1 game second
+	check(state(st.result.id) == "running", "Issue #46: sleep_game(2) still sleeps after 100 real s and 1 game s")
+	advance(0.01, 1.5)
+	check(state(st.result.id) == "done", "Issue #46: sleep_game(2) wakes once the game clock advanced 2 s")
+
+	-- job:game_elapsed() is CurTime() since the job started.
+	st = call("job_start", { code = "job:sleep_game(3) return job:game_elapsed(), job:elapsed()" })
+	advance(0.1, 0.0) advance(1, 3.5)
+	local out = call("job_poll", { id = st.result.id })
+	check(out.ok and out.result.state == "done" and math.abs(out.result.values[1] - 3.5) < 1e-6, "Issue #46: job:game_elapsed() counts CurTime")
+	check(out.ok and math.abs(out.result.values[2] - 1.1) < 1e-6, "Issue #46: job:elapsed() still counts real seconds by default")
+	check(out.ok and math.abs(out.result.game_elapsed_s - 3.5) < 1e-6 and out.result.ticks == 0,
+		"Issue #46: the result reports game_elapsed_s and ticks next to elapsed_s")
+
+	-- job:ticks(n) resumes after n engine ticks.
+	st = call("job_start", { code = "job:ticks(5) return 'ticked'" })
+	advance(0.1, 0.1, 0)
+	advance(0.1, 0.1, 4)
+	check(state(st.result.id) == "running", "Issue #46: ticks(5) waits after 4 ticks")
+	advance(0.1, 0.1, 1)
+	out = call("job_poll", { id = st.result.id })
+	check(out.ok and out.result.state == "done" and out.result.ticks == 5, "Issue #46: ticks(5) resumes after 5 engine ticks, and the result counts them")
+
+	-- job:wait(cond, timeout, {game = true}): the timeout is in game seconds.
+	st = call("job_start", { code = "return job:wait(function() return false end, 2, { game = true })" })
+	advance(0.1, 0.0)
+	advance(100, 1.0)
+	check(state(st.result.id) == "running", "Issue #46: wait {game = true} does not time out after 100 real s (1 game s)")
+	advance(0.1, 1.5)
+	out = call("job_poll", { id = st.result.id })
+	check(out.ok and out.result.state == "done" and out.result.values[1] == false, "Issue #46: wait {game = true} times out after 2 game seconds")
+	-- Without the option the timeout stays real.
+	st = call("job_start", { code = "return job:wait(function() return false end, 2)" })
+	advance(0.1, 0.0)
+	advance(100, 0.0)
+	out = call("job_poll", { id = st.result.id })
+	check(out.ok and out.result.state == "done" and out.result.values[1] == false, "Issue #46: wait without {game = true} times out in real seconds")
+
+	-- clock = "game": the plain helpers use the game clock; the job's CPU guard stays real.
+	st = call("job_start", { code = "local d = job:dt() job:sleep(2) return job:elapsed(), job:dt(), job:wait(function() return false end, 1)", clock = "game" })
+	check(st.ok, "Issue #46: clock \"game\" accepted")
+	advance(0.1, 0.5)
+	advance(100, 1.0)
+	check(state(st.result.id) == "running", "Issue #46: clock game: job:sleep(2) counts game seconds")
+	advance(0.1, 1.5)  -- game elapsed since the start: 3.0; the sleep ended; the dt of this resume is 2.5 game s
+	advance(100, 0.4)
+	check(state(st.result.id) == "running", "Issue #46: clock game: job:wait timeout counts game seconds")
+	advance(0.1, 0.7)
+	out = call("job_poll", { id = st.result.id })
+	local v = out.ok and out.result.values or {}
+	check(out.ok and out.result.state == "done" and math.abs(v[1] - 3.0) < 1e-6 and math.abs(v[2] - 2.5) < 1e-6 and v[3] == false,
+		"Issue #46: clock game: job:elapsed() and job:dt() count CurTime (" .. tostring(v[1]) .. ", " .. tostring(v[2]) .. ")")
+	-- A job at clock "real" is unchanged: 100 real seconds end a 2 s job:sleep.
+	st = call("job_start", { code = "job:sleep(2) return 'real'" })
+	advance(0.1, 0.0) advance(100, 0.0)
+	check(state(st.result.id) == "done", "Issue #46: default clock stays real (job:sleep(2) ends after 100 real s)")
+	-- A running job reports both clocks in its status.
+	st = call("job_start", { code = "job:sleep_game(1000) return 1" })
+	advance(0.1, 0.0) advance(7, 3, 12)
+	out = call("job_poll", { id = st.result.id })
+	check(out.ok and out.result.state == "running" and math.abs(out.result.game_elapsed_s - 3.0) < 1e-6 and out.result.ticks == 12
+		and math.abs(out.result.elapsed_s - 7.1) < 1e-6, "Issue #46: lua_job_status of a running job reports elapsed_s, game_elapsed_s and ticks")
+	local l = call("job_list", {})
+	local seen = false
+	for _, j in ipairs(l.result.jobs) do if j.id == st.result.id then seen = j.game_elapsed_s ~= nil end end
+	check(seen, "Issue #46: job_list reports game_elapsed_s")
+	call("job_cancel", { id = st.result.id }) H.job_tick() call("job_poll", { id = st.result.id })
+	-- clock = "game" with a resume limit: the limit is still real CPU time (a runaway loop is stopped).
+	SysTime, CurTime = real_sys, real_cur
+	r = run_job({ code = "local x = 0 while true do x = x + 1 end", resume_limit_s = 0.3, clock = "game" })
+	check(r.ok and r.result.state == "failed", "Issue #46: resume_limit_s stays in real time under clock game")
+	SysTime, CurTime = function() return sys end, function() return cur end
+
+	-- Errors: a bad clock, and no game clock in the menu realm.
+	local e = call("job_start", { code = "return 1", clock = "fast" })
+	check(not e.ok and e.error.code == "invalid_params", "Issue #46: an unknown clock is invalid_params")
+	local saved_realm = A.realm
+	A.realm = "menu"
+	e = call("job_start", { code = "return 1", clock = "game" })
+	check(not e.ok and e.error.code == "invalid_params" and e.error.message:find("menu", 1, true), "Issue #46: clock game is refused in the menu realm")
+	st = call("job_start", { code = "job:sleep_game(1)" })
+	advance(0.1, 0.1)
+	out = call("job_poll", { id = st.result.id })
+	check(out.ok and out.result.state == "failed" and out.result.error.code == "invalid_params", "Issue #46: job:sleep_game fails with invalid_params in the menu realm")
+	st = call("job_start", { code = "return 1" })
+	advance(0.1, 0.1)
+	out = call("job_poll", { id = st.result.id })
+	check(out.ok and out.result.game_elapsed_s == nil and out.result.ticks == nil, "Issue #46: the menu realm reports no game clock")
+	A.realm = saved_realm
+	SysTime, CurTime, engine = real_sys, real_cur, real_engine
+end
+
 -- Issue #30 / #13 item 2 / #18 item 5: job:call(realm, code, opts) runs a chunk in another realm of the same instance and
 -- hands its values back. The module does the crossing (native.call_realm, same main thread); here it is a stub.
 do
@@ -828,6 +939,24 @@ check(r.ok and r.result.blocked_console_commands == nil, "lua_job: no field when
 IsConCommandBlocked = nil
 r = call("lua_exec", { code = "RunConsoleCommand('fps_max', '30') return 1" })
 check(r.ok and r.result.blocked_console_commands == nil, "without IsConCommandBlocked (older game) nothing is claimed")
+
+-- Issue #47: RunConsoleCommand and game.ConsoleCommand only queue the command (the engine runs it at the end of the frame and prints
+-- a refusal then): lua_exec counts the ones its code queued, so the module can wait for the frame; nothing queued, no field.
+do
+	local gran = {}
+	local old_gcc = game.ConsoleCommand
+	local mine = function(s) gran[#gran + 1] = s end
+	game.ConsoleCommand = mine
+	r = call("lua_exec", { code = "RunConsoleCommand('ai_disable', '1') RunConsoleCommand('sv_cheats', '1') game.ConsoleCommand('ai_disable 1\\n') return 1" })
+	check(r.ok and r.result.queued_console_commands == 3, "Issue #47: lua_exec counts the console commands it queued")
+	check(#gran == 1 and gran[1] == "ai_disable 1\n", "Issue #47: game.ConsoleCommand still reaches the engine")
+	check(RunConsoleCommand == real_rcc and game.ConsoleCommand == mine, "Issue #47: both functions are put back after the call")
+	r = call("lua_exec", { code = "game.ConsoleCommand('x') error('boom')" })
+	check(not r.ok and game.ConsoleCommand == mine, "Issue #47: game.ConsoleCommand is put back after an error")
+	r = call("lua_exec", { code = "return 1" })
+	check(r.ok and r.result.queued_console_commands == nil, "Issue #47: no field when nothing was queued")
+	game.ConsoleCommand = old_gcc
+end
 
 -- Issue #3 (live fuzz): debug_draw had no "arrow" primitive. A.arrow_segments(from, to) is the shaft plus two head wings
 -- as plain {x,y,z} pairs (the render hook turns them into lines): the shaft ends at the tip, the wings start at the tip
@@ -1547,6 +1676,57 @@ do
 	names = {}
 	for _, u in ipairs(r.result.unknown_globals or {}) do names[u.name] = true end
 	check(r.ok and names.prnit and names.expect and r.result.notes == nil, "lua_check: expect stays unknown in a normal file")
+end
+
+-- Issue #46: the benchmark mode's Lua side (85_bench.lua): the verdict of the speed check, and mcpagent.bench_mode's calls to the
+-- module (stubbed natives) with the temporary check timer.
+do
+	local calls, refused, timers = {}, nil, {}
+	local nat = A.native
+	nat.bench_mode = function(on, keep) calls[#calls + 1] = { on, keep } return J.encode({ ok = true, on = on, stressbots_reset = not keep }) end
+	nat.bench_refuse = function(why) refused = why end
+	nat.frames = nat.frames or function() return 0 end
+	local frame, clock, curtime, ticks = 0, 0, 0, 0
+	local frames0, sys0, cur0, eng0, timer0, mcp_print = nat.frames, SysTime, CurTime, engine, timer, MsgN
+	nat.frames = function() return frame end
+	local cpu = 0
+	nat.thread_cpu = function() return cpu end
+	SysTime = function() return clock end
+	CurTime = function() return curtime end
+	engine = { TickCount = function() return ticks end, TickInterval = function() return 0.015 end }
+	timer = { Create = function(n, d, r, f) timers[n] = f end, Remove = function(n) timers[n] = nil end, Simple = function() end }
+	MsgN = function() end
+	assert(loadfile(dir .. "/85_bench.lua"))()
+	local V = A.bench_verdict
+	local v = V(66, 66, 0.05, 0.99, 0.05)
+	check(v.ok and not v.busy and math.abs(v.speed - 19.8) < 0.01, "bench verdict: 1 tick per frame, 20x real time is a pass")
+	v = V(66, 66, 0.99, 0.99, 0.05)
+	check(not v.ok and v.reason:find("frame limiter", 1, true), "bench verdict: 1x real time with an idle main thread = the limiter still waits")
+	v = V(66, 132, 0.05, 1.98, 0.05)
+	check(not v.ok and v.reason:find("2.00 ticks per frame", 1, true), "bench verdict: 2 ticks per frame is a failure")
+	v = V(66, 66, 1.5, 0.99, 1.45)
+	check(v.ok and v.busy, "bench verdict: slower than real time with a busy main thread is the CPU limit, not a failure")
+	check(not V(66, 66, 0.99, 0.99, nil).ok, "bench verdict: 1x real time and no CPU figure is refused")
+	check(not V(0, 0, 0, 0, 0).ok, "bench verdict: no frame is a failure")
+	local r = mcpagent.bench_mode(true)
+	check(r.ok and r.on and r.checking_frames == 66 and calls[1][1] == true and calls[1][2] == false, "bench_mode(true): the module is called, the check starts")
+	check(timers.mcpagent_bench_check ~= nil, "bench_mode(true): a temporary check timer exists")
+	-- 66 frames at 1 tick per frame, 20x real time: the timer removes itself, nothing refused.
+	frame, ticks, clock, curtime = 66, 66, 0.05, 0.99
+	timers.mcpagent_bench_check()
+	check(timers.mcpagent_bench_check == nil and refused == nil and A.bench_status().check.ok, "bench check passes and removes its timer")
+	-- A second run where the engine still waits for real time: refused through the module.
+	frame, ticks, clock, curtime = 0, 0, 0, 0
+	mcpagent.bench_mode(true)
+	frame, ticks, clock, curtime, cpu = 66, 66, 0.99, 0.99, 0.02
+	timers.mcpagent_bench_check()
+	check(refused and refused:find("speed check failed", 1, true), "bench check failure turns the mode off through the module")
+	r = mcpagent.bench_mode(false, {})
+	check(r.ok and calls[#calls][1] == false and A.bench_status().check == nil, "bench_mode(false): off, no check left")
+	mcpagent.bench_mode(true, { keep_stressbots = true })
+	check(calls[#calls][2] == true, "bench_mode keep_stressbots is passed to the module")
+	nat.frames, SysTime, CurTime, engine, timer, MsgN = frames0, sys0, cur0, eng0, timer0, mcp_print
+	nat.bench_mode, nat.bench_refuse, nat.thread_cpu = nil, nil, nil
 end
 
 print(string.format("runtime_test: %d passed, %d failed", passes, fails))
