@@ -949,6 +949,7 @@ static std::string execute_inner(Prepared &p, int &http_status, const Emit &emit
     c.emit = emit ? &emit : nullptr;
     reqctx::Ctx rc;
     if (cancel) rc.cancel = cancel;
+    rc.client = c.client_key;  // Issue #53
     // Progress notifications (on the response stream) when the client sent a progressToken.
     json meta = p.params.value("_meta", json::object());
     if (emit && meta.is_object() && meta.contains("progressToken")) {

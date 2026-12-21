@@ -45,6 +45,10 @@ json ok(json result);
 // source?, realm}] (3 at most), more_groups, cursor}, or null when there were none. mcp::call_tool adds it as `new_errors` to the result
 // of the tools marked with mcp::set_reports_new_errors.
 json new_errors_since(uint64_t from);
+// Issue #53: map_load's lua_mount warning, said once per caller: unchanged since the last one, one short line and no state block.
+// `warning` "" (the folder is fine) forgets it.
+void add_mount_notice(json &result, const json &state, const std::string &warning);
+void forget_reported_errors();  // errors_clear (and tests): every error and warning is news again
 json realm_prop(const std::string &desc, bool with_menu = true);
 // The realm the module itself lives in: menu in client mode, server on srcds (a dedicated server has no menu). The default realm of
 // the Lua tools.

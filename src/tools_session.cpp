@@ -56,6 +56,7 @@ static json run_then(const json &then, double left_s, Clock::time_point t0) {
     if (outer) {
         reqctx::ProgressFn up = outer->progress;  // copied: inside the scope, reqctx::progress would call the inner one
         inner.cancel = outer->cancel;
+        inner.client = outer->client;  // Issue #53
         if (up) inner.progress = [up, t0, tool](double, double, const std::string &msg) { up(since(t0), 0, "then " + tool + ": " + msg); };
         scope = std::make_unique<reqctx::Scope>(&inner);
     }
@@ -179,14 +180,8 @@ static json map_load_impl(const json &args) {
                 // Issue #9: a mounted folder whose files changed since the realms loaded them (edited during the load), or a
                 // realm that did not get the folder: the running code is not what is on disk.
                 json lm = mount_state(mount_realms());
-                if (!lm.is_null()) {
-                    std::string mw = mount_warning(lm);
-                    if (!mw.empty()) {
-                        r["lua_mount"] = lm;
-                        r["warning"] = r.contains("warning") ? r["warning"].get<std::string>() + "; " + mw : mw;
-                    }
-                    if (mount_cache_emptied) r["lua_cache_emptied"] = true;
-                }
+                add_mount_notice(r, lm, lm.is_null() ? std::string() : mount_warning(lm));  // Issue #53: said once
+                if (!lm.is_null() && mount_cache_emptied) r["lua_cache_emptied"] = true;
                 return ok(r);
             }
         }

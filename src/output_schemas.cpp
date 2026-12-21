@@ -79,7 +79,8 @@ json values_props_note() { return S; }
 // Fewer turns: `new_errors`, the summary of the Lua errors recorded during a call (tools::new_errors_since); only present when there were some.
 json new_errors() {
     return obj({{"count", N}, {"groups", arr(obj({{"message", S}, {"count", N}, {"source", S}, {"realm", S}, {"refusal", S}, {"suppressed", N}}, {"message", "count", "realm"}))},
-                {"more_groups", N}, {"cursor", N}},
+                {"more_groups", N}, {"cursor", N},
+                {"already_reported", obj({{"groups", N}, {"errors", N}, {"sources", STRS}, {"read", S}}, {"groups", "errors", "read"})}},
                {"count", "groups", "more_groups", "cursor"});
 }
 

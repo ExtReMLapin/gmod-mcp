@@ -14,6 +14,8 @@ using ProgressFn = std::function<void(double progress, double total, const std::
 struct Ctx {
     std::shared_ptr<std::atomic<bool>> cancel = std::make_shared<std::atomic<bool>>(false);
     ProgressFn progress;  // may be empty
+    // Issue #53: who calls (the bridge's X-Gmod-Mcp-Client, one per agent session; "" unknown): what a caller was already told.
+    std::string client;
 };
 
 // Installs ctx on the calling thread for the lifetime of the scope (restores the previous one).

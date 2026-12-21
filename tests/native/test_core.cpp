@@ -47,6 +47,7 @@
 #include "resources.h"
 #include "prompts.h"
 #include "taskroute.h"
+#include "tasks.h"
 #include "tools.h"
 #include "platform/platform.h"
 #include "util.h"
@@ -349,6 +350,155 @@ static void test_new_errors_in_results() {
     json lng = new_errors_probe(json::array({json{{"message", std::string(500, 'x')}}}));
     CHECK(lng["structuredContent"]["new_errors"]["groups"][0].value("message", "").size() <= 203);
     console::errors_clear();
+}
+
+// Issue #53: an error group this game already gave a caller in full is counted, not repeated. The memory is per caller (the
+// bridge's X-Gmod-Mcp-Client): several agents behind one bridge share it, so what is not repeated stays counted, with the call
+// that lists it.
+static json probe_as(const std::string &client, const json &push) {
+    new_errors_probe(json::array());  // registers the probe
+    json body{{"jsonrpc", "2.0"}, {"id", 1}, {"method", "tools/call"},
+              {"params", {{"name", "zz_probe_new_errors"}, {"arguments", {{"push", push}}}}}};
+    mcp::Headers h;
+    if (!client.empty()) h["x-gmod-mcp-client"] = client;
+    int status = 0;
+    json r = json::parse(mcp::handle(body.dump(), h, status), nullptr, false);
+    if (!r.is_object() || !r.contains("result")) return json::object();
+    return r["result"].value("structuredContent", json::object()).value("new_errors", json::object());
+}
+
+static void test_known_errors_are_not_repeated() {
+    auto err = [](const std::string &m) { return json{{"message", m}, {"realm", "server"}}; };
+    auto clear = [] { CHECK(!mcp::call_tool("errors_clear", json::object()).value("isError", true)); };
+    clear();
+    const std::string one = "lua/k.lua:1: attempt to index a nil value (global 'somethingLongEnoughToCost')";
+    const json twice = json::array({err(one), err(one)});
+    auto groups = [](const json &ne) { return ne.value("groups", json::array()).size(); };
+    auto known = [](const json &ne, const char *k) { return ne.value("already_reported", json::object()).value(k, 0); };
+
+    json first = probe_as("bridge-A", twice);
+    CHECK(first.value("count", 0) == 2 && groups(first) == 1 && first["groups"][0]["message"] == one && !first.contains("already_reported"));
+    json again = probe_as("bridge-A", twice);
+    // The errors are not hidden: counted, with their file and the call that lists them.
+    CHECK(again.value("count", 0) == 2 && groups(again) == 0 && again.value("more_groups", -1) == 0);
+    CHECK(known(again, "groups") == 1 && known(again, "errors") == 2);
+    CHECK(again.value("already_reported", json::object()).value("sources", json()) == json::array({"lua/k.lua:1"}));
+    CHECK(again.value("already_reported", json::object()).value("read", "").find("errors_since {cursor: " + std::to_string(again.value("cursor", (uint64_t)0))) == 0);
+    CHECK(again.dump().find("attempt to index") == std::string::npos);
+    CHECK(known(probe_as("bridge-A", twice), "groups") == 1);  // and a third time
+    // That cursor gives them whole.
+    json es = mcp::call_tool("errors_since", json{{"cursor", again.value("cursor", (uint64_t)0)}});
+    json g = es.value("structuredContent", json::object()).value("groups", json::array());
+    CHECK(g.size() == 1 && g[0].value("message", "") == one);
+
+    // Another caller has not seen it: in full for that one. A caller with no name (plain HTTP, or relayed without the header)
+    // cannot be told apart from another: always in full.
+    json other = probe_as("bridge-B", twice);
+    CHECK(groups(other) == 1 && other["groups"][0]["message"] == one && !other.contains("already_reported"));
+    CHECK(groups(probe_as("", twice)) == 1);
+    CHECK(groups(probe_as("", twice)) == 1 && !probe_as("", twice).contains("already_reported"));
+
+    // A new error next to a known one is given in full.
+    json mixed = probe_as("bridge-A", json::array({err(one), err("lua/k.lua:2: two")}));
+    CHECK(mixed.value("count", 0) == 2 && groups(mixed) == 1 && mixed["groups"][0]["message"] == "lua/k.lua:2: two" && known(mixed, "errors") == 1);
+
+    // Groups left out of an answer (more_groups) were not reported: they come in full later.
+    json five = json::array();
+    for (int i = 1; i <= 5; ++i) five.push_back(err("lua/d.lua:" + std::to_string(i) + ": d"));
+    json d1 = probe_as("bridge-A", five);
+    CHECK(groups(d1) == 3 && d1.value("more_groups", 0) == 2 && !d1.contains("already_reported"));
+    json d2 = probe_as("bridge-A", five);
+    CHECK(groups(d2) == 2 && d2.value("more_groups", -1) == 0 && known(d2, "groups") == 3);
+    json d3 = probe_as("bridge-A", five);
+    CHECK(groups(d3) == 0 && known(d3, "groups") == 5 && known(d3, "errors") == 5);
+    CHECK(d3.value("already_reported", json::object()).value("sources", json::array()).size() == 3);  // 3 at most
+
+    // errors_clear starts afresh.
+    clear();
+    CHECK(groups(probe_as("bridge-A", twice)) == 1);
+
+    // Bounded memory, and forgetting means "shown in full again", never "hidden": 600 groups push the first one out...
+    for (int i = 0; i < 600; ++i) probe_as("bridge-A", json::array({err("lua/m.lua:" + std::to_string(i) + ": m")}));
+    CHECK(groups(probe_as("bridge-A", twice)) == 1);
+    CHECK(groups(probe_as("bridge-A", json::array({err("lua/m.lua:599: m")}))) == 0);
+    // ...and 40 other callers push out the caller that has been quiet the longest.
+    for (int i = 0; i < 40; ++i) probe_as("bridge-x" + std::to_string(i), twice);
+    CHECK(groups(probe_as("bridge-A", twice)) == 1);
+    CHECK(groups(probe_as("bridge-x39", twice)) == 0);
+
+    // A call run as a task keeps its caller (map_load runs so), and so does one another instance's coordinator relays.
+    clear();
+    mcp::set_task_support("zz_probe_new_errors", "optional");
+    auto task_of = [&](const std::string &client, const json &push) {
+        json body{{"jsonrpc", "2.0"}, {"id", 2}, {"method", "tools/call"},
+                  {"params", {{"name", "zz_probe_new_errors"}, {"arguments", {{"push", push}}}, {"task", json::object()}}}};
+        int status = 0;
+        json r = json::parse(mcp::handle(body.dump(), mcp::Headers{{"x-gmod-mcp-client", client}}, status), nullptr, false);
+        std::string id = r.value("result", json::object()).value("task", json::object()).value("taskId", "");
+        json res{{"jsonrpc", "2.0"}, {"id", 3}, {"method", "tasks/result"}, {"params", {{"taskId", id}}}};
+        json out = json::parse(mcp::handle(res.dump(), mcp::Headers{{"x-gmod-mcp-client", client}}, status), nullptr, false);
+        return out.value("result", json::object()).value("structuredContent", json::object()).value("new_errors", json::object());
+    };
+    CHECK(groups(task_of("bridge-T", twice)) == 1);
+    CHECK(groups(task_of("bridge-T", twice)) == 0);
+    CHECK(groups(probe_as("bridge-T", twice)) == 0);  // the same caller, task or not
+    CHECK(groups(task_of("bridge-U", twice)) == 1);
+    auto owner_side = [&](const std::string &client) {
+        json made = taskroute::local(json{{"op", "create"}, {"era", "legacy"}, {"tool", "zz_probe_new_errors"}, {"client", client},
+                                          {"args", {{"push", twice}}}, {"task", json::object()}});
+        std::string id = made.value("task", json::object()).value("taskId", "");
+        return tasks::result(json{{"taskId", id}}).value("structuredContent", json::object()).value("new_errors", json::object());
+    };
+    CHECK(groups(owner_side("bridge-R")) == 1);
+    CHECK(groups(probe_as("bridge-R", twice)) == 0);
+    // ...and the coordinator sends the caller's name with the task it asks another instance to create.
+    std::string sent;
+    taskroute::set_remote([&](const std::string &, const json &req) -> json {
+        sent = req.value("client", "");
+        return json{{"task", {{"taskId", "0123456789abcdef0123456789abcdef"}, {"status", "working"}}}};
+    });
+    {
+        reqctx::Ctx c;
+        c.client = "bridge-C";
+        reqctx::Scope scope(&c);
+        taskroute::create("status", json{{"instance", "elsewhere"}}, json::object(), tasks::Era::Legacy, "elsewhere");
+    }
+    taskroute::set_remote(nullptr);
+    CHECK(sent == "bridge-C");
+    mcp::set_task_support("zz_probe_new_errors", "forbidden");
+    clear();
+}
+
+// Issue #53: the same lua_mount warning after every map load is said once, then in one short line.
+static void test_repeated_mount_warning() {
+    const std::string text = "1 file(s) of the mounted folder changed since the game loaded them, so the game still runs the old code: lua/a.lua.";
+    json state{{"path", "D:/dev/x"}, {"stale_files", json::array({json{{"file", "lua/a.lua"}, {"reason", "modified"}}})}};
+    auto as = [](const std::string &client, const json &st, const std::string &warning, json r = json{{"map", "gm_x"}}) {
+        reqctx::Ctx c;
+        c.client = client;
+        reqctx::Scope scope(&c);
+        tools::add_mount_notice(r, st, warning);
+        return r;
+    };
+    tools::forget_reported_errors();
+    json a = as("m-A", state, text);
+    CHECK(a.value("warning", "") == text && a.value("lua_mount", json()) == state);
+    json b = as("m-A", state, text);
+    CHECK(!b.contains("lua_mount"));  // the state block is the bulk of it
+    CHECK(b.value("warning", "").find("same lua_mount warning") == 0 && b.value("warning", "").find("status") != std::string::npos &&
+          b.value("warning", "").size() < 160);
+    CHECK(as("m-B", state, text).value("warning", "") == text);  // another caller: whole
+    as("", state, text);
+    CHECK(as("", state, text).value("warning", "") == text);      // no name: whole
+    json changed = state;
+    changed["stale_files"].push_back(json{{"file", "lua/b.lua"}, {"reason", "new"}});
+    CHECK(as("m-A", changed, text + " lua/b.lua").value("lua_mount", json()) == changed);  // the state changed: whole again
+    CHECK(as("m-A", state, "").size() == 1);                                               // clean: nothing added...
+    CHECK(as("m-A", changed, text + " lua/b.lua").contains("lua_mount"));                  // ...and the next one is news
+    // After another warning of the same answer.
+    json r = as("m-A", changed, text + " lua/b.lua", json{{"warning", "the loaded map does not match the requested map"}});
+    CHECK(r.value("warning", "").find("the loaded map does not match the requested map; same lua_mount warning") == 0);
+    tools::forget_reported_errors();
 }
 
 // Issue #24: errors_since filters by source (prefix of the file of the error: the place named in the message, else the first
@@ -5202,3 +5352,5 @@ int main(int argc, char **argv) {
     std::printf("core: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }
+    test_known_errors_are_not_repeated();  // Issue #53 (same probe tool)
+    test_repeated_mount_warning();         // Issue #53
