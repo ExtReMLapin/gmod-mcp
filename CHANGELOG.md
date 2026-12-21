@@ -1,5 +1,39 @@
 # Changelog
 
+## 0.3.11
+
+### Added
+
+- **A server in benchmark mode rests when nobody uses it** (Fixes #49): after 30 s without a tool call or a running `lua_job` it goes back to
+  normal speed (2 % of a core instead of a full one, measured) and is fast again before the next call or job runs. `-mcp_bench_idle <s>` or
+  `mcpagent.bench_mode(true, {idle_s = N})` changes the delay, 0 = never. Looking at `instances_list` or `status` does not wake it. Code left
+  running alone by `lua_exec` (a timer) slows down to real time after the delay: use `lua_job`, or `idle_s = 0`.
+- **`lua_jobs_wait`** (Refs #50): one call waits for several `lua_job` jobs, on one or several instances, until all or any of them ended.
+- **`gmod-mcp-bridge --update-modules`** (Windows): copies the plugin's module into the game and every dedicated server it knows, with a backup
+  and a read-back. `--dry-run`, `--install`, `--place <folder>`, `--allow-downgrade`.
+- `map_load {bots: N}` adds the bots before `then` runs, and refuses before loading when they cannot fit (Fixes #54).
+
+### Changed
+
+- **A finished `lua_job` result can be read again for 10 minutes** with `lua_job_status`, marked `already_delivered` (Fixes #51). The
+  descriptions say to keep waits made from a script under 120 s (Fixes #56).
+- **Shorter answers**, `verbose: true` gives every field: a running `lua_job_status` and the `lua_job {async}` acknowledgement (Fixes #52),
+  `instances_launch`, `instances_list`, `bots_add` (`count` and `ids`) (Fixes #58). `coordinator_warning` is only in the verbose list (Refs #59).
+- `new_errors` gives an error in full once per caller, then counts it in `already_reported`; an unchanged `lua_mount` warning is one line
+  (Fixes #53).
+- Argument names agents guess are accepted, declared in the schemas: `job_id`, `count` (`bots_add`), `instance` (`instances_close`); an unknown
+  argument of a bridge tool names the closest valid one (Fixes #57).
+- `instances_launch {kind: "srcds"}` no longer adds waits of its own: 3.1 s to 2.25 s for one server (docs/BOOT_TIME.md).
+
+### Fixed
+
+- **A dedicated server that never answered** (Fixes #55): a server closed while gmod-mcp was loading made the next one start without gmod-mcp.
+  Servers and test clients no longer do that (the user's own game keeps this protection). A server that stays silent anyway is replaced once
+  inside the launch (`replaced`), and a timeout lists the servers that are ready and usable.
+- A dedicated server that crashed was reported as `client_crashed` by the bridge; it is `server_crashed`.
+- `lua_job_cancel` with nothing to cancel said that the job stops at its next frame.
+- The skill said that a Linux server in WSL is twice as fast: only an empty map is; on real work it is not faster.
+
 ## 0.3.10
 
 ### Added
