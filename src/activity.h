@@ -34,6 +34,7 @@ enum class Rest { Keep, Sleep, Wake };
 // on: benchmark mode is wanted; asleep: it is suspended; limit_s: rest after this long (0 or less, or not a number: never);
 // quiet_s: seconds without activity; busy: a call or a job is in progress.
 Rest decide_rest(bool on, bool asleep, double limit_s, double quiet_s, bool busy);
+double floor_rest_s(double s);  // pure: 0 (or less) = never, else at least 1 s
 // Pure: -mcp_bench_idle's value ("" = default; 0 = never; unreadable or negative = default).
 double parse_rest_s(const std::string &v);
 

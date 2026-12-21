@@ -777,7 +777,11 @@ void pump(lua_State *host) {
     if (g_cfg.mode == Mode::Dedicated) {  // issue #49: an idle benchmark-mode server rests; it wakes before the jobs and calls below
         bool busy = activity::in_call() || map_loading();
         for (int r = 0; r < realms::COUNT; ++r) busy = busy || g_jobs_active[r];
-        benchmode::rest_frame(busy);
+        benchmode::rest_frame(busy, [] {
+            std::string out, e;
+            lua_State *L = realms::state(realms::SERVER);
+            return L && lua::run(L, "local c = __mcpagent.convar('sv_stressbots') return tostring(c and c:GetInt() or 0)", "=mcpagent:rest", &out, e) && out == "1";
+        });
     }
     tick_lua_jobs();
     // Refreshes the lock state (for status) even without a client call.

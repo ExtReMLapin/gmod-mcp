@@ -83,7 +83,17 @@ static void calls() {
     CHECK(!activity::in_call());
 }
 
+// The shortest rest delay: under 1 s the server could rest while the speed check of benchmark mode still counts its 66 frames.
+static void rest_floor() {
+    CHECK(activity::floor_rest_s(0.05) == 1.0);
+    CHECK(activity::floor_rest_s(1.0) == 1.0);
+    CHECK(activity::floor_rest_s(30.0) == 30.0);
+    CHECK(activity::floor_rest_s(0) == 0);  // never rests, still
+    CHECK(activity::floor_rest_s(-1) == 0);
+}
+
 void test_activity() {
+    rest_floor();
     rest_decision();
     rest_flag();
     who_counts();

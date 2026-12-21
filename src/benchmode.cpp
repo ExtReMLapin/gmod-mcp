@@ -175,10 +175,10 @@ json set(bool on, bool keep_stressbots) {
 
 void set_rest_after(double s) {
     std::lock_guard<std::mutex> lk(g_mu);
-    g_rest_after_s = s;
+    g_rest_after_s = activity::floor_rest_s(s);
 }
 
-void rest_frame(bool busy) {
+void rest_frame(bool busy, const std::function<bool()> &stressbots_set) {
     if (busy) activity::touch();  // the quiet time counts from the end of the last job
     std::lock_guard<std::mutex> lk(g_mu);
     if (!g_on || !g_r.ok) return;
@@ -189,11 +189,13 @@ void rest_frame(bool busy) {
             g_asleep = true;
             ++g_rests;
             return;
-        case activity::Rest::Wake:
-            g_r.set_bench(g_r.engine, true);  // the engine turns sv_stressbots on with it
-            if (g_stressbots_reset) g_r.set_int(g_r.convar, 0);
+        case activity::Rest::Wake: {
+            const bool stressbots = stressbots_set();  // as it is now, whoever set it: a rest changes nothing a test can see
+            g_r.set_bench(g_r.engine, true);           // the engine turns sv_stressbots on with it
+            if (!stressbots) g_r.set_int(g_r.convar, 0);
             g_asleep = false;
             return;
+        }
     }
 }
 

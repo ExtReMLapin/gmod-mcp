@@ -46,6 +46,8 @@ Rest decide_rest(bool on, bool asleep, double limit_s, double quiet_s, bool busy
     return rest ? Rest::Sleep : Rest::Wake;
 }
 
+double floor_rest_s(double s) { return s > 0 ? (s < 1.0 ? 1.0 : s) : 0; }
+
 double parse_rest_s(const std::string &v) {
     if (v.empty()) return kDefaultRestS;
     char *end = nullptr;

@@ -14,6 +14,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -57,7 +58,9 @@ nlohmann::json set(bool on, bool keep_stressbots);
 // the next call or job turns it on again before it runs. `on` stays true meanwhile. 0 = never rests.
 void set_rest_after(double s);
 // Once per frame, before the jobs and the calls of that frame. busy: a call or a job is in progress.
-void rest_frame(bool busy);
+// stressbots_set: is sv_stressbots on right now? Asked only at a wake-up: the engine turns it on with the mode, so the wake-up puts
+// back the value it had.
+void rest_frame(bool busy, const std::function<bool()> &stressbots_set);
 // The Lua side's speed check failed: turn the mode off and remember why (status.bench_mode.reason).
 void refuse_after_check(const std::string &why);
 // True when the dedicated server was started with -mcp_bench.
