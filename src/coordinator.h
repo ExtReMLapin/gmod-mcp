@@ -29,6 +29,9 @@ std::string gone_message(const std::string &id, uint32_t pid, double seconds_ago
 // while the member was alive (0 = never recorded). A different stamp means the pid was reused by an unrelated process.
 bool same_process_running(uint64_t now, uint64_t recorded);
 nlohmann::json instances();  // for instances_list
+// Pure (issue #58): an entry of instances_list without the fields that hold their ordinary value. An instance in trouble (hung, stalled,
+// crashed, unresponsive) keeps every field.
+nlohmann::json compact_entry(const nlohmann::json &entry, const std::string &own_version);
 // Id of the instance serving as coordinator (this one, or the one that answered the last heartbeat; "" if unknown).
 std::string coordinator_id();
 // How long the coordinator waits for an instance's answer to a relayed call (read timeout). Longer than the longest wait a

@@ -20,6 +20,7 @@
 #include <windows.h>
 #endif
 
+#include "activity.h"
 #include "agent.h"
 #include "argcheck.h"
 #include "call_shape.h"
@@ -2900,6 +2901,7 @@ static void test_crash_report_coordinator() {
     tools::register_core();     // status
     tools::register_session();  // game_terminate
     tools::register_instances();
+    tools::register_console();  // console_read (step 10b)
     auto &cfg = agent::config();
     std::string saved_token = cfg.token, saved_id = cfg.instance_id, saved_dir = cfg.game_dir;
     cfg.token = "coretests-token-0123456789abcdef";
@@ -3070,6 +3072,66 @@ static void test_crash_report_coordinator() {
         CHECK(status_of("late-1").value("code", "") == "unknown_instance");
         sc = mcp::call_tool("instances_list", json::object()).value("structuredContent", json::object());
         CHECK(!sc.contains("coordinator_changing") && sc.value("coordinator_id", "") == "coordinator-test");
+    }
+    // 10b. Issue #49: what counts as using this game. A tool call that runs here does; a look at the list, a refused call and a call
+    // relayed to another instance do not. 10c. Issue #58: the list is short for healthy instances and complete on request.
+    {
+        const std::string me = agent::config().instance_id;
+        activity::set_idle_for_tests(500);
+        mcp::call_tool("instances_list", json::object());
+        mcp::call_tool("status", json{{"instance", me}});
+        mcp::call_tool("no_such_tool", json::object());
+        mcp::call_tool("lua_exec", json{{"nonsense", 1}});
+        mcp::call_tool("console_read", json{{"instance", "nobody-1"}});
+        CHECK(activity::idle_s() >= 500);
+        json self = coordinator::instances().at(0);
+        CHECK(self.value("idle_s", -1.0) >= 500);
+        mcp::call_tool("console_read", json{{"instance", me}});
+        CHECK(activity::idle_s() < 5);
+
+        const std::string v = agent::config().version;
+        json healthy{{"id", "srcds-1"}, {"mode", "srcds"}, {"port", 27081}, {"pid", 7}, {"map", "gm_construct"}, {"state", "running"}, {"role", "member"},
+                     {"self", false}, {"realms", {{"menu", false}, {"client", false}, {"server", true}}}, {"agent_version", v}, {"uptime_s", 90},
+                     {"fps", 66}, {"main_thread_stalled", false}, {"last_tick_age_s", 0.01}, {"lua_errors", 0}, {"idle_s", 12}, {"loading", false},
+                     {"test_client", false}, {"owner", "team"}, {"heartbeat_age_s", 1.2}, {"silent_s", 1.2}, {"stalled_s", 0.0}, {"fps_low_s", 0.0}};
+        json want{{"id", "srcds-1"}, {"mode", "srcds"}, {"port", 27081}, {"pid", 7}, {"map", "gm_construct"}, {"state", "running"},
+                  {"fps", 66}, {"idle_s", 12}, {"owner", "team"}};
+        CHECK(coordinator::compact_entry(healthy, v) == want);
+        // Whatever is not the ordinary value stays.
+        auto kept = [&](const char *k, json val) {
+            json e = healthy;
+            e[k] = val;
+            json c = coordinator::compact_entry(e, v);
+            bool ok = c.contains(k) && c[k] == val;
+            if (!ok) std::printf("  compact entry lost %s: %s\n", k, c.dump().c_str());
+            return ok;
+        };
+        CHECK(kept("role", "coordinator"));
+        CHECK(kept("self", true));
+        CHECK(kept("agent_version", "0.0.1"));
+        CHECK(kept("lua_errors", 3));
+        CHECK(kept("loading", true));
+        CHECK(kept("test_client", true));
+        CHECK(kept("warnings", json::array({"w"})));
+        CHECK(kept("a_field_of_a_newer_version", 1));
+        CHECK(kept("realms", json{{"menu", false}, {"client", false}, {"server", false}}));
+        CHECK(kept("silent_s", 9.0));
+        // An instance in trouble is shown whole.
+        for (auto bad : {json{{"state", "hung"}}, json{{"state", "unresponsive"}}, json{{"state", "crashed"}}, json{{"main_thread_stalled", true}}, json{{"stalled_s", 7.0}}}) {
+            json e = healthy;
+            e.update(bad);
+            CHECK(coordinator::compact_entry(e, v) == e);
+        }
+        CHECK(coordinator::compact_entry(json::object(), v) == json::object());
+        // A client: its realms say whether a map is loaded and whether it is on somebody else's server.
+        json cl = healthy;
+        cl["mode"] = "client";
+        cl["realms"] = json{{"menu", true}, {"client", true}, {"server", false}};
+        CHECK(coordinator::compact_entry(cl, v).contains("realms"));
+        json quick = mcp::call_tool("instances_list", json::object()).value("structuredContent", json::object());
+        json full = mcp::call_tool("instances_list", json{{"verbose", true}}).value("structuredContent", json::object());
+        CHECK(quick["instances"].size() == full["instances"].size() && full["instances"][0].contains("heartbeat_age_s"));
+        CHECK(quick["instances"][0].value("id", "") == me && quick["instances"][0].contains("idle_s"));
     }
     // 11. Issue #6: game_quit / game_terminate on the coordinator while other instances live say the role moves.
     {
@@ -4598,6 +4660,21 @@ static void test_task_routing_remote() {
 // that a call for one of them is not answered `unknown_instance` meanwhile.
 static const char *kClusterToken = "coretests-cluster-token-0123456789abcdef";
 
+#ifdef _WIN32
+// 16 ports nobody else uses while this process lives: several suites may run at once (parts of one suite, other worktrees). A named
+// mutex per slot, kept until the process ends, so that two processes never draw the same slot.
+static int claim_base_port() {
+    for (int i = 0; i < 100; ++i) {
+        int slot = (int)((GetCurrentProcessId() + i) % 100);
+        HANDLE h = CreateMutexA(nullptr, TRUE, ("Local\\gmod-mcp-coretests-ports-" + std::to_string(slot)).c_str());
+        if (h && GetLastError() != ERROR_ALREADY_EXISTS) return 39800 + slot * 16;
+        if (h) CloseHandle(h);
+    }
+    CHECK(!"no free port slot");
+    return 39800;
+}
+#endif
+
 static int cluster_node(int base, const std::string &id) {
     auto &cfg = agent::config();
     cfg.token = kClusterToken;
@@ -4672,7 +4749,7 @@ static std::set<std::string> cluster_running_ids(const json &list) {
 }
 
 static void test_coordinator_handover_cluster() {
-    int base = 39800 + (int)(GetCurrentProcessId() % 100) * 16;
+    int base = claim_base_port();
     Node a, b, c;
     CHECK(a.start(base, "node-a"));
     // Wait for the first node to hold the base port, then start the two members.
@@ -4748,7 +4825,7 @@ static void test_coordinator_handover_cluster() {
 // members keep it, and the one that takes the role over remembers who vanished: the call for a dead instance answers
 // instance_gone (or client_crashed) at once, never unknown_instance.
 static void test_coordinator_tombstone_cluster() {
-    int base = 39800 + ((int)(GetCurrentProcessId() % 100) + 50) % 100 * 16;
+    int base = claim_base_port();
     Node a, b, c;
     CHECK(a.start(base, "node-a"));
     auto until = [](auto pred, double max_s) {
@@ -4880,7 +4957,7 @@ static json cluster_rpc(int port, const std::string &method, const json &params,
 // survivors' tasks are read, listed and cancelled through whichever node took the base port. One of them is the new coordinator's
 // own task, the other is relayed: both ways are checked whoever wins the election.
 static void test_tasks_survive_coordinator_cluster() {
-    int base = 39800 + ((int)(GetCurrentProcessId() % 100) + 12) % 100 * 16;
+    int base = claim_base_port();
     Node a, b, c;
     CHECK(a.start(base, "node-a"));
     auto until = [](auto pred, double max_s) {
@@ -5000,20 +5077,30 @@ static void test_tasks_survive_coordinator_cluster() {
     c.kill();
 }
 
-static void test_coordinator_closed_cluster() {
-    int base = 39800 + ((int)(GetCurrentProcessId() % 100) + 25) % 100 * 16;
-    cluster_closing_case(base, true);
-    cluster_closing_case(39800 + ((int)(GetCurrentProcessId() % 100) + 75) % 100 * 16, false);
-}
+static void test_coordinator_closed_cluster_1() { cluster_closing_case(claim_base_port(), true); }
+static void test_coordinator_closed_cluster_2() { cluster_closing_case(claim_base_port(), false); }
 #endif
 
 int main(int argc, char **argv) {
 #ifdef _WIN32
     if (argc >= 4 && std::string(argv[1]) == "--cluster-node") return cluster_node(std::atoi(argv[2]), argv[3]);
 #endif
-    (void)argc;
-    (void)argv;
     std::setvbuf(stdout, nullptr, _IONBF, 0);  // failures stay visible even if a test crashes the process (CI pipes stdout)
+    // The tests that start other processes and wait for them take most of the 90 s, on almost no CPU: `--fast` leaves them out, `--slow <n>`
+    // runs one of them (0 to 5), so that a caller can run all the parts side by side (each with its own TMP). No argument: everything.
+    const std::string part = argc >= 2 ? argv[1] : "";
+#ifdef _WIN32
+    const std::vector<void (*)()> slow = {test_crash_report_coordinator,      test_coordinator_handover_cluster, test_coordinator_tombstone_cluster,
+                                          test_coordinator_closed_cluster_1,  test_coordinator_closed_cluster_2, test_tasks_survive_coordinator_cluster};
+    if (part == "--slow") {
+        size_t n = argc >= 3 ? (size_t)std::atoi(argv[2]) : slow.size();
+        if (n >= slow.size()) return 2;
+        slow[n]();
+        std::printf("core: %d passed, %d failed\n", g_pass, g_fail);
+        return g_fail ? 1 : 0;
+    }
+#endif
+    if (!part.empty() && part != "--fast") return 2;
     test_map_load_call_flag();  // first: later tests (map loads, server states) leave the load flag on for the rest of the run
     test_installer_roundtrip();
     test_guide_result_conventions();
@@ -5078,11 +5165,8 @@ int main(int argc, char **argv) {
     test_port_conflict_link();
     test_owner_in_list();
 #ifdef _WIN32
-    test_crash_report_coordinator();
-    test_coordinator_handover_cluster();  // Issue #6
-    test_coordinator_tombstone_cluster();  // Issue #6
-    test_coordinator_closed_cluster();  // Issue #6
-    test_tasks_survive_coordinator_cluster();  // Issue #43
+    if (part != "--fast")
+        for (auto t : slow) t();
 #endif
     test_loading_stuck_wording();
     test_task_ids();  // Issue #43

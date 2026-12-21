@@ -1,4 +1,5 @@
 // Tool: instances_list (multi-instance coordination).
+#include "agent.h"
 #include "coordinator.h"
 #include "mcp.h"
 #include "tools.h"
@@ -8,7 +9,7 @@ namespace tools {
 void register_instances() {
     mcp::Tool t{"instances_list", "List instances",
                 "Known gmod-mcp instances (this one and, on the coordinator, every registered member): id, mode "
-                "(client/srcds), port, pid, map, realms, role, state, fps, stalled_s, loading, lua_errors. Any tool "
+                "(client/srcds), port, pid, map, state, fps, idle_s (since the last tool call or lua_job), lua_errors; realms, role, health only when not ordinary. Any tool "
                 "accepts `instance` to be relayed to that instance. States: running; unresponsive (no heartbeat for "
                 "10 s); hung (main thread blocked for 60 s, 180 s while a map loads: it will not recover: "
                 "instances_close {pids} or game_terminate {instance}, then relaunch); crashed (listed for an hour, "
@@ -23,6 +24,7 @@ void register_instances() {
                 json{{"properties", {{"owner", {{"type", "string"}, {"maxLength", 64},
                                                  {"description", "Only clients launched with this owner label "
                                                                  "(bridge only)."}}},
+                                     {"verbose", {{"type", "boolean"}, {"description", "Every field of every instance (default: ordinary values left out)."}}},
                                      {"include_crashed", {{"type", "boolean"},
                                                           {"description", "false: leave out crashed games (kept an hour). "
                                                                           "Default true."}}}}}},
@@ -31,6 +33,9 @@ void register_instances() {
                     // `coordinator`: this instance is the coordinator; `coordinator_id`: which instance is (the entry with role
                     // "coordinator" is the only one that holds the directory: closing it moves the role, issue #6).
                     json list = coordinator::instances();
+                    // Issue #58: the health figures of an instance that has nothing wrong are left out unless asked for.
+                    if (!a.value("verbose", false))
+                        for (auto &e : list) e = coordinator::compact_entry(e, agent::config().version);
                     size_t hidden = 0;
                     if (!a.value("include_crashed", true)) {  // Issue #11: a crashed game stays listed for an hour; a quiet list on request
                         json kept = json::array();

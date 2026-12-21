@@ -7,6 +7,8 @@
 #include "agent.h"
 #include "console.h"
 #include "coordinator.h"
+#include "activity.h"
+#include "benchmode.h"
 #include "crashguard.h"
 #include "early_lua.h"
 #include "events.h"
@@ -150,6 +152,7 @@ static bool start(lua_State *L) {
     auto &cfg = agent::config();
     cfg.test_client = util::has_flag(args, "-mcp_test_client");
     cfg.bench_requested = util::has_flag(args, "-mcp_bench");  // issue #46
+    benchmode::set_rest_after(activity::parse_rest_s(util::flag_value(args, "-mcp_bench_idle", "")));  // issue #49
     cfg.owner = launchopts::decode_owner(util::flag_value(args, "-mcp_owner", ""));  // issue #8 (G3): the launching bridge's owner label, carried in the heartbeat
     cfg.return_focus = cfg.test_client ? launchopts::parse_return_focus(util::flag_value(args, "-mcp_return_focus", "")) : 0;  // never for the user's own game
     // Issue #10: convars instances_launch {commands, launch_args, fps_max} may change; only names are kept (checked again here).
@@ -316,7 +319,12 @@ static int open_impl(lua_State *L) {
         // If the game crashes during the first load, the next launch skips the module once (no crash loop). One marker
         // per process: test clients started together do not take each other's load for a crash.
         std::string dir = plat::current_directory() + "/garrysmod/data/mcpagent";
-        auto r = crashguard::begin(dir, plat::process_id(), plat::process_start_stamp);
+        // Issue #55: a dedicated server (its program is named srcds) or a test client is closed while it starts all the time.
+        auto words = util::split_args(command_line()), exact = util::split_args(plat::process_command_line());
+        std::string exe = exact.empty() ? "" : exact[0];
+        exe = exe.substr(exe.find_last_of("/\\") + 1);
+        bool test_process = exe.rfind("srcds", 0) == 0 || util::has_flag(words, "-mcp_test_client");
+        auto r = crashguard::begin(dir, plat::process_id(), plat::process_start_stamp, test_process);
         for (const auto &n : r.notes) logx::warn("%s", n.c_str());
         if (r.skip) {
             g_disabled = true;

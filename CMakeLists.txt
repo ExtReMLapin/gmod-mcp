@@ -161,7 +161,8 @@ add_executable(gmod-mcp-unittests tests/native/test_crashguard.cpp tests/native/
   tests/native/test_srcds.cpp src/srcds.cpp  # Issue #47: dedicated servers started by instances_launch
   tests/native/test_enginejpeg.cpp src/enginejpeg.cpp  # screenshot through the engine's jpeg command: the pure part and the capture sequence
   tests/native/test_imagecap.cpp src/imagecap.cpp src/jpegcodec.cpp src/util.cpp  # image size cap, PNG decode/scale/encode (Issues #17, #11); util: base64
-  tests/native/test_benchmode.cpp src/benchmode_shape.cpp)  # Issue #46: dedicated server benchmark mode slot check
+  tests/native/test_benchmode.cpp src/benchmode_shape.cpp
+  tests/native/test_activity.cpp src/activity.cpp)  # Issue #46: dedicated server benchmark mode slot check
 target_include_directories(gmod-mcp-unittests PRIVATE src ${httplib_SOURCE_DIR})
 if(NOT WIN32)
   # A shared object without SONAME that the platform test loads by full path (see tests/native/test_platform.cpp).

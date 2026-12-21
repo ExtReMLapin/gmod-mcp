@@ -492,7 +492,9 @@ launch, pitfalls). On Windows with WSL 2, the Linux server inside WSL runs these
   speed over 66 frames. A game update that changes any of it turns the mode off with a reason: `status.bench_mode`
   (`supported`, `on`, `reason`) and the server realm's `bench_check` (`ticks_per_frame`, `speed`, `busy` = the CPU is the limit).
 - **Side effects**: the engine sets `sv_stressbots 1` with the mode; the module sets it back to 0. The mode sets
-  `sv_hibernate_think 1` (an empty server stops running Lua otherwise). It keeps one core busy: turn it off when idle.
+  `sv_hibernate_think 1` (an empty server stops running Lua otherwise). At full speed it uses one core; after 30 s without a
+  tool call or a `lua_job` the server rests at normal speed (`status.bench_mode.resting`, `idle_s` in `instances_list`) and the next
+  call wakes it. Code left running alone slows to real time then: use a `lua_job`, or `{idle_s = 0}` / `-mcp_bench_idle 0`.
 - **Write tests in game time**: `CurTime()`, timers and every game system run faster; `SysTime()` / `RealTime()` do not. Use
   `lua_job {clock: "game"}` or the job's game-time helpers, and `CurTime()` / `engine.TickCount()` differences in your own code.
   A human must not join such a server.

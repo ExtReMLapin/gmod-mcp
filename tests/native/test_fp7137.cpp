@@ -263,11 +263,12 @@ static void test_gate() {
     }
     {
         Gate m;
+        auto t0 = Clock::now();  // the wait of the second gate is shorter than 0.4 s when this thread is held up between the two calls
         m.enter(Kind::MapLoad, "map:short", 5, 0.4, &no, nullptr);  // held 0.4 s if nobody releases it
         m.release_when_done([] { return true; });
         Gate l;
         l.enter(Kind::Launch, "launch", 5, 30, &no, nullptr);
-        CHECK(l.ok() && l.waited_s() >= 0.3 && l.waited_s() < 3);
+        CHECK(l.ok() && since(t0) >= 0.4 && l.waited_s() < 3);
     }
     sleep_ms(1500);  // let the detached pollers finish before the folder goes
 }
