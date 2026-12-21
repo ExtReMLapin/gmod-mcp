@@ -20,6 +20,7 @@
 #include <windows.h>
 #endif
 
+#include "activity.h"
 #include "agent.h"
 #include "argcheck.h"
 #include "call_shape.h"
@@ -2715,6 +2716,66 @@ static void test_crash_report_coordinator() {
         CHECK(status_of("late-1").value("code", "") == "unknown_instance");
         sc = mcp::call_tool("instances_list", json::object()).value("structuredContent", json::object());
         CHECK(!sc.contains("coordinator_changing") && sc.value("coordinator_id", "") == "coordinator-test");
+    }
+    // 10b. Issue #49: what counts as using this game. A tool call that runs here does; a look at the list, a refused call and a call
+    // relayed to another instance do not. 10c. Issue #58: the list is short for healthy instances and complete on request.
+    {
+        const std::string me = agent::config().instance_id;
+        activity::set_idle_for_tests(500);
+        mcp::call_tool("instances_list", json::object());
+        mcp::call_tool("status", json{{"instance", me}});
+        mcp::call_tool("no_such_tool", json::object());
+        mcp::call_tool("lua_exec", json{{"nonsense", 1}});
+        mcp::call_tool("console_read", json{{"instance", "nobody-1"}});
+        CHECK(activity::idle_s() >= 500);
+        json self = coordinator::instances().at(0);
+        CHECK(self.value("idle_s", -1.0) >= 500);
+        mcp::call_tool("console_read", json{{"instance", me}});
+        CHECK(activity::idle_s() < 5);
+
+        const std::string v = agent::config().version;
+        json healthy{{"id", "srcds-1"}, {"mode", "srcds"}, {"port", 27081}, {"pid", 7}, {"map", "gm_construct"}, {"state", "running"}, {"role", "member"},
+                     {"self", false}, {"realms", {{"menu", false}, {"client", false}, {"server", true}}}, {"agent_version", v}, {"uptime_s", 90},
+                     {"fps", 66}, {"main_thread_stalled", false}, {"last_tick_age_s", 0.01}, {"lua_errors", 0}, {"idle_s", 12}, {"loading", false},
+                     {"test_client", false}, {"owner", "team"}, {"heartbeat_age_s", 1.2}, {"silent_s", 1.2}, {"stalled_s", 0.0}, {"fps_low_s", 0.0}};
+        json want{{"id", "srcds-1"}, {"mode", "srcds"}, {"port", 27081}, {"pid", 7}, {"map", "gm_construct"}, {"state", "running"},
+                  {"fps", 66}, {"idle_s", 12}, {"owner", "team"}};
+        CHECK(coordinator::compact_entry(healthy, v) == want);
+        // Whatever is not the ordinary value stays.
+        auto kept = [&](const char *k, json val) {
+            json e = healthy;
+            e[k] = val;
+            json c = coordinator::compact_entry(e, v);
+            bool ok = c.contains(k) && c[k] == val;
+            if (!ok) std::printf("  compact entry lost %s: %s\n", k, c.dump().c_str());
+            return ok;
+        };
+        CHECK(kept("role", "coordinator"));
+        CHECK(kept("self", true));
+        CHECK(kept("agent_version", "0.0.1"));
+        CHECK(kept("lua_errors", 3));
+        CHECK(kept("loading", true));
+        CHECK(kept("test_client", true));
+        CHECK(kept("warnings", json::array({"w"})));
+        CHECK(kept("a_field_of_a_newer_version", 1));
+        CHECK(kept("realms", json{{"menu", false}, {"client", false}, {"server", false}}));
+        CHECK(kept("silent_s", 9.0));
+        // An instance in trouble is shown whole.
+        for (auto bad : {json{{"state", "hung"}}, json{{"state", "unresponsive"}}, json{{"state", "crashed"}}, json{{"main_thread_stalled", true}}, json{{"stalled_s", 7.0}}}) {
+            json e = healthy;
+            e.update(bad);
+            CHECK(coordinator::compact_entry(e, v) == e);
+        }
+        CHECK(coordinator::compact_entry(json::object(), v) == json::object());
+        // A client: its realms say whether a map is loaded and whether it is on somebody else's server.
+        json cl = healthy;
+        cl["mode"] = "client";
+        cl["realms"] = json{{"menu", true}, {"client", true}, {"server", false}};
+        CHECK(coordinator::compact_entry(cl, v).contains("realms"));
+        json quick = mcp::call_tool("instances_list", json::object()).value("structuredContent", json::object());
+        json full = mcp::call_tool("instances_list", json{{"verbose", true}}).value("structuredContent", json::object());
+        CHECK(quick["instances"].size() == full["instances"].size() && full["instances"][0].contains("heartbeat_age_s"));
+        CHECK(quick["instances"][0].value("id", "") == me && quick["instances"][0].contains("idle_s"));
     }
     // 11. Issue #6: game_quit / game_terminate on the coordinator while other instances live say the role moves.
     {

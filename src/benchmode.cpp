@@ -4,6 +4,7 @@
 #include <cstring>
 #include <mutex>
 
+#include "activity.h"
 #include "agent.h"
 #include "layout.h"
 #include "log.h"
@@ -41,6 +42,10 @@ std::mutex g_mu;
 Resolved g_r;
 bool g_on = false;
 bool g_stressbots_reset = false;
+// Issue #49: the rest. g_on is what was asked for; the engine's flag is g_on && !g_asleep.
+bool g_asleep = false;
+double g_rest_after_s = activity::kDefaultRestS;
+uint64_t g_rests = 0;
 std::string g_refused;  // set when a later check (the Lua speed check) turned the mode off for good
 
 void *read_ptr(const void *at) {
@@ -132,7 +137,12 @@ json status() {
     json out{{"supported", r.ok && g_refused.empty()}, {"on", g_on}, {"slot", kSlot}};
     if (!r.ok) out["reason"] = r.reason;
     else if (!g_refused.empty()) out["reason"] = g_refused;
-    if (g_on) out["stressbots_reset"] = g_stressbots_reset;
+    if (g_on) {
+        out["stressbots_reset"] = g_stressbots_reset;
+        out["resting"] = g_asleep;
+        out["rest_after_s"] = g_rest_after_s;
+        out["rests"] = g_rests;
+    }
     return out;
 }
 
@@ -141,6 +151,8 @@ json set(bool on, bool keep_stressbots) {
     const Resolved &r = resolved();
     if (!r.ok) return refusal(r.reason);
     if (on && !g_refused.empty()) return refusal(g_refused);
+    activity::touch();
+    g_asleep = false;
     r.set_bench(r.engine, on);
     // Check 3: the call did what the code says.
     uint8_t now = *r.flag;
@@ -161,12 +173,36 @@ json set(bool on, bool keep_stressbots) {
     return json{{"ok", true}, {"on", on}, {"stressbots_reset", g_stressbots_reset}};
 }
 
+void set_rest_after(double s) {
+    std::lock_guard<std::mutex> lk(g_mu);
+    g_rest_after_s = s;
+}
+
+void rest_frame(bool busy) {
+    if (busy) activity::touch();  // the quiet time counts from the end of the last job
+    std::lock_guard<std::mutex> lk(g_mu);
+    if (!g_on || !g_r.ok) return;
+    switch (activity::decide_rest(g_on, g_asleep, g_rest_after_s, activity::idle_s(), busy)) {
+        case activity::Rest::Keep: return;
+        case activity::Rest::Sleep:
+            g_r.set_bench(g_r.engine, false);
+            g_asleep = true;
+            ++g_rests;
+            return;
+        case activity::Rest::Wake:
+            g_r.set_bench(g_r.engine, true);  // the engine turns sv_stressbots on with it
+            if (g_stressbots_reset) g_r.set_int(g_r.convar, 0);
+            g_asleep = false;
+            return;
+    }
+}
+
 void refuse_after_check(const std::string &why) {
     std::lock_guard<std::mutex> lk(g_mu);
     const Resolved &r = resolved();
     g_refused = why;
     if (r.ok && g_on) r.set_bench(r.engine, false);
-    g_on = false;
+    g_on = g_asleep = false;
     logx::warn("benchmark mode turned off: %s", why.c_str());
 }
 

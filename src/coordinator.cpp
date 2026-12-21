@@ -15,6 +15,8 @@
 // waiting out the grace period and answering unknown_instance.
 #include "coordinator.h"
 
+#include "activity.h"
+
 #ifdef _WIN32
 #include <winsock2.h>
 #endif
@@ -161,6 +163,7 @@ static json self_info() {
                 {"uptime_s", (int64_t)console::uptime()}, {"fps", fps.is_number() ? json((int)(fps.get<double>() + 0.5)) : json(nullptr)},
                 {"main_thread_stalled", since > 5.0}, {"last_tick_age_s", since < 0 ? 0.0 : std::round(since * 100) / 100},  // issue #8
                 {"lua_errors", console::errors_cursor()},
+                {"idle_s", (int64_t)activity::idle_s()},  // issue #49: since the last tool call or lua_job here
                 {"loading", agent::map_loading()},  // FP7137 (issue #7): a map load is in progress, whatever started it
                 {"game_dir", c.game_dir}};
     // Issue #8 (G3): who launched it (instances_launch {owner}) and whether it is one of our test clients (-mcp_test_client), so that
@@ -343,6 +346,24 @@ json instances() {
         e["warnings"].push_back(console::errors_lost_warning(lost));
     }
     return arr;
+}
+
+json compact_entry(const json &e, const std::string &own_version) {
+    if (e.value("state", "") != "running" || e.value("main_thread_stalled", false) || e.value("stalled_s", 0.0) >= health::kStalledShownS) return e;
+    json out = json::object();
+    const bool dedicated = e.value("mode", "") == "srcds";
+    for (auto it = e.begin(); it != e.end(); ++it) {
+        const std::string &k = it.key();
+        const json &v = it.value();
+        bool ordinary = k == "heartbeat_age_s" || k == "stalled_s" || k == "last_tick_age_s" || k == "main_thread_stalled" || k == "uptime_s" ||
+                        ((k == "self" || k == "loading" || k == "test_client") && v == false) || (k == "role" && v == "member") ||
+                        ((k == "lua_errors" || k == "fps_low_s") && v == 0) || (k == "agent_version" && v == own_version) ||
+                        (k == "silent_s" && v.is_number() && v.get<double>() < health::kStalledShownS) ||
+                        // A server with its realm up, on a map. A client keeps them: they say whether it is in a game, and whose.
+                        (k == "realms" && dedicated && v.is_object() && v.value("server", false));
+        if (!ordinary) out[k] = v;
+    }
+    return out;
 }
 
 json leaving_note() {

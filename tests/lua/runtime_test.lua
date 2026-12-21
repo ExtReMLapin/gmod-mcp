@@ -1683,7 +1683,7 @@ end
 do
 	local calls, refused, timers = {}, nil, {}
 	local nat = A.native
-	nat.bench_mode = function(on, keep) calls[#calls + 1] = { on, keep } return J.encode({ ok = true, on = on, stressbots_reset = not keep }) end
+	nat.bench_mode = function(on, keep, rest) calls[#calls + 1] = { on, keep, rest } return J.encode({ ok = true, on = on, stressbots_reset = not keep }) end
 	nat.bench_refuse = function(why) refused = why end
 	nat.frames = nat.frames or function() return 0 end
 	local frame, clock, curtime, ticks = 0, 0, 0, 0
@@ -1725,6 +1725,16 @@ do
 	check(r.ok and calls[#calls][1] == false and A.bench_status().check == nil, "bench_mode(false): off, no check left")
 	mcpagent.bench_mode(true, { keep_stressbots = true })
 	check(calls[#calls][2] == true, "bench_mode keep_stressbots is passed to the module")
+	check(calls[#calls][3] == -1, "bench_mode without idle_s leaves the rest delay alone")
+	for _, s in ipairs({ 0, 5, "7.5" }) do
+		mcpagent.bench_mode(true, { idle_s = s })
+		check(calls[#calls][3] == tonumber(s), "bench_mode idle_s is passed to the module: " .. tostring(s))
+	end
+	local before = #calls
+	for _, s in ipairs({ -1, 0 / 0, math.huge, "x", true }) do
+		r = mcpagent.bench_mode(true, { idle_s = s })
+		check(not r.ok and r.error == "invalid_params" and #calls == before, "bench_mode refuses idle_s = " .. tostring(s) .. " and changes nothing")
+	end
 	nat.frames, SysTime, CurTime, engine, timer, MsgN = frames0, sys0, cur0, eng0, timer0, mcp_print
 	nat.bench_mode, nat.bench_refuse, nat.thread_cpu = nil, nil, nil
 end

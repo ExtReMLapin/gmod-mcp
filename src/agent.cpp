@@ -1,5 +1,7 @@
 #include "agent.h"
 
+#include "activity.h"
+
 #include <embedded_lua.h>
 
 #include <chrono>
@@ -347,13 +349,15 @@ static int native_request_quit(lua_State *L) {
     return 1;
 }
 
-// native.bench_mode(on, keep_stressbots) -> json string; native.bench_refuse(why) (srcds only, server state): the dedicated server
+// native.bench_mode(on, keep_stressbots, rest_after_s) -> json string; native.bench_refuse(why) (srcds only, server state): the dedicated server
 // benchmark mode (issue #46, benchmode.h). The Lua side (85_bench.lua) checks the speed after turning it on and calls bench_refuse
 // when the engine does not run one tick per frame faster than real time.
 static int native_bench_mode(lua_State *L) {
     const auto &A = lua::api();
     json r;
     try {
+        double rest = A.tonumber(L, 3);  // issue #49: -1 (or absent on an off call) leaves it alone
+        if (A.toboolean(L, 1) && rest >= 0) benchmode::set_rest_after(rest);
         r = benchmode::set(A.toboolean(L, 1) != 0, A.toboolean(L, 2) != 0);
     } catch (...) {
         r = json{{"ok", false}, {"error", "internal"}, {"reason", "benchmark mode call failed"}};
@@ -770,6 +774,11 @@ void pump(lua_State *host) {
         }
     }  // FP7137
     if (fc % 30 == 0) deliver_notice();
+    if (g_cfg.mode == Mode::Dedicated) {  // issue #49: an idle benchmark-mode server rests; it wakes before the jobs and calls below
+        bool busy = activity::in_call() || map_loading();
+        for (int r = 0; r < realms::COUNT; ++r) busy = busy || g_jobs_active[r];
+        benchmode::rest_frame(busy);
+    }
     tick_lua_jobs();
     // Refreshes the lock state (for status) even without a client call.
     if (g_cfg.mode == Mode::Client && jobs::frame_count() % 15 == 0) {

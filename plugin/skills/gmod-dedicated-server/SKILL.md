@@ -40,8 +40,8 @@ The answer gives the instance id (`srcds-<pid>`): pass it as `instance` to every
 `instances_close {pids}` when done (or `owner`).
 
 A server that never answers (error `timeout`): the server has no console log by default; relaunch with
-`launch_args: ["-condebug"]` and read `garrysmod/console.log` in its folder. A server killed while the module loaded makes
-the next one skip gmod-mcp once (crash guard, `garrysmod/data/mcpagent/last_crash.txt`): launch again.
+`launch_args: ["-condebug"]` and read `garrysmod/console.log` in its folder. With a module older than 0.3.11, a server
+closed while it was starting made the next one start without gmod-mcp (it then never answers): update the module.
 
 `instances_launch {kind: "srcds"}` starts Windows servers only for now (`unsupported` elsewhere); for a Linux server see
 "Linux server in WSL" below.
@@ -98,7 +98,11 @@ This is a separate install: never change the branch of the user's own game, and 
 - The engine turns `sv_stressbots` on with the mode; the module sets it back to 0 (bot snapshots cost CPU and change
   tests). `{keep_stressbots: true}` keeps it.
 - Without a player the server hibernates and stops running Lua: the mode sets `sv_hibernate_think 1`.
-- Turn it off (or close the server) when you stop testing: it keeps one core busy.
+- At full speed a server uses one core. After 30 s without a tool call or a `lua_job` it **rests** at normal speed (a few %
+  of a core) and goes back to full speed by itself for the next call. `status.bench_mode.resting` says so, and
+  `instances_list` gives `idle_s`. So code left running on its own (a fight started by `lua_exec`, a timer) slows to real
+  time after 30 s: run it in a `lua_job`, or `mcpagent.bench_mode(true, {idle_s = 0})` (or `-mcp_bench_idle 0` in
+  `launch_args`) to never rest. Close the servers you no longer need: a resting server still holds its memory.
 
 ## 4. Write tests that are valid at any speed
 
