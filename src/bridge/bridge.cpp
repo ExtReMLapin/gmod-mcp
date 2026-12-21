@@ -31,6 +31,7 @@
 #include <io.h>
 #include <windows.h>
 #include <tlhelp32.h>
+#include <shellapi.h>
 #else
 #include <limits.h>
 #include <fcntl.h>
@@ -49,6 +50,7 @@
 #include "crashinfo.h"
 #include "lowmem.h"
 #include "modcheck.h"  // Issue #13
+#include "module_sync.h"  // --update-modules
 #include "gamedir.h"
 #include "launch_opts.h"  // Issue #10
 #include "early_lua.h"  // Issue #20
@@ -207,6 +209,19 @@ void cache_put(const std::string &key, const json &v) {
 json cache_get(const std::string &key) {
     std::lock_guard<std::mutex> lk(g_cache_mu);
     return g_cache.value(key, json());
+}
+
+// --update-modules: every folder a launch or --place showed to be a game or a server. A failed look never forgets one.
+void remember_place(const std::string &root) {
+    if (modsync::recognise(root).empty()) return;
+    json list = cache_get("module_places");
+    if (!list.is_array()) list = json::array();
+    const std::string key = modsync::place_key(root);
+    for (const auto &p : list)
+        if (p.is_string() && modsync::place_key(p.get<std::string>()) == key) return;
+    list.push_back(root);
+    while (list.size() > 16) list.erase(list.begin());
+    cache_put("module_places", list);
 }
 
 // --- Connection state ---
@@ -1258,6 +1273,8 @@ json bridge_tools() {
           {"properties",
            {{"instances", {{"type", "array"}, {"items", {{"type", "string"}}}, {"description", "Instance ids to close."}}},
             {"pids", {{"type", "array"}, {"items", {{"type", "integer"}}}, {"description", "Process ids to close."}}},
+            // Issue #57: declared, or a script runtime that checks the schema refuses it before the bridge sees it.
+            {"instance", {{"type", "string"}, {"description", "Same as instances, for one id."}}},
             {"owner", {{"type", "string"}, {"description", "Close every client launched with this owner label (keep: "
                                                            "true ones of an earlier session too)."}}},
             {"all", {{"type", "boolean"}, {"description", "Close every client this session started, other "
@@ -1557,6 +1574,10 @@ std::string parent_of(std::string p) {
         how = "reported by the game earlier";
         return ok(cached.get<std::string>());
     }
+    if (std::getenv("GMOD_MCP_GAME_SEARCH")) {  // set (the tests): this machine's Steam is not searched
+        how = "not found";
+        return "";
+    }
 #ifdef _WIN32
     char buf[1024] = {};
     DWORD n = sizeof buf;
@@ -1634,9 +1655,12 @@ json module_json(const ModuleCheck &c) {
 }
 
 // The steps that bring the installed module up to date (what the gmod-mcp skill does, section 3).
+const char *kModuleUpdateCommand = "gmod-mcp-bridge --update-modules";
 std::string module_update_steps(const ModuleCheck &c, const std::string &game_root) {
     std::string base = c.shipped_file.substr(0, c.shipped_file.size() - std::string("/lua/bin/").size() - std::string(module_file_name()).size());  // <module dir>/garrysmod
-    return "Update: quit every game that runs gmod-mcp (a loaded module cannot be replaced), then copy " + c.shipped_file + " to " + c.installed_file +
+    return "Close the games and servers that run gmod-mcp, then run `" + std::string(kModuleUpdateCommand) +
+           "` (in the plugin's bin folder): it updates every place where the module is installed (--dry-run shows what it would do, --place <folder> adds one). "
+           "By hand: quit every game that runs gmod-mcp (a loaded module cannot be replaced), then copy " + c.shipped_file + " to " + c.installed_file +
            " and " + base + "/lua/autorun/server/mcpagent_boot.lua to " + game_root + "/garrysmod/lua/autorun/server/mcpagent_boot.lua (the gmod-mcp skill does it: "
            "`gmod-mcp-bridge --module-dir` prints the shipped folder), then call this again.";
 }
@@ -1657,7 +1681,7 @@ json offline_module_info() {
     if (root.empty()) return r;
     ModuleCheck c = check_installed_module(root);
     using S = modcheck::State;
-    if (c.verdict.state == S::Outdated) r["module_outdated"] = true;
+    if (c.verdict.state == S::Outdated) r["module_outdated"] = true, r["module_update_command"] = kModuleUpdateCommand;
     else if (c.verdict.state == S::Current || c.verdict.state == S::Newer) r["module_outdated"] = false;
     if (c.verdict.state != S::Unknown) r["module_check"] = module_json(c);
     last = r;
@@ -2349,7 +2373,7 @@ json launch_srcds(const json &args, const json &token) {
         if (ready.count(started[i].pid)) up.push_back(i);
     const bool timed_out = (int)up.size() < count;
     // Remember where the server is (and steamcmd.exe when it sits near it): the next launch needs no server_dir.
-    if (!up.empty()) cache_put("srcds_root", root);
+    if (!up.empty()) cache_put("srcds_root", root), remember_place(root);
     {
         // steamcmd.exe: the remembered one while it exists, else one near the server (steamapps/common/<server> sits in a SteamCMD folder: up to
         // three folders up) or in the usual places (not when the search is limited by GMOD_MCP_SRCDS_SEARCH).
@@ -3025,6 +3049,7 @@ json launch_tool(const json &args, const json &token) {
                     : "frame cap set by the fps_max / fps_max_nofocus options: " + cap_text(fps_cap) + " (fps_max), " +
                       cap_text(fps_cap_nofocus) + " when unfocused (fps_max_nofocus); the preset's cap (light 20, normal 30) is "
                       "replaced. A command or launch_args can change it again";
+    if (!results.empty()) remember_place(root);
     json res{{"instances", results}, {"game_dir", root}, {"found_by", how}, {"preset", preset}, {"keep", keep},
              {"fps_max", fps_cap}, {"fps_max_nofocus", fps_cap_nofocus},
              {"lua_mount", mount_root.empty() ? json(nullptr) : json(mount_root)},
@@ -3745,6 +3770,9 @@ void handle_bridge_tool(const json &msg) {
                 alias_note = argcheck::alias_note(renamed);
             }
             if (e.empty() && given.is_object()) e = unknown_argument(name, schema.value("properties", json::object()), given);
+            // `instance` is declared (schema-checking runtimes): next to `instances` it would be silently ignored.
+            if (e.empty() && name == kCloseName && given.is_object() && given.contains("instance") && given.contains("instances"))
+                e = "give `instance` (one id) or `instances` (a list), not both";
             if (e.empty()) e = argcheck::check(schema, given);
             if (!e.empty()) {
                 out(local_result(msg, tool_error("invalid_params", e)));
@@ -4206,6 +4234,77 @@ void watch_parent() {
 }
 #endif
 
+// The command line as UTF-8 (argv is in the ANSI code page on Windows: a folder name would be mangled).
+std::vector<std::string> utf8_args(int argc, char **argv) {
+    std::vector<std::string> out;
+#ifdef _WIN32
+    int n = 0;
+    if (LPWSTR *w = CommandLineToArgvW(GetCommandLineW(), &n)) {
+        for (int i = 1; i < n; ++i) out.push_back(std::filesystem::path(w[i]).u8string());
+        LocalFree(w);
+        return out;
+    }
+#endif
+    for (int i = 1; i < argc; ++i) out.push_back(argv[i]);
+    return out;
+}
+
+// `--update-modules`: the one place where the bridge writes into a game or server folder, and only because the user's command says so.
+// JSON on stdout; exit code 0 = nothing left to do, 1 = something is (read the report), 2 = nothing could be tried.
+int update_modules(const std::vector<std::string> &args) {
+    modsync::Options o;
+    std::vector<std::string> named;
+    auto refuse = [](const std::string &why) {
+        std::printf("%s\n", json{{"error", why + ". Usage: gmod-mcp-bridge --update-modules [--dry-run] [--install] [--allow-downgrade] [--place <folder>]..."}}.dump().c_str());
+        return 2;
+    };
+#ifndef _WIN32
+    return refuse("--update-modules covers the Windows game and the Windows dedicated server only");
+#endif
+    for (size_t i = 0; i < args.size(); ++i) {
+        const std::string &a = args[i];
+        if (a == "--update-modules" || a == "--no-parent-watch") continue;
+        if (a == "--dry-run") o.dry_run = true;
+        else if (a == "--install") o.install = true;
+        else if (a == "--allow-downgrade") o.allow_downgrade = true;
+        else if (a == "--place" && i + 1 < args.size() && !args[i + 1].empty() && args[i + 1].rfind("--", 0) != 0) named.push_back(args[++i]);
+        else if (a == "--port" && i + 1 < args.size()) ++i;
+        else return refuse("unknown or incomplete argument " + a);
+    }
+    o.shipped = module_dir();
+
+    std::vector<modsync::Place> places;
+    for (const auto &n : named) {  // first: a place named twice keeps what --place says
+        std::error_code ec;
+        std::filesystem::path p = std::filesystem::u8path(n);
+        std::string full = n;
+        if (p.is_relative()) full = std::filesystem::absolute(p, ec).u8string();
+        places.push_back({ec ? n : full, "--place", true});
+    }
+    auto add_cached = [&](const char *key, const char *why) {
+        json v = cache_get(key);
+        if (v.is_string() && !v.get<std::string>().empty()) places.push_back({v.get<std::string>(), why, false});
+    };
+    add_cached("game_root", "the game, as it reported itself");
+    std::string how, game = find_game_root("", how);
+    if (!game.empty()) places.push_back({game, "the game (" + how + ")", false});
+    add_cached("srcds_root", "the dedicated server used last");
+    const json remembered = cache_get("module_places");
+    if (remembered.is_array())
+        for (const auto &p : remembered)
+            if (p.is_string()) places.push_back({p.get<std::string>(), "remembered", false});
+
+    json rep = modsync::sync(places, o);
+    if (!o.dry_run)
+        for (const auto &e : rep["places"])
+            if (e.value("found_by", "") == "--place") remember_place(e.value("path", ""));
+    if (rep["places"].empty()) rep["note"] = "no game or server folder is known: name one with --place <folder holding garrysmod/>";
+    const bool nothing_shipped = !plat::file_exists(o.shipped + "/garrysmod/lua/bin/gmsv_mcpagent_win64.dll") ||
+                                 !plat::file_exists(o.shipped + "/garrysmod/lua/autorun/server/mcpagent_boot.lua");
+    std::printf("%s\n", rep.dump(2, ' ', false, json::error_handler_t::replace).c_str());
+    return nothing_shipped ? 2 : rep.value("left_to_do", false) ? 1 : 0;
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -4236,6 +4335,11 @@ int main(int argc, char **argv) {
     g_dir = plat::user_config_dir() + "/gmod-mcp";
     fp7137::set_dir(g_dir);  // FP7137
     cache_load();
+    if (const std::vector<std::string> args = utf8_args(argc, argv); std::find(args.begin(), args.end(), "--update-modules") != args.end()) {
+        const int code = update_modules(args);
+        std::fflush(stdout);
+        std::_Exit(code);  // no watcher or relay thread was started: nothing to unwind
+    }
     learn_instance_tools(snapshot().value("tools_legacy", json::array()));
     if (g_watch_parent) watch_parent();
     std::thread(watcher).detach();

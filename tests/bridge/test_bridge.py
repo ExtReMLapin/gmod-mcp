@@ -3850,6 +3850,7 @@ def case_module_check():
         sc, err = launch()
         e = sc.get("error", {})
         check("MODULE_CHECK older module: the launch is refused (module_outdated), nothing started", e.get("code") == "module_outdated" and err is True and S["started"]() == [], sc)
+        check("MODULE_CHECK the refusal names the one command that updates every place", "--update-modules" in e.get("message", ""), e)
         check("MODULE_CHECK ... the message names both versions, says nothing was started, and gives the update steps (--module-dir, quit, copy)",
               all(x in e.get("message", "") for x in ("0.1.0", "0.9.0", "--module-dir", "ignore_outdated_module")) and "nothing was started" in e.get("message", "").lower(), e)
         check("MODULE_CHECK ... details carry installed, shipped and the file", e.get("details", {}).get("installed") == "0.1.0" and e.get("details", {}).get("shipped") == "0.9.0" and "installed_file" in e.get("details", {}), e)
@@ -4773,6 +4774,11 @@ def case_bridge_aliases():
     if not have_fakegame(): return
     rig = SrcdsRig()
     try:
+        # A script runtime checks arguments against the schema before sending them: the alias must be declared.
+        r = rig.b.req("tools/list", {}, 20)
+        tool = next((t for t in (r or {}).get("result", {}).get("tools", []) if t["name"] == "instances_close"), {})
+        prop = tool.get("inputSchema", {}).get("properties", {}).get("instance", {})
+        check("BRIDGE_ALIASES instances_close declares `instance` (a string) in its input schema", prop.get("type") == "string" and "instances" in prop.get("description", ""), tool.get("inputSchema"))
         sc, err, lines = rig.launch(n=2)
         check("BRIDGE_ALIASES instances_launch {n: 2} starts 2 and says `n` was read as `count`", not err and len(lines) == 2 and "`n` was read as `count`" in json.dumps(sc), sc)
         a, b = [i["instance"] for i in sc.get("instances", [{}, {}])[:2]] if len(sc.get("instances", [])) == 2 else ("?", "?")
@@ -4784,7 +4790,7 @@ def case_bridge_aliases():
             sc, err, _ = rig.call("instances_close", args)
             check("BRIDGE_ALIASES instances_close %s is refused, nothing closed" % why, err and sc.get("error", {}).get("code") == "invalid_params" and alive(apid) and alive(bpid), sc)
         sc, err, _ = rig.call("instances_close", {"instanse": a})
-        check("BRIDGE_ALIASES a typo gets a `did you mean`", "did you mean \"instances\"" in sc.get("error", {}).get("message", ""), sc)
+        check("BRIDGE_ALIASES a typo gets a `did you mean`", "did you mean \"instance\"" in sc.get("error", {}).get("message", ""), sc)
         sc, err, _ = rig.call("instances_close", {"allz": True})
         check("BRIDGE_ALIASES `allz` suggests `all` and closes nothing", err and "did you mean \"all\"" in sc.get("error", {}).get("message", "") and alive(apid) and alive(bpid), sc)
         sc, err, _ = rig.call("instances_close", {"instance": ""})
@@ -5084,8 +5090,85 @@ def case_jobs_wait():
         b.close(); srv.stop()
 
 
-CASES = {"a": case_a, "f": case_f, "m": case_m, "multi": case_multi, "session": case_session, "launch": case_launch, "orphans": case_orphans, "lua_mount": case_lua_mount, "win64_layout": case_win64_layout, "lua_mount_verify": case_lua_mount_verify, "launch_options": case_launch_options, "crash": case_crash, "lowmem": case_lowmem, "fp7137": case_fp7137, "orphan": case_orphan, "fuzz": case_fuzz, "fslow": lambda: case_f(slow=True), "b": case_b, "c": case_c, "retex": case_retex, "lua_mount_live": case_lua_mount_live, "edge_live": case_edge_live, "lua_mount_ecosystem": case_lua_mount_ecosystem, "edge": case_edge, "version": case_version, "errwarn": case_errwarn, "version_live": case_version_live, "observe": case_observe, "feedback": case_feedback, "codemode_tasks": case_codemode_tasks, "convar_crash": case_convar_crash, "fixes_live": case_fixes_live, "portconflict": case_portconflict, "unseen": case_unseen_loads, "handover": case_handover, "task_handover": case_task_handover, "tasks_coordinator_live": case_tasks_coordinator_live, "launch_mount_first": case_launch_mount_first, "close_coordinator": case_close_coordinator, "chaos_health": case_chaos_health, "chaos_launch": case_chaos_launch, "chaos_owner": case_chaos_owner, "chaos_final": case_chaos_final, "chaos_nogame": case_chaos_nogame, "return_focus": case_return_focus, "private_desktop": case_private_desktop, "module_check": case_module_check, "chaos_memory": case_chaos_memory, "chaos_relay": case_chaos_relay, "chaos_maps": case_chaos_maps, "chaos_job": case_chaos_job, "chaos_close": case_chaos_close, "early_lua": case_early_lua, "srcds_launch": case_srcds_launch, "srcds_silent": case_srcds_silent, "bridge_aliases": case_bridge_aliases, "compact": case_compact, "jobs_wait": case_jobs_wait}
-DEFAULT = ["a", "f", "m", "multi", "session", "orphans", "lua_mount", "win64_layout", "lua_mount_verify", "launch_options", "crash", "lowmem", "fp7137", "orphan", "edge", "version", "errwarn", "feedback", "codemode_tasks", "portconflict", "unseen", "handover", "task_handover", "launch_mount_first", "close_coordinator", "chaos_health", "chaos_launch", "chaos_owner", "chaos_final", "chaos_nogame", "return_focus", "private_desktop", "module_check", "chaos_memory", "chaos_relay", "chaos_maps", "chaos_job", "chaos_close", "early_lua", "srcds_launch", "srcds_silent", "bridge_aliases", "compact", "jobs_wait", "fuzz"]
+def case_update_modules():
+    """`gmod-mcp-bridge --update-modules`: the release's module copied into every place it is installed (the game, the dedicated
+    servers), from the command line only. GMOD_MCP_GAME_SEARCH="" keeps the bridge off this machine's real game."""
+    print("== UPDATE_MODULES: one command updates the module in every place (--update-modules)", flush=True)
+    if not have_fakegame(): return
+    work = tempfile.mkdtemp(prefix="gmcp-upd-")
+    plugin = os.path.join(work, "plugin", "module", "win64")
+    loader = "garrysmod/lua/autorun/server/mcpagent_boot.lua"
+    def dll(root): return os.path.join(root, "garrysmod", "lua", "bin", "gmsv_mcpagent_win64.dll")
+    def put(path, data):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as f: f.write(data)
+    def get(path):
+        return open(path, "rb").read() if os.path.exists(path) else None
+    fake_module(dll(plugin), "0.9.0")
+    put(os.path.join(plugin, loader), b"-- loader 0.9.0")
+    def place(name, program):
+        root = os.path.join(work, name)
+        put(os.path.join(root, program), b"x")
+        os.makedirs(os.path.join(root, "garrysmod"), exist_ok=True)
+        fake_module(dll(root), "0.1.0")
+        put(os.path.join(root, loader), b"-- loader 0.1.0")
+        return root
+    game = place("game", "bin/win64/gmod.exe")
+    server = place("server", "srcds_win64.exe")
+    other = place("serveur d'\u00e9t\u00e9", "srcds_win64.exe")
+    def shipped(root):
+        return get(dll(root)) == get(dll(plugin)) and get(os.path.join(root, loader)) == get(os.path.join(plugin, loader))
+    env = isolated_config(with_token=True)
+    env.update(GMOD_MCP_MODULE_DIR=plugin, GMOD_MCP_GAME_SEARCH="")
+    cache = os.path.join(env["_TEST_CONFIG_DIR"], "gmod-mcp", "bridge-cache.json")
+    with open(cache, "w") as f: json.dump({"game_root": game, "srcds_root": server}, f)
+    def run(*a, extra=None):
+        p = subprocess.run([BRIDGE, "--update-modules"] + list(a), capture_output=True, timeout=120, env=dict(env, **(extra or {})), stdin=subprocess.DEVNULL)
+        try: rep = json.loads(p.stdout.decode("utf-8"))
+        except ValueError: rep = {"unparsed": p.stdout[:500], "stderr": p.stderr[:500]}
+        return p.returncode, rep
+    norm = lambda x: os.path.normcase(os.path.normpath(x))
+    def entry(rep, root):
+        return next((e for e in rep.get("places", []) if norm(e.get("path", "")) == norm(root)), {})
+
+    before = get(cache)
+    code, rep = run("--dry-run", "--place", other)
+    check("UPDATE_MODULES --dry-run: exit 1 (something to do), three places would_update, nothing written",
+          code == 1 and [entry(rep, r).get("action") for r in (game, server, other)] == ["would_update"] * 3 and get(cache) == before
+          and not os.path.exists(os.path.join(game, "garrysmod", "data")) and rep.get("dry_run") is True, (code, rep))
+    check("UPDATE_MODULES a non-ASCII --place path is read and reported as given", entry(rep, other).get("kind") == "server", rep)
+    code, rep = run("--place", other)
+    check("UPDATE_MODULES updates the game and both servers (exit 0), each read back",
+          code == 0 and rep.get("left_to_do") is False and shipped(game) and shipped(server) and shipped(other), (code, rep))
+    code, rep = run()
+    check("UPDATE_MODULES the --place folder is remembered: a later run without it still sees it, all current, exit 0",
+          code == 0 and [entry(rep, r).get("state") for r in (game, server, other)] == ["current"] * 3, (code, rep))
+    for bad in (["--frobnicate"], ["--place"], ["--place", other, "extra"], ["--place", "--dry-run"]):
+        code, rep = run(*bad)
+        check("UPDATE_MODULES %s: exit 2 with a JSON error, nothing done" % " ".join(x if x != other else "<folder>" for x in bad), code == 2 and "error" in rep, (code, rep))
+    gone = os.path.join(work, "not there")
+    code, rep = run("--place", gone)
+    check("UPDATE_MODULES a folder that is not there: unreachable, the others still handled, exit 1, not remembered",
+          code == 1 and entry(rep, gone).get("state") == "unreachable" and entry(rep, game).get("state") == "current" and b"not there" not in get(cache), (code, rep))
+    code, rep = run(extra={"GMOD_MCP_MODULE_DIR": os.path.join(work, "no plugin")})
+    check("UPDATE_MODULES the release's module cannot be read: exit 2, nothing touched", code == 2 and shipped(game), (code, rep))
+    empty = isolated_config(with_token=True)
+    code, rep = run(extra={"APPDATA": empty["APPDATA"], "XDG_CONFIG_HOME": empty["XDG_CONFIG_HOME"]})
+    check("UPDATE_MODULES no place known: empty list, exit 0, a note says how to name one", code == 0 and rep.get("places") == [] and "--place" in rep.get("note", ""), (code, rep))
+    # A launch that works remembers the server it used.
+    rig = SrcdsRig()
+    try:
+        sc, err, _ = rig.launch()
+        saved = json.load(open(os.path.join(rig.env["_TEST_CONFIG_DIR"], "gmod-mcp", "bridge-cache.json"), encoding="utf-8"))
+        check("UPDATE_MODULES a successful srcds launch remembers the server folder as a place",
+              not err and norm(rig.srvdir) in [norm(x) for x in saved.get("module_places", [])], (sc, saved.get("module_places")))
+    finally:
+        rig.done()
+    shutil.rmtree(work, ignore_errors=True)
+
+
+CASES = {"a": case_a, "f": case_f, "m": case_m, "multi": case_multi, "session": case_session, "launch": case_launch, "orphans": case_orphans, "lua_mount": case_lua_mount, "win64_layout": case_win64_layout, "lua_mount_verify": case_lua_mount_verify, "launch_options": case_launch_options, "crash": case_crash, "lowmem": case_lowmem, "fp7137": case_fp7137, "orphan": case_orphan, "fuzz": case_fuzz, "fslow": lambda: case_f(slow=True), "b": case_b, "c": case_c, "retex": case_retex, "lua_mount_live": case_lua_mount_live, "edge_live": case_edge_live, "lua_mount_ecosystem": case_lua_mount_ecosystem, "edge": case_edge, "version": case_version, "errwarn": case_errwarn, "version_live": case_version_live, "observe": case_observe, "feedback": case_feedback, "codemode_tasks": case_codemode_tasks, "convar_crash": case_convar_crash, "fixes_live": case_fixes_live, "portconflict": case_portconflict, "unseen": case_unseen_loads, "handover": case_handover, "task_handover": case_task_handover, "tasks_coordinator_live": case_tasks_coordinator_live, "launch_mount_first": case_launch_mount_first, "close_coordinator": case_close_coordinator, "chaos_health": case_chaos_health, "chaos_launch": case_chaos_launch, "chaos_owner": case_chaos_owner, "chaos_final": case_chaos_final, "chaos_nogame": case_chaos_nogame, "return_focus": case_return_focus, "private_desktop": case_private_desktop, "module_check": case_module_check, "chaos_memory": case_chaos_memory, "chaos_relay": case_chaos_relay, "chaos_maps": case_chaos_maps, "chaos_job": case_chaos_job, "chaos_close": case_chaos_close, "early_lua": case_early_lua, "srcds_launch": case_srcds_launch, "srcds_silent": case_srcds_silent, "bridge_aliases": case_bridge_aliases, "compact": case_compact, "jobs_wait": case_jobs_wait, "update_modules": case_update_modules}
+DEFAULT = ["a", "f", "m", "multi", "session", "orphans", "lua_mount", "win64_layout", "lua_mount_verify", "launch_options", "crash", "lowmem", "fp7137", "orphan", "edge", "version", "errwarn", "feedback", "codemode_tasks", "portconflict", "unseen", "handover", "task_handover", "launch_mount_first", "close_coordinator", "chaos_health", "chaos_launch", "chaos_owner", "chaos_final", "chaos_nogame", "return_focus", "private_desktop", "module_check", "chaos_memory", "chaos_relay", "chaos_maps", "chaos_job", "chaos_close", "early_lua", "srcds_launch", "srcds_silent", "bridge_aliases", "compact", "jobs_wait", "update_modules", "fuzz"]
 args = sys.argv[2:]
 if args[:1] == ["--serial"] or len(args) == 1:
     # One case at a time in this process (also what each parallel worker runs).

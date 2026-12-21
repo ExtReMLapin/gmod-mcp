@@ -49,7 +49,8 @@ closed while it was starting made the next one start without gmod-mcp (it then n
 
 `instances_launch {kind: "srcds"}` starts Windows servers only (`unsupported` elsewhere).
 
-If the module in the server folder is missing or older than the plugin, the answer says so: install it as the `gmod-mcp`
+If the module in the server folder is missing or older than the plugin, the answer says so: run
+`gmod-mcp-bridge.exe --update-modules` (it updates the game and the servers at once), or install it as the `gmod-mcp`
 skill says (section 3, into `<server folder>/garrysmod/...`).
 
 **Keep the server on the game's version.** Steam updates the user's game by itself; a server installed with SteamCMD
