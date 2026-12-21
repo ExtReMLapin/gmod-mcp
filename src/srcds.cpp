@@ -217,4 +217,20 @@ std::string command_line(const Options &o) {
     return c;
 }
 
+bool replace_silent(const Waiting &w, const SilentRules &r) {
+    if (w.boot != Boot::Silent || w.replaced) return false;  // answered: a slow map is not a stuck server; and never twice
+    double limit = 0, need = 0;
+    if (!w.sibling_ready_s.empty()) {
+        const double slowest = *std::max_element(w.sibling_ready_s.begin(), w.sibling_ready_s.end());
+        limit = std::max(r.floor_s, r.factor * slowest);
+        need = std::max(r.min_left_s, r.left_factor * slowest);
+    } else {
+        // Several servers and none ready: a heavy map (or a broken install), which a restart would only make worse.
+        if (w.count > 1) return false;
+        limit = std::max(r.alone_s, r.alone_share * (w.elapsed_s + w.left_s));
+        need = r.alone_left_s;
+    }
+    return w.elapsed_s >= limit && w.left_s >= need;
+}
+
 }  // namespace srcds

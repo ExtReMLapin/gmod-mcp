@@ -352,6 +352,9 @@ class Fake(http.server.BaseHTTPRequestHandler):
         if method != "tools/call":
             return self.reply_json({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "unknown"}}, 404)
         name, args = params.get("name"), params.get("arguments", {})
+        if name == "lua_job_status" and srv.job_hook:  # Issue #50: lua_jobs_wait polls and collects through lua_job_status
+            sc, bad = srv.job_hook(args)
+            return self.reply_json(res({"content": [{"type": "text", "text": json.dumps(sc)}], "structuredContent": sc, "isError": bad}))
         text = lambda t: res({"content": [{"type": "text", "text": t}], "structuredContent": {"text": t}})
         token = params.get("_meta", {}).get("progressToken", "pt")
         prog = lambda i: {"jsonrpc": "2.0", "method": "notifications/progress",
@@ -363,6 +366,10 @@ class Fake(http.server.BaseHTTPRequestHandler):
         if name == "game_terminate" and srv.terminate_hook:  # Issue #6
             srv.terminate_hook(args)
             return self.reply_json(text("terminating"))
+        if name == "instances_list" and srv.old_module and "verbose" in args:  # a 0.3.10 module: unknown argument
+            with srv.lock: srv.refused_verbose += 1
+            sc = {"error": {"code": "invalid_params", "message": "invalid arguments: Unknown argument 'verbose'. Accepted arguments: instance, owner."}}
+            return self.reply_json(res({"content": [{"type": "text", "text": json.dumps(sc)}], "structuredContent": sc, "isError": True}))
         if name == "instances_list" and srv.instances_answer:  # Issue #6: the test decides what the directory says
             sc = srv.instances_answer()
             return self.reply_json(res({"content": [{"type": "text", "text": "instances"}], "structuredContent": sc}))
@@ -479,6 +486,8 @@ class FakeServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
         self.map_load_hook = None
         self.tasks_answer, self.task_changing, self.task_calls = None, 0, []  # Issue #43: tasks/* answers, how many answer coordinator_changing, the requests seen
         self.err_meta, self.errors_answer, self.errors_calls = None, None, []  # Issue #15: _meta of the answers, errors_since's answer, its calls
+        self.job_hook = None  # Issue #50: lua_job_status of the games
+        self.old_module, self.refused_verbose = False, 0  # instances_list of a module that does not know `verbose`
         self.status_answer = None  # chaos tests: what `status` says ({map, loading}), a function of the arguments
         self.exec_answer, self.exec_calls, self.order = None, [], []  # Issue #10: console_exec answers and the order of console_exec / map_load calls
         self.pid_dir, self.map_hold, self.map_log, self.map_active, self.map_max = None, None, [], 0, 0  # FP7137 tests
@@ -1355,7 +1364,7 @@ def case_launch_options():
     def launch(extra, timeout=60):
         for f in (pid_file, argv_file):
             if os.path.exists(f): os.remove(f)
-        args = {"count": 1, "owner": "opts", "timeout_s": 20, "game_dir": game}
+        args = {"count": 1, "owner": "opts", "timeout_s": 20, "game_dir": game, "verbose": True}  # Issue #58: fps_note
         args.update(extra)
         r = b.req("tools/call", {"name": "instances_launch", "arguments": args}, timeout)
         res = (r or {}).get("result", {})
@@ -3347,7 +3356,11 @@ def case_close_coordinator():
     check("CLOSE_COORDINATOR launched", r and not r["result"].get("isError"), r)
     r = b.req("tools/call", {"name": "instances_list", "arguments": {}}, 20)
     sc = (r or {}).get("result", {}).get("structuredContent", {})
-    check("CLOSE_COORDINATOR instances_list warns that a client of this session (owner cc) is the coordinator",
+    # Issue #59: relaying costs under a millisecond and a killed coordinator loses no job: the warning is noise in an ordinary list.
+    check("CLOSE_COORDINATOR an ordinary instances_list carries no coordinator warning", sc.get("instances") and "coordinator_warning" not in sc, sc)
+    r = b.req("tools/call", {"name": "instances_list", "arguments": {"verbose": True}}, 20)
+    sc = (r or {}).get("result", {}).get("structuredContent", {})
+    check("CLOSE_COORDINATOR instances_list {verbose: true} warns that a client of this session (owner cc) is the coordinator",
           "coordinator" in sc.get("coordinator_warning", "") and "cc" in sc.get("coordinator_warning", "") and "instances_close" in sc.get("coordinator_warning", ""), sc)
     r = b.req("tools/call", {"name": "instances_close", "arguments": {"owner": "cc"}}, 40)
     sc = (r or {}).get("result", {}).get("structuredContent", {})
@@ -3359,7 +3372,19 @@ def case_close_coordinator():
     r = b.req("tools/call", {"name": "instances_launch", "arguments": {"count": 1, "owner": "cc2", "timeout_s": 20, "game_dir": game}}, 60)
     r = b.req("tools/call", {"name": "instances_list", "arguments": {}}, 20)
     sc = (r or {}).get("result", {}).get("structuredContent", {})
-    check("CLOSE_COORDINATOR alone: no coordinator warning", "coordinator_warning" not in sc, sc)
+    r = b.req("tools/call", {"name": "instances_list", "arguments": {"verbose": True}}, 20)
+    sc = (r or {}).get("result", {}).get("structuredContent", {})
+    check("CLOSE_COORDINATOR alone: no coordinator warning, even verbose", sc.get("instances") and "coordinator_warning" not in sc, sc)
+    # A 0.3.10 module does not know `verbose` and refuses it: the bridge asks again without it, the caller never sees that.
+    srv.old_module = True
+    st.update(others=True)
+    r = b.req("tools/call", {"name": "instances_list", "arguments": {"verbose": True}}, 20)
+    res = (r or {}).get("result", {})
+    sc = res.get("structuredContent", {})
+    check("CLOSE_COORDINATOR verbose with an old module: answered (no invalid_params), with the warning",
+          not res.get("isError") and sc.get("instances") and "coordinator" in sc.get("coordinator_warning", "") and srv.refused_verbose == 1, (res, srv.refused_verbose))
+    srv.old_module = False
+    st.update(others=False)
     r = b.req("tools/call", {"name": "instances_close", "arguments": {"owner": "cc2"}}, 40)
     sc = (r or {}).get("result", {}).get("structuredContent", {})
     c = (sc.get("closed") or [{}])[0]
@@ -3734,7 +3759,7 @@ def case_private_desktop():
         r = ctypes.windll.kernel32.WaitForSingleObject(h, 0) == 0x102; ctypes.windll.kernel32.CloseHandle(h); return r
     try:
         # 1. The default: a private desktop, no -mcp_return_focus (the client never takes the user's foreground), silent.
-        sc, err = S["call"]("instances_launch", {"count": 2, "owner": "pd", "timeout_s": 30, "game_dir": S["game"]})
+        sc, err = S["call"]("instances_launch", {"count": 2, "owner": "pd", "timeout_s": 30, "game_dir": S["game"], "verbose": True})
         ins = sc.get("instances", [])
         names = [desk(i["pid"]) for i in ins]
         check("PRIVATE_DESKTOP default: both clients run on a desktop that is not the user's (named gmod-mcp-<pid>), the same one for both",
@@ -3837,7 +3862,7 @@ def case_module_check():
         check("MODULE_CHECK a module without marker (built before the check existed) counts as older: refused, nothing started", sc.get("error", {}).get("code") == "module_outdated" and len(S["started"]()) == n_before, sc)
         fake_module(inst, "0.9.0")
         sc, err = launch()
-        check("MODULE_CHECK same version: starts, module.state current, no warning", not err and len(sc.get("instances", [])) == 1 and sc.get("module", {}).get("state") == "current" and "warning" not in sc, sc)
+        check("MODULE_CHECK same version: starts, nothing said of the module (Issue #58), no warning", not err and len(sc.get("instances", [])) == 1 and "module" not in sc and "warning" not in sc, sc)
         S["call"]("instances_close", {"all": True}, 30)
         fake_module(inst, "1.0.0")
         sc, err = launch()
@@ -3854,7 +3879,7 @@ def case_module_check():
     try:
         fake_module(os.path.join(S["game"], "garrysmod", "lua", "bin", dll), "0.1.0")
         sc, err = S["call"]("instances_launch", {"count": 1, "owner": "mc", "timeout_s": 30, "game_dir": S["game"]})
-        check("MODULE_CHECK no shipped module to compare with: no refusal, no module field", not err and len(sc.get("instances", [])) == 1 and "module" not in sc, sc)
+        check("MODULE_CHECK no shipped module to compare with: no refusal, module.state unknown (Issue #58: shown when unknown)", not err and len(sc.get("instances", [])) == 1 and sc.get("module", {}).get("state") == "unknown" and "warning" not in sc, sc)
     finally:
         S["close"]()
     # No game runs: instances_list and the game_not_running error carry module_outdated (the game folder is the one the bridge remembers).
@@ -4373,7 +4398,7 @@ def case_srcds_launch():
             e2["GMOD_MCP_SRCDS_SEARCH"] = search
             return e2, Bridge(port, e2)
         def launch_on(bx, **kw):
-            args = {"kind": "srcds", "owner": "srv", "timeout_s": 30}; args.update(kw)
+            args = {"kind": "srcds", "owner": "srv", "timeout_s": 30, "verbose": True}; args.update(kw)  # Issue #58: found_by, versions
             r = bx.req("tools/call", {"name": "instances_launch", "arguments": args}, 60)
             res = (r or {}).get("result", {}); scx = res.get("structuredContent", {})
             for i in scx.get("instances", []): pids_all.append(i.get("pid"))
@@ -4433,7 +4458,7 @@ def case_srcds_launch():
         close_owner()
         fake_module(mod, "0.9.0")
         sc, err, lines = launch()
-        check("SRCDS_LAUNCH the current module starts without a warning", not err and len(lines) == 1 and sc.get("module", {}).get("state") == "current" and "warning" not in sc, sc)
+        check("SRCDS_LAUNCH the current module starts without a warning (and without a module block, Issue #58)", not err and len(lines) == 1 and "module" not in sc and "warning" not in sc, sc)
         close_owner()
         os.remove(mod)
 
@@ -4545,8 +4570,496 @@ def case_srcds_launch():
         shutil.rmtree(work, ignore_errors=True)
 
 
-CASES = {"a": case_a, "f": case_f, "m": case_m, "multi": case_multi, "session": case_session, "launch": case_launch, "orphans": case_orphans, "lua_mount": case_lua_mount, "win64_layout": case_win64_layout, "lua_mount_verify": case_lua_mount_verify, "launch_options": case_launch_options, "crash": case_crash, "lowmem": case_lowmem, "fp7137": case_fp7137, "orphan": case_orphan, "fuzz": case_fuzz, "fslow": lambda: case_f(slow=True), "b": case_b, "c": case_c, "retex": case_retex, "lua_mount_live": case_lua_mount_live, "edge_live": case_edge_live, "lua_mount_ecosystem": case_lua_mount_ecosystem, "edge": case_edge, "version": case_version, "errwarn": case_errwarn, "version_live": case_version_live, "observe": case_observe, "feedback": case_feedback, "codemode_tasks": case_codemode_tasks, "convar_crash": case_convar_crash, "fixes_live": case_fixes_live, "portconflict": case_portconflict, "unseen": case_unseen_loads, "handover": case_handover, "task_handover": case_task_handover, "tasks_coordinator_live": case_tasks_coordinator_live, "launch_mount_first": case_launch_mount_first, "close_coordinator": case_close_coordinator, "chaos_health": case_chaos_health, "chaos_launch": case_chaos_launch, "chaos_owner": case_chaos_owner, "chaos_final": case_chaos_final, "chaos_nogame": case_chaos_nogame, "return_focus": case_return_focus, "private_desktop": case_private_desktop, "module_check": case_module_check, "chaos_memory": case_chaos_memory, "chaos_relay": case_chaos_relay, "chaos_maps": case_chaos_maps, "chaos_job": case_chaos_job, "chaos_close": case_chaos_close, "early_lua": case_early_lua, "srcds_launch": case_srcds_launch}
-DEFAULT = ["a", "f", "m", "multi", "session", "orphans", "lua_mount", "win64_layout", "lua_mount_verify", "launch_options", "crash", "lowmem", "fp7137", "orphan", "edge", "version", "errwarn", "feedback", "codemode_tasks", "portconflict", "unseen", "handover", "task_handover", "launch_mount_first", "close_coordinator", "chaos_health", "chaos_launch", "chaos_owner", "chaos_final", "chaos_nogame", "return_focus", "private_desktop", "module_check", "chaos_memory", "chaos_relay", "chaos_maps", "chaos_job", "chaos_close", "early_lua", "srcds_launch", "fuzz"]
+# --- 0.3.11: a rig with a stand-in dedicated server, shared by the cases below -------------------------------------------------------
+class SrcdsRig:
+    """A fake dedicated server install (srcds_win64.exe is the stand-in game), a fake game server that lists every stand-in process
+    as a registered srcds instance, and a bridge. `hide(pid, index)` says which processes never register (index: order of first
+    sighting), `loading(pid)` which ones answer but still load."""
+
+    def __init__(self, extra_env=None, module="0.9.0", server_inf="2026.04.29", shipped="0.9.0", game_inf="2026.04.29"):
+        fake = os.path.join(os.path.dirname(BRIDGE), "gmod-mcp-fakegame.exe")
+        self.work = tempfile.mkdtemp(prefix="gmcp-rig-")
+        self.srvdir = os.path.join(self.work, "server")
+        os.makedirs(os.path.join(self.srvdir, "garrysmod"))
+        shutil.copy(fake, os.path.join(self.srvdir, "srcds_win64.exe"))
+        self.pid_dir, self.argv_file = os.path.join(self.work, "pids"), os.path.join(self.work, "argv.txt")
+        os.makedirs(self.pid_dir)
+        ship = os.path.join(self.work, "shipped")
+        dll = "gmsv_mcpagent_win64.dll"
+        if shipped: fake_module(os.path.join(ship, "garrysmod", "lua", "bin", dll), shipped)
+        if module: fake_module(os.path.join(self.srvdir, "garrysmod", "lua", "bin", dll), module)
+        nowhere = os.path.join(self.work, "empty-library")
+        os.makedirs(nowhere)
+        self.port, env = free_port(), isolated_config(with_token=True)
+        game0 = os.path.join(self.work, "game0")
+        os.makedirs(os.path.join(game0, "garrysmod")); shutil.copy(fake, os.path.join(game0, "gmod_win64.exe"))
+        if game_inf: open(os.path.join(game0, "garrysmod", "steam.inf"), "w").write("PatchVersion=%s\n" % game_inf)
+        if server_inf: open(os.path.join(self.srvdir, "garrysmod", "steam.inf"), "w").write("PatchVersion=%s\n" % server_inf)
+        with open(os.path.join(env["_TEST_CONFIG_DIR"], "gmod-mcp", "bridge-cache.json"), "w") as f: json.dump({"game_root": game0}, f)
+        env.update(GMCP_FAKE_PID_DIR=self.pid_dir, GMCP_FAKE_ARGV=self.argv_file, GMOD_MCP_MODULE_DIR=ship, GMOD_MCP_SRCDS_SEARCH=nowhere)
+        env.update(extra_env or {})
+        self.env = env
+        self.srv = FakeServer(self.port, version=bridge_version())
+        self.srv.pid_dir = self.pid_dir
+        self.order, self.hide, self.loading, self.map = [], lambda pid, i: False, lambda pid: False, "gm_construct"
+        self.broken_list = False
+        self.srv.instances_answer = self.listing
+        self.b = Bridge(self.port, env)
+
+    def pids(self):
+        for f in sorted(os.listdir(self.pid_dir)):
+            try: pid = int(open(os.path.join(self.pid_dir, f)).read().strip())
+            except (OSError, ValueError): continue
+            if pid not in self.order: self.order.append(pid)
+        return list(self.order)
+
+    def listing(self):
+        if self.broken_list: return {"error": {"code": "coordinator_changing", "message": "moving"}}
+        out = []
+        for i, p in enumerate(self.pids()):
+            if not alive(p) or self.hide(p, i): continue
+            out.append({"id": "srcds-%d" % p, "pid": p, "port": 1, "mode": "srcds", "map": self.map, "state": "running", "loading": bool(self.loading(p))})
+        return {"coordinator_id": "client-1", "instances": out + [dict(e) for e in self.srv.extra_instances]}
+
+    def call(self, tool, args, timeout=60):
+        r = self.b.req("tools/call", {"name": tool, "arguments": args}, timeout)
+        res = (r or {}).get("result", {})
+        return res.get("structuredContent", {}), res.get("isError"), res
+
+    def lines(self):
+        return open(self.argv_file, encoding="utf-8", errors="replace").read().splitlines() if os.path.exists(self.argv_file) else []
+
+    def launch(self, **kw):
+        if os.path.exists(self.argv_file): os.remove(self.argv_file)
+        for f in os.listdir(self.pid_dir): os.remove(os.path.join(self.pid_dir, f))
+        self.order = []
+        args = {"kind": "srcds", "server_dir": self.srvdir, "owner": "rig", "timeout_s": 30}
+        args.update(kw)
+        sc, err, res = self.call("instances_launch", args, 90)
+        return sc, err, self.lines()
+
+    def close_all(self):
+        self.call("instances_close", {"all": True}, 30)
+        time.sleep(0.3)
+
+    def done(self):
+        self.close_all(); self.b.close(); self.srv.stop()
+
+
+def port_of(line):
+    w = line.split()
+    return int(w[w.index("-port") + 1]) if "-port" in w else None
+
+
+def have_fakegame():
+    if os.name != "nt":
+        print("   (Windows only: instances_launch is Windows only)", flush=True)
+        return False
+    ok = os.path.exists(os.path.join(os.path.dirname(BRIDGE), "gmod-mcp-fakegame.exe"))
+    if not ok: check("stand-in game built next to the bridge", False)
+    return ok
+
+
+def case_srcds_silent():
+    """Issue #55: a dedicated server that never registers is terminated and started again once inside the same call."""
+    print("== SRCDS_SILENT: a server that never answers is replaced once (Issue #55)", flush=True)
+    if not have_fakegame(): return
+    rig = SrcdsRig(extra_env={"GMOD_MCP_SRCDS_SILENT_S": "3"})
+    try:
+        # One of three never registers; its replacement does.
+        rig.hide = lambda pid, i: i == 0
+        t0 = time.time()
+        sc, err, lines = rig.launch(count=3)
+        took = time.time() - t0
+        rep = sc.get("replaced") or []
+        check("SRCDS_SILENT 1 of 3 silent: the call succeeds with 3 servers, well before its timeout", not err and len(sc.get("instances", [])) == 3 and took < 20, (took, sc))
+        check("SRCDS_SILENT the answer says which pid was replaced by which", len(rep) == 1 and rep[0].get("pid") == rig.order[0] and rep[0].get("by_pid") == rig.order[3] and rep[0].get("after_s", 0) >= 3, (rep, rig.order))
+        old, new = (rep[0].get("pid"), rep[0].get("by_pid")) if rep else (0, 0)
+        check("SRCDS_SILENT the silent process was terminated, the new one runs and is listed", old and not alive(old) and alive(new) and new in [i.get("pid") for i in sc.get("instances", [])] and old not in [i.get("pid") for i in sc.get("instances", [])], (sc, rig.order))
+        check("SRCDS_SILENT four processes were started in all, the replacement on the same game port with the same owner",
+              len(lines) == 4 and port_of(lines[3]) in [port_of(l) for l in lines[:3]] and "-mcp_owner rig" in lines[3], lines)
+        mine = [i for i in sc.get("instances", []) if i.get("pid") == new]
+        check("SRCDS_SILENT the game_port reported for the replacement is the one it was started with", len(mine) == 1 and lines[3:] and mine[0].get("game_port") == port_of(lines[3]) and mine[0].get("owner") == "rig", mine)
+        cl, cerr, _ = rig.call("instances_close", {"owner": "rig"}, 30)
+        time.sleep(0.5)
+        check("SRCDS_SILENT instances_close {owner} closes the three (the replacement included), none left, nothing refused",
+              sorted(c.get("pid") for c in cl.get("closed", [])) == sorted(i.get("pid") for i in sc.get("instances", [])) and not cl.get("refused") and not any(alive(p) for p in rig.order), (cl, rig.order))
+
+        # The replacement is silent too: never a second one, the timeout error keeps the others usable and names everything.
+        rig.hide = lambda pid, i: i == 0 or i >= 3
+        sc, err, lines = rig.launch(count=3, timeout_s=12, bots=2)
+        e, rep = sc.get("error", {}), sc.get("replaced") or []
+        check("SRCDS_SILENT replacement silent too: timeout, only one replacement", err and e.get("code") == "timeout" and len(lines) == 4 and len(rep) == 1, (sc, lines))
+        check("SRCDS_SILENT ... silent_pids is the replacement only, answered lists the 2 ready", sc.get("silent_pids") == [rep[0].get("by_pid")] if rep else False, sc)
+        ready = sc.get("instances") or []
+        check("SRCDS_SILENT ... the 2 ready servers are listed in instances (instance, pid, game_port), alive, and named in the message",
+              len(ready) == 2 and len(sc.get("answered", [])) == 2 and all(i.get("instance") and alive(i.get("pid", 0)) and i.get("game_port") and i["instance"] in e.get("message", "") for i in ready), sc)
+        check("SRCDS_SILENT ... and they got the bots that were asked for (usable)", all(i.get("bots") == 2 for i in ready) and len(ready) == 2, ready)
+        rig.close_all()
+        check("SRCDS_SILENT ... instances_close {all} ends them all, the silent replacement included", not any(alive(p) for p in rig.order), rig.order)
+
+        # One server alone, silent: replaced too.
+        rig.hide = lambda pid, i: i == 0
+        sc, err, lines = rig.launch(count=1)
+        check("SRCDS_SILENT a single silent server (no sibling) is replaced and the call succeeds", not err and len(lines) == 2 and len(sc.get("replaced") or []) == 1 and len(sc.get("instances", [])) == 1, sc)
+        rig.close_all()
+
+        # Everyone silent (heavy map, broken install): nobody is replaced.
+        rig.hide = lambda pid, i: True
+        sc, err, lines = rig.launch(count=2, timeout_s=10)
+        check("SRCDS_SILENT all silent: nobody is replaced (2 processes), timeout names both", err and sc.get("error", {}).get("code") == "timeout" and len(lines) == 2 and len(sc.get("silent_pids", [])) == 2 and not sc.get("replaced"), (sc, lines))
+        rig.close_all()
+
+        # Registered but still loading its map: never replaced.
+        rig.hide = lambda pid, i: False
+        rig.loading = lambda pid: rig.order and pid == rig.order[0]
+        sc, err, lines = rig.launch(count=2, timeout_s=10)
+        check("SRCDS_SILENT a server that answered but still loads is never replaced", err and len(lines) == 2 and not sc.get("replaced") and len(sc.get("loading", [])) == 1 and len(sc.get("instances", [])) == 1, (sc, lines))
+        rig.close_all()
+        rig.loading = lambda pid: False
+
+        # The directory cannot be read: silence proves nothing.
+        rig.broken_list = True
+        sc, err, lines = rig.launch(count=2, timeout_s=10)
+        check("SRCDS_SILENT an unreadable instances_list never gets a server replaced", err and len(lines) == 2 and not sc.get("replaced"), (sc, lines))
+        rig.close_all()
+        rig.broken_list = False
+
+        # The silent server is closed by another call before the limit: it is not started again.
+        rig.hide = lambda pid, i: i == 0
+        if os.path.exists(rig.argv_file): os.remove(rig.argv_file)
+        for f in os.listdir(rig.pid_dir): os.remove(os.path.join(rig.pid_dir, f))
+        rig.order = []
+        rid = rig.b.start("tools/call", {"name": "instances_launch", "arguments": {"kind": "srcds", "server_dir": rig.srvdir, "owner": "rig", "timeout_s": 10, "count": 2}})
+        end = time.time() + 8
+        while len(rig.pids()) < 2 and time.time() < end: time.sleep(0.05)
+        cl, _, _ = rig.call("instances_close", {"pids": rig.order[:1]}, 30)
+        r = rig.b.wait(rid, 60)
+        sc = ((r or {}).get("result") or {}).get("structuredContent", {})
+        check("SRCDS_SILENT a server closed by instances_close during the launch is not resurrected", r is not None and len(rig.lines()) == 2 and not sc.get("replaced"), (cl, sc, rig.lines()))
+    finally:
+        rig.done()
+
+
+def case_bridge_aliases():
+    """Issue #57: obvious aliases of the bridge tools' arguments; an alias never widens what gets closed."""
+    print("== BRIDGE_ALIASES: argument aliases of the bridge tools (Issue #57)", flush=True)
+    if not have_fakegame(): return
+    rig = SrcdsRig()
+    try:
+        sc, err, lines = rig.launch(n=2)
+        check("BRIDGE_ALIASES instances_launch {n: 2} starts 2 and says `n` was read as `count`", not err and len(lines) == 2 and "`n` was read as `count`" in json.dumps(sc), sc)
+        a, b = [i["instance"] for i in sc.get("instances", [{}, {}])[:2]] if len(sc.get("instances", [])) == 2 else ("?", "?")
+        apid, bpid = [i.get("pid") for i in sc.get("instances", [{}, {}])[:2]] if len(sc.get("instances", [])) == 2 else (0, 0)
+        # Nothing that could widen.
+        for args, why in (({"instance": a, "all": True}, "instance+all"), ({"instance": a, "owner": "rig"}, "instance+owner"),
+                          ({"instance": a, "instances": [b]}, "instance+instances"), ({"instance": a, "ids": [b]}, "two aliases"),
+                          ({"pid": apid, "all": True}, "pid+all"), ({"instanse": a}, "typo"), ({"instance": 5}, "a number")):
+            sc, err, _ = rig.call("instances_close", args)
+            check("BRIDGE_ALIASES instances_close %s is refused, nothing closed" % why, err and sc.get("error", {}).get("code") == "invalid_params" and alive(apid) and alive(bpid), sc)
+        sc, err, _ = rig.call("instances_close", {"instanse": a})
+        check("BRIDGE_ALIASES a typo gets a `did you mean`", "did you mean \"instances\"" in sc.get("error", {}).get("message", ""), sc)
+        sc, err, _ = rig.call("instances_close", {"allz": True})
+        check("BRIDGE_ALIASES `allz` suggests `all` and closes nothing", err and "did you mean \"all\"" in sc.get("error", {}).get("message", "") and alive(apid) and alive(bpid), sc)
+        sc, err, _ = rig.call("instances_close", {"instance": ""})
+        check("BRIDGE_ALIASES instance: \"\" closes nothing", err and alive(apid) and alive(bpid), sc)
+        sc, err, _ = rig.call("instances_close", {"instance": a}, 30)
+        time.sleep(0.3)
+        check("BRIDGE_ALIASES instances_close {instance: x} closes exactly x", not err and [c.get("instance") for c in sc.get("closed", [])] == [a] and not alive(apid) and alive(bpid) and "`instance` was read as `instances`" in json.dumps(sc), sc)
+        sc, err, _ = rig.call("instances_close", {"id": b}, 30)
+        time.sleep(0.3)
+        check("BRIDGE_ALIASES instances_close {id: x} closes exactly x", not err and [c.get("instance") for c in sc.get("closed", [])] == [b] and not alive(bpid), sc)
+        sc, err, lines = rig.launch(count=2)
+        pids = [i.get("pid") for i in sc.get("instances", [])]
+        sc, err, _ = rig.call("instances_close", {"pid": pids[0] if pids else 0}, 30)
+        time.sleep(0.3)
+        check("BRIDGE_ALIASES instances_close {pid: n} closes exactly that process", not err and len(pids) == 2 and not alive(pids[0]) and alive(pids[1]), (sc, pids))
+        rig.close_all()
+        sc, err, lines = rig.launch(n=2, count=1)
+        check("BRIDGE_ALIASES instances_launch {n, count} is refused, nothing started", err and sc.get("error", {}).get("code") == "invalid_params" and not lines, sc)
+        sc, err, lines = rig.launch(n=99)
+        check("BRIDGE_ALIASES instances_launch {n: 99} keeps count's limit, nothing started", err and not lines, sc)
+        rig.srv.extra_instances = [{"id": "client-1", "state": "running"}]
+        sc, err, _ = rig.call("instance_select", {"id": "client-1"})
+        check("BRIDGE_ALIASES instance_select {id} selects it", not err and sc.get("default_instance") == "client-1", sc)
+        sc, err, _ = rig.call("instance_select", {"instances": ["client-1", "client-2"]})
+        check("BRIDGE_ALIASES instance_select with two instances is refused", err and sc.get("error", {}).get("code") == "invalid_params", sc)
+    finally:
+        rig.done()
+
+
+def case_compact():
+    """Issue #58 (bridge part): short instances_launch answers; verbose: true gives everything."""
+    print("== COMPACT: instances_launch says module / versions only when something is wrong (Issue #58)", flush=True)
+    if not have_fakegame(): return
+    rig = SrcdsRig()
+    try:
+        sc, err, _ = rig.launch(count=2)
+        heavy = [k for k in ("module", "versions", "note", "next", "address", "found_by") if k in sc]
+        check("COMPACT all is well: no module, versions, note, next, address, found_by", not err and not heavy, (heavy, sc))
+        check("COMPACT ... it keeps what is news: kind, instances (instance, pid, game_port), server_dir, duration_s, load_s, server_outdated false",
+              sc.get("kind") == "srcds" and len(sc.get("instances", [])) == 2 and all(i.get("game_port") and i.get("pid") for i in sc["instances"]) and sc.get("server_dir") and "duration_s" in sc and "load_s" in sc and sc.get("server_outdated") is False, sc)
+        short = len(json.dumps(sc, separators=(",", ":")))
+        rig.close_all()
+        sc, err, _ = rig.launch(count=2, verbose=True)
+        check("COMPACT verbose: true gives module, versions, note, next, address, found_by", not err and all(k in sc for k in ("module", "versions", "note", "next", "address", "found_by")) and sc.get("module", {}).get("state") == "current" and sc.get("versions", {}).get("verdict") == "same", sc)
+        check("COMPACT the short answer is under half the verbose one", short * 2 < len(json.dumps(sc, separators=(",", ":"))), (short, len(json.dumps(sc))))
+        rig.close_all()
+        sc, err, _ = rig.launch(keep=False, cheats=False, bench=True, maxplayers=8)
+        check("COMPACT options that are not the default stay (cheats false, bench true, maxplayers 8)", sc.get("cheats") is False and sc.get("bench") is True and sc.get("maxplayers") == 8, sc)
+    finally:
+        rig.done()
+    for kw, what, key in ((dict(module="0.3.2"), "outdated module", "module"), (dict(module=None), "missing module", "module"),
+                          (dict(shipped=None), "unknown module (nothing shipped)", "module"), (dict(server_inf="2025.01.01"), "older server", "versions"),
+                          (dict(server_inf="2027.01.01"), "newer server", "versions"), (dict(game_inf=None), "unknown game version", "versions")):
+        rig = SrcdsRig(**kw)
+        try:
+            sc, err, _ = rig.launch(ignore_outdated_module=True) if what == "outdated module" else rig.launch()
+            check("COMPACT %s: `%s` is in the short answer" % (what, key), key in sc and ("versions" in sc) == (key == "versions") and ("module" in sc) == (key == "module"), sc)
+        finally:
+            rig.done()
+    # A client launch: the long notes are gone, verbose brings them back.
+    rig = SrcdsRig()
+    try:
+        game = os.path.join(rig.work, "game0")
+        fake_module(os.path.join(game, "garrysmod", "lua", "bin", "gmsv_mcpagent_win64.dll"), "0.9.0")
+        rig.srv.instances_answer = lambda: {"instances": [{"id": "client-%d" % p, "pid": p, "port": 1, "mode": "client"} for p in rig.pids() if alive(p)]}
+        sc, err, _ = rig.call("instances_launch", {"game_dir": game, "timeout_s": 30, "fps_max": 60}, 90)
+        heavy = [k for k in ("module", "fps_note", "desktop_note", "next", "found_by") if k in sc]
+        check("COMPACT client launch: no module / fps_note / desktop_note / next / found_by when all is well", not err and not heavy and len(sc.get("instances", [])) == 1 and sc.get("fps_max") == 60 and sc.get("desktop") == "private" and sc.get("sound") is False, (heavy, sc))
+        rig.close_all()
+        sc, err, _ = rig.call("instances_launch", {"game_dir": game, "timeout_s": 30, "verbose": True}, 90)
+        check("COMPACT client launch verbose: true: all of them", not err and all(k in sc for k in ("module", "fps_note", "desktop_note", "next", "found_by")), sc)
+        rig.close_all()
+        # The notes instances_list gets from the bridge stay short (they are in every answer).
+        rig.srv.instances_answer = lambda: {"instances": [{"id": "client-%d" % p, "pid": p, "port": 1, "mode": "client", "role": "coordinator"} for p in rig.pids()[:1]] + [{"id": "client-9", "pid": 9, "state": "running"}]}
+        for f in os.listdir(rig.pid_dir): os.remove(os.path.join(rig.pid_dir, f))
+        rig.order = []
+        rig.call("instances_launch", {"game_dir": game, "timeout_s": 10, "count": 2}, 90)
+        sc, err, _ = rig.call("instances_list", {})
+        silent = sc.get("launched_not_answering") or [{}]
+        check("COMPACT instances_list: no coordinator_warning unless verbose", sc.get("instances") and "coordinator_warning" not in sc, sc)
+        check("COMPACT instances_list: the note of a silent client is short and still says how to close it", silent[0].get("note") and len(silent[0]["note"]) <= 140 and "instances_close {pids}" in silent[0]["note"], silent)
+    finally:
+        rig.done()
+
+
+class JobWorld:
+    """What the games say to lua_job_status: per instance a set of jobs that end after a delay. Delivery happens once, like the module."""
+
+    def __init__(self, srv):
+        self.lock = threading.Lock()
+        self.jobs, self.dead, self.reset, self.delivered, self.calls, self.list_error = {}, set(), set(), [], [], {}
+        self.slow_collect = 0
+        srv.job_hook = self.answer
+
+    def add(self, inst, jid, after=0.0, state="done", values=None):
+        self.jobs.setdefault(inst, {})[jid] = {"end": time.time() + after, "state": state, "values": values if values is not None else [inst + "/" + jid]}
+
+    def answer(self, a):
+        inst, jid = a.get("instance", "srcds-1"), a.get("id")
+        with self.lock: self.calls.append((time.time(), inst, jid))
+        err = lambda code, msg: ({"error": {"code": code, "message": msg}, "answered_by": inst}, True)
+        if inst in self.dead: return err("unknown_instance", "no instance " + inst)
+        if jid is None:
+            if self.list_error.get(inst, 0) > 0:
+                self.list_error[inst] -= 1
+                return err("timeout", "the game is busy")
+            now = time.time()
+            return ({"jobs": [{"id": k, "realm": "server", "state": j["state"] if now >= j["end"] else "running", "elapsed_s": 1.5,
+                               "progress": {"done": 1, "total": 4}} for k, j in self.jobs.get(inst, {}).items()], "answered_by": inst}, False)
+        if (inst, jid) in self.reset: return err("realm_reset", "the server realm was re-created (map change) since this job started: the job is gone")
+        j = self.jobs.get(inst, {}).get(jid)
+        if j is None:
+            if any(d == (inst, jid) for d in self.delivered): return err("not_found", "job %s: its result was already delivered" % jid)
+            return err("not_found", "unknown job " + jid)
+        if time.time() < j["end"]: return ({"job_id": jid, "state": "running", "answered_by": inst}, False)
+        with self.lock:
+            if self.jobs[inst].pop(jid, None) is None: return err("not_found", "job %s: its result was already delivered" % jid)
+            self.delivered.append((inst, jid))
+        time.sleep(self.slow_collect)
+        if j["state"] == "failed": return err("lua_error", "boom in " + jid)
+        if j["state"] == "cancelled": return err("cancelled", "lua_job cancelled")
+        return ({"job_id": jid, "values": j["values"], "n": len(j["values"]), "answered_by": inst}, False)
+
+
+def case_jobs_wait():
+    """Issue #50 comment 2 item 1: one call that waits for several jobs on several instances (lua_jobs_wait)."""
+    print("== JOBS_WAIT: lua_jobs_wait waits for jobs on several instances (Issue #50)", flush=True)
+    port, env = free_port(), isolated_config(with_token=True)
+    srv = FakeServer(port, version=bridge_version())
+    w = JobWorld(srv)
+    b = Bridge(port, env)
+
+    def call(args, timeout=60, **extra):
+        r = b.req("tools/call", dict({"name": "lua_jobs_wait", "arguments": args}, **extra), timeout)
+        res = (r or {}).get("result", {})
+        return res.get("structuredContent", {}), res.get("isError"), res
+
+    def job(inst, jid): return {"instance": inst, "id": jid}
+    def ids(entries): return sorted((e.get("instance"), e.get("id")) for e in entries or [])
+    def fresh():
+        w.jobs, w.dead, w.reset, w.delivered, w.calls, w.list_error, w.slow_collect = {}, set(), set(), [], [], {}, 0
+
+    try:
+        r = b.req("tools/list")
+        tool = next((t for t in (r or {}).get("result", {}).get("tools", []) if t["name"] == "lua_jobs_wait"), None)
+        check("JOBS_WAIT the tool is listed, with jobs, mode any|all and wait_s", tool and set(("jobs", "mode", "wait_s")) <= set(tool["inputSchema"]["properties"]) and sorted(tool["inputSchema"]["properties"]["mode"]["enum"]) == ["all", "any"], tool)
+
+        fresh(); w.add("s1", "server-g1-1", 0.3); w.add("s1", "server-g1-2", 1.0); w.add("s2", "server-g1-1", 1.5)
+        t0 = time.time()
+        sc, err, _ = call({"jobs": [job("s1", "server-g1-1"), job("s1", "server-g1-2"), job("s2", "server-g1-1")], "wait_s": 20})
+        took = time.time() - t0
+        fin = sc.get("finished", [])
+        check("JOBS_WAIT all: returns once the last one ended, all three done with their values", not err and 1.4 <= took < 6 and len(fin) == 3 and all(e.get("state") == "done" for e in fin) and {e["result"]["values"][0] for e in fin} == {"s1/server-g1-1", "s1/server-g1-2", "s2/server-g1-1"} and not sc.get("running") and sc.get("stopped") == "all", (took, sc))
+        check("JOBS_WAIT ... each result was collected once, and no running job was ever polled by id", len(w.delivered) == 3 and len([c for c in w.calls if c[2] is not None]) == 3, (w.delivered, w.calls))
+
+        fresh(); w.add("s1", "server-g1-1", 30); w.add("s2", "server-g1-1", 0.5); w.add("s3", "server-g1-1", 30)
+        t0 = time.time()
+        sc, err, _ = call({"jobs": [job("s1", "server-g1-1"), job("s2", "server-g1-1"), job("s3", "server-g1-1")], "mode": "any", "wait_s": 20})
+        check("JOBS_WAIT any: returns at the first end, the others listed as running with their progress", not err and time.time() - t0 < 5 and ids(sc.get("finished")) == [("s2", "server-g1-1")] and ids(sc.get("running")) == [("s1", "server-g1-1"), ("s3", "server-g1-1")] and all(e.get("progress") for e in sc.get("running", [])) and sc.get("stopped") == "any" and w.delivered == [("s2", "server-g1-1")], sc)
+
+        fresh(); w.add("s1", "server-g1-1", 30); w.add("s1", "server-g1-2", 0)
+        t0 = time.time()
+        sc, err, _ = call({"jobs": [job("s1", "server-g1-1"), job("s1", "server-g1-2")], "wait_s": 0})
+        check("JOBS_WAIT wait_s 0: one look, what ended is returned, the rest is running", not err and time.time() - t0 < 3 and ids(sc.get("finished")) == [("s1", "server-g1-2")] and ids(sc.get("running")) == [("s1", "server-g1-1")] and sc.get("stopped") == "wait_elapsed", sc)
+        t0 = time.time()
+        sc, err, _ = call({"jobs": [job("s1", "server-g1-1")], "wait_s": 2})
+        check("JOBS_WAIT wait_s elapsed: nothing collected, still running, waited_s about 2", not err and 1.8 <= time.time() - t0 < 5 and not sc.get("finished") and ids(sc.get("running")) == [("s1", "server-g1-1")] and sc.get("waited_s", 0) >= 1.8, sc)
+
+        fresh(); w.add("s1", "server-g1-1", 1.0)
+        sc, err, _ = call({"jobs": [job("s1", "server-g1-99"), job("s1", "server-g1-1")], "wait_s": 20})
+        by = {e.get("id"): e for e in sc.get("finished", [])}
+        check("JOBS_WAIT an unknown id gets its error, the other job goes on", not err and by.get("server-g1-99", {}).get("error", {}).get("code") == "not_found" and by.get("server-g1-99", {}).get("state") == "error" and by.get("server-g1-1", {}).get("state") == "done", sc)
+
+        fresh(); w.add("s1", "server-g1-1", 0.3)
+        sc, err, _ = call({"jobs": [job("s1", "server-g1-1"), job("s1", "server-g1-1")], "wait_s": 10})
+        check("JOBS_WAIT the same job twice: collected once, one entry", not err and ids(sc.get("finished")) == [("s1", "server-g1-1")] and sc.get("finished")[0].get("state") == "done" and len(w.delivered) == 1, sc)
+
+        fresh(); w.add("s1", "server-g1-1", 30); w.add("s2", "server-g1-1", 1.5); w.add("s3", "server-g1-1", 30)
+        threading.Timer(0.5, lambda: w.dead.add("s1")).start()
+        threading.Timer(0.5, lambda: (w.jobs["s3"].clear(), w.reset.add(("s3", "server-g1-1")))).start()
+        sc, err, _ = call({"jobs": [job("s1", "server-g1-1"), job("s2", "server-g1-1"), job("s3", "server-g1-1")], "wait_s": 20})
+        by = {e.get("instance"): e for e in sc.get("finished", [])}
+        check("JOBS_WAIT an instance that dies and one that changes map: their jobs get the error, the third ends normally", not err and by.get("s1", {}).get("error", {}).get("code") == "unknown_instance" and by.get("s3", {}).get("error", {}).get("code") == "realm_reset" and by.get("s2", {}).get("state") == "done" and sc.get("stopped") == "all", sc)
+
+        fresh(); w.add("s1", "server-g1-1", 1.2); w.list_error["s1"] = 2
+        sc, err, _ = call({"jobs": [job("s1", "server-g1-1")], "wait_s": 20})
+        check("JOBS_WAIT a busy game (timeout on the list) is not the job's end: waited out", not err and [e.get("state") for e in sc.get("finished", [])] == ["done"], sc)
+        fresh(); w.add("s1", "server-g1-1", 30); w.list_error["s1"] = 999
+        sc, err, _ = call({"jobs": [job("s1", "server-g1-1")], "wait_s": 2})
+        check("JOBS_WAIT a game busy for the whole wait: still running, with last_error", not err and ids(sc.get("running")) == [("s1", "server-g1-1")] and sc["running"][0].get("last_error", {}).get("code") == "timeout", sc)
+
+        fresh(); w.add("s1", "server-g1-1", 0.2, "failed"); w.add("s1", "server-g1-2", 0.2, "cancelled")
+        sc, err, _ = call({"jobs": [job("s1", "server-g1-1"), job("s1", "server-g1-2")], "wait_s": 10})
+        by = {e.get("id"): e for e in sc.get("finished", [])}
+        check("JOBS_WAIT failed and cancelled jobs are ends with their state and error; the call itself is not an error", not err and by.get("server-g1-1", {}).get("state") == "failed" and by["server-g1-1"].get("error", {}).get("code") == "lua_error" and by.get("server-g1-2", {}).get("state") == "cancelled", sc)
+
+        # A cancelled call: nothing consumed and lost.
+        fresh(); w.add("s1", "server-g1-1", 0.2); w.add("s1", "server-g1-2", 2.0)
+        rid = b.start("tools/call", {"name": "lua_jobs_wait", "arguments": {"jobs": [job("s1", "server-g1-1"), job("s1", "server-g1-2")], "wait_s": 30}})
+        time.sleep(1.0)
+        b.send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": rid}})
+        time.sleep(2.0)
+        check("JOBS_WAIT cancelled while waiting: no answer, no result collected (even the one that had ended), polling stopped", b.wait(rid, 0.5) is None and not w.delivered, (w.delivered, b.by_id.get(json.dumps(rid))))
+        n = len(w.calls); time.sleep(2.0)
+        check("JOBS_WAIT ... and the game is not polled any more", len(w.calls) == n, (n, len(w.calls)))
+        sc, err, _ = call({"jobs": [job("s1", "server-g1-1"), job("s1", "server-g1-2")], "wait_s": 10})
+        check("JOBS_WAIT the next call gets both", not err and [e.get("state") for e in sc.get("finished", [])] == ["done", "done"], sc)
+        # Cancelled while collecting: what was collected is kept by the bridge for the next call.
+        fresh(); w.add("s1", "server-g1-1", 0.0); w.slow_collect = 1.5
+        rid = b.start("tools/call", {"name": "lua_jobs_wait", "arguments": {"jobs": [job("s1", "server-g1-1")], "wait_s": 30}})
+        end = time.time() + 5
+        while not w.delivered and time.time() < end: time.sleep(0.02)
+        b.send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": rid}})
+        time.sleep(2.0)
+        w.slow_collect = 0
+        check("JOBS_WAIT cancelled during the collection: no answer", b.wait(rid, 0.5) is None and len(w.delivered) == 1, w.delivered)
+        sc, err, _ = call({"jobs": [job("s1", "server-g1-1")], "wait_s": 5})
+        check("JOBS_WAIT ... the result is not lost: the next call returns it", not err and [e.get("state") for e in sc.get("finished", [])] == ["done"] and sc["finished"][0]["result"]["values"] == ["s1/server-g1-1"] and len(w.delivered) == 1, sc)
+        sc, err, _ = call({"jobs": [job("s1", "server-g1-1")], "wait_s": 5})
+        check("JOBS_WAIT ... once: a third call says it was already delivered", [e.get("error", {}).get("code") for e in sc.get("finished", [])] == ["not_found"], sc)
+
+        # Two callers on one job.
+        fresh(); w.add("s1", "server-g1-1", 1.0)
+        rids = [b.start("tools/call", {"name": "lua_jobs_wait", "arguments": {"jobs": [job("s1", "server-g1-1")], "wait_s": 15}}) for _ in range(2)]
+        got = [((b.wait(x, 30) or {}).get("result", {}).get("structuredContent", {}).get("finished") or [{}])[0] for x in rids]
+        check("JOBS_WAIT two calls on one job: one gets the result, the other says already delivered, both return", sorted(g.get("state", "?") for g in got) == ["done", "error"] and len(w.delivered) == 1, got)
+
+        # 12 servers x 10 jobs: bounded polling.
+        fresh()
+        jobs = []
+        for s in range(12):
+            for k in range(10):
+                w.add("s%d" % s, "server-g1-%d" % k, 3.0 if k else 0.5)
+                jobs.append(job("s%d" % s, "server-g1-%d" % k))
+        t0 = time.time()
+        sc, err, _ = call({"jobs": jobs, "wait_s": 30})
+        took = time.time() - t0
+        lists = [c for c in w.calls if c[2] is None]
+        check("JOBS_WAIT 120 jobs on 12 servers: all returned", not err and len(sc.get("finished", [])) == 120 and len(w.delivered) == 120 and took < 20, (took, len(sc.get("finished", [])), sc.get("running")))
+        check("JOBS_WAIT ... with bounded polling: one list per server per round, at most ~3 rounds per second", len(lists) <= 12 * (int(took * 3) + 3) and len(w.calls) == len(lists) + 120, (len(lists), len(w.calls), took))
+        fresh(); w.add("s1", "server-g1-1", 8)
+        sc, err, _ = call({"jobs": [job("s1", "server-g1-1")], "wait_s": 30})
+        check("JOBS_WAIT the interval grows: an 8 s job costs under 12 polls", len(w.calls) <= 12, len(w.calls))
+
+        # Huge results: a bounded answer.
+        fresh(); w.add("s1", "server-g1-1", 0, values=["x" * (8 << 20)])
+        r = b.req("tools/call", {"name": "lua_jobs_wait", "arguments": {"jobs": [job("s1", "server-g1-1")], "wait_s": 5}}, 60)
+        res = (r or {}).get("result", {})
+        sc = res.get("structuredContent", {})
+        e = (sc.get("finished") or [{}])[0]
+        check("JOBS_WAIT an 8 MB result: the answer stays under 2 MB and says it was cut, with its size and the start of it", not res.get("isError") and len(json.dumps(r)) < (2 << 20) and e.get("state") == "done" and e.get("truncated_bytes", 0) > (8 << 20) and "xxxx" in e.get("preview", ""), (len(json.dumps(r)), str(sc)[:300]))
+        fresh()
+        for k in range(8): w.add("s1", "server-g1-%d" % k, 0, values=["y" * 600000])
+        seen, sizes, rounds = [], [], 0
+        pending = [job("s1", "server-g1-%d" % k) for k in range(8)]
+        while pending and rounds < 8:
+            rounds += 1
+            r = b.req("tools/call", {"name": "lua_jobs_wait", "arguments": {"jobs": pending, "wait_s": 5}}, 60)
+            sc = (r or {}).get("result", {}).get("structuredContent", {})
+            sizes.append(len(json.dumps(r)))
+            seen += ids(sc.get("finished"))
+            left = sc.get("ready", [])
+            if rounds == 1: first_ready, first_done = len(left), len(sc.get("finished", []))
+            pending = [job(x["instance"], x["id"]) for x in left] + [job(x["instance"], x["id"]) for x in sc.get("running", [])]
+        check("JOBS_WAIT 8 results of 600 KB: the first answer holds some, the rest is `ready` and left in the game", first_done >= 1 and first_done + first_ready == 8 and first_ready >= 1, (first_done, first_ready))
+        check("JOBS_WAIT ... every result arrives, once, each answer under 4 MB", sorted(seen) == [("s1", "server-g1-%d" % k) for k in range(8)] and max(sizes) < (4 << 20), (seen, sizes))
+
+        # Arguments.
+        fresh()
+        for args, why, needle in (({}, "no jobs", "jobs"), ({"jobs": []}, "empty jobs", "jobs"), ({"jobs": [{}]}, "a job without id", "id"),
+                                  ({"jobs": [{"id": ""}]}, "an empty id", "id"), ({"jobs": [{"id": 5}]}, "a numeric id", "id"), ({"jobs": ["x", 5]}, "a number", "jobs"),
+                                  ({"jobs": [{"id": "a", "instanse": "s1"}]}, "an unknown item key", "did you mean \"instance\""),
+                                  ({"jobs": [{"id": "a"}], "mode": "some"}, "a bad mode", "mode"), ({"jobs": [{"id": "a"}], "wait_s": -1}, "wait_s -1", "wait_s"),
+                                  ({"jobs": [{"id": "a"}], "wait_s": 100000}, "a huge wait_s", "wait_s"), ({"jobs": [{"id": "a"}], "wait": 1, "wait_s": 1}, "wait and wait_s", "wait"),
+                                  ({"jobs": [{"id": "s"}] * 500}, "500 jobs", "jobs"), ({"job": [{"id": "a"}]}, "a typo", "did you mean \"jobs\"")):
+            sc, err, _ = call(args, 15)
+            check("JOBS_WAIT %s: invalid_params, nothing asked to the game" % why, err and sc.get("error", {}).get("code") == "invalid_params" and needle in sc["error"].get("message", "") and not w.calls, sc)
+        fresh(); w.add("s1", "server-g1-1", 0); w.add("s1", "server-g1-2", 0)
+        sc, err, _ = call({"jobs": [{"job_id": "server-g1-1", "inst": "s1"}, {"job": "server-g1-2", "instance_id": "s1"}], "timeout": 5})
+        check("JOBS_WAIT aliases: job_id / job / inst in the items, timeout for wait_s", not err and [e.get("state") for e in sc.get("finished", [])] == ["done", "done"], sc)
+
+        # The session's default instance.
+        fresh(); w.add("s7", "server-g1-1", 0)
+        srv.instances_answer = lambda: {"instances": [{"id": "s7"}]}
+        b.req("tools/call", {"name": "instance_select", "arguments": {"instance": "s7"}})
+        sc, err, _ = call({"jobs": [{"id": "server-g1-1"}], "wait_s": 5})
+        check("JOBS_WAIT a job without instance goes to the selected one", not err and [e.get("instance") for e in sc.get("finished", [])] == ["s7"] and sc["finished"][0].get("state") == "done", sc)
+        b.req("tools/call", {"name": "instance_select", "arguments": {"instance": None}})
+
+        fresh(); w.add("s1", "server-g1-1", 1.5); w.add("s1", "server-g1-2", 0.2)
+        rid = b.start("tools/call", {"name": "lua_jobs_wait", "arguments": {"jobs": [job("s1", "server-g1-1"), job("s1", "server-g1-2")], "wait_s": 10}, "_meta": dict(modern_meta(), progressToken="jw")})
+        r = b.wait(rid, 30)
+        res = (r or {}).get("result", {})
+        notes = [n["params"] for n in b.notes if n.get("method") == "notifications/progress" and n.get("params", {}).get("progressToken") == "jw"]
+        check("JOBS_WAIT 2026-07-28: resultType complete, progress says how many of how many ended", res.get("resultType") == "complete" and any(n.get("total") == 2 and n.get("progress") == 1 for n in notes), (res.get("resultType"), notes))
+    finally:
+        b.close(); srv.stop()
+
+
+CASES = {"a": case_a, "f": case_f, "m": case_m, "multi": case_multi, "session": case_session, "launch": case_launch, "orphans": case_orphans, "lua_mount": case_lua_mount, "win64_layout": case_win64_layout, "lua_mount_verify": case_lua_mount_verify, "launch_options": case_launch_options, "crash": case_crash, "lowmem": case_lowmem, "fp7137": case_fp7137, "orphan": case_orphan, "fuzz": case_fuzz, "fslow": lambda: case_f(slow=True), "b": case_b, "c": case_c, "retex": case_retex, "lua_mount_live": case_lua_mount_live, "edge_live": case_edge_live, "lua_mount_ecosystem": case_lua_mount_ecosystem, "edge": case_edge, "version": case_version, "errwarn": case_errwarn, "version_live": case_version_live, "observe": case_observe, "feedback": case_feedback, "codemode_tasks": case_codemode_tasks, "convar_crash": case_convar_crash, "fixes_live": case_fixes_live, "portconflict": case_portconflict, "unseen": case_unseen_loads, "handover": case_handover, "task_handover": case_task_handover, "tasks_coordinator_live": case_tasks_coordinator_live, "launch_mount_first": case_launch_mount_first, "close_coordinator": case_close_coordinator, "chaos_health": case_chaos_health, "chaos_launch": case_chaos_launch, "chaos_owner": case_chaos_owner, "chaos_final": case_chaos_final, "chaos_nogame": case_chaos_nogame, "return_focus": case_return_focus, "private_desktop": case_private_desktop, "module_check": case_module_check, "chaos_memory": case_chaos_memory, "chaos_relay": case_chaos_relay, "chaos_maps": case_chaos_maps, "chaos_job": case_chaos_job, "chaos_close": case_chaos_close, "early_lua": case_early_lua, "srcds_launch": case_srcds_launch, "srcds_silent": case_srcds_silent, "bridge_aliases": case_bridge_aliases, "compact": case_compact, "jobs_wait": case_jobs_wait}
+DEFAULT = ["a", "f", "m", "multi", "session", "orphans", "lua_mount", "win64_layout", "lua_mount_verify", "launch_options", "crash", "lowmem", "fp7137", "orphan", "edge", "version", "errwarn", "feedback", "codemode_tasks", "portconflict", "unseen", "handover", "task_handover", "launch_mount_first", "close_coordinator", "chaos_health", "chaos_launch", "chaos_owner", "chaos_final", "chaos_nogame", "return_focus", "private_desktop", "module_check", "chaos_memory", "chaos_relay", "chaos_maps", "chaos_job", "chaos_close", "early_lua", "srcds_launch", "srcds_silent", "bridge_aliases", "compact", "jobs_wait", "fuzz"]
 args = sys.argv[2:]
 if args[:1] == ["--serial"] or len(args) == 1:
     # One case at a time in this process (also what each parallel worker runs).

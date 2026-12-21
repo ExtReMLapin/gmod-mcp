@@ -257,7 +257,7 @@ Repos: [ExtReMLapin/gmod-mcp](https://github.com/ExtReMLapin/gmod-mcp) · [AmyJe
 | Performance | `perf_snapshot` |
 | Documentation | `api_search` (what really exists in each realm), `wiki_search`, `wiki_page` (wiki.facepunch.com, cached) |
 | Events | `events_wait` (long-poll: `map_loaded`, `lua_error`, `main_thread_stalled`…), `reports_read` / `reports_channels` / `reports_clear` (fed by `mcpagent.report()` from your scripts) |
-| Instances | `instances_list`; with the plugin (Windows): `instances_launch` (1 to 8 test clients), `instances_close`, `instance_select` (the session's default instance) |
+| Instances | `instances_list`; with the plugin (Windows): `instances_launch` (1 to 8 test clients), `instances_close`, `instance_select` (the session's default instance), `lua_jobs_wait` (one call that waits for jobs on several instances) |
 
 Besides tools, the server offers:
 
@@ -502,7 +502,7 @@ instances_launch {count: 1, fps_max: 300, fps_max_nofocus: 0,
 
 - `fps_max` and `fps_max_nofocus` (integers, `0` = no cap, otherwise 10 to 1000) replace the preset's frame cap
   (`fps_max_nofocus` follows `fps_max` when only that one is given). The result says what the clients run at (`fps_max`,
-  `fps_max_nofocus`, `fps_note`).
+  `fps_max_nofocus`, and `fps_note` with `verbose: true`).
 - `commands` are console commands run on each client once it answers, before the map loads, in order; `instances[].commands`
   says how each went. `quit`/`exit`, `connect`/`retry`/`redirect`/`connect_lobby` (gmod-mcp never connects to a server) and
   map changes (`map`, `changelevel`, `load`: use `map`) are refused.

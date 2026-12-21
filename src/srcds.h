@@ -96,4 +96,31 @@ struct Options {
 // server thinks while nobody is connected. Never a token that writes the user's configuration.
 std::string command_line(const Options &o);
 
+// Issue #55: a server that never registers (gmod-mcp did not load in it) is replaced once inside the launch, instead of holding the call
+// until its timeout. The pure decision; the launch loop does the killing and the starting.
+enum class Boot {
+    Silent,   // started, never registered with the coordinator
+    Loading,  // registered, still loading its map
+    Ready,
+};
+struct SilentRules {
+    double floor_s = 45;           // never judged stuck before this (the usual start is under 15 s)
+    double factor = 3;             // ... nor before factor x the slowest ready sibling's start
+    double alone_s = 120;          // a call with one server has no sibling to compare with: a heavy map must not be killed early
+    double alone_share = 2.0 / 3;  // ... nor before this share of the timeout
+    double min_left_s = 15;        // the replacement needs at least this long before the timeout
+    double left_factor = 1.5;      // ... and left_factor x the slowest ready sibling's start
+    double alone_left_s = 30;
+};
+struct Waiting {
+    double elapsed_s = 0;               // since this process was started
+    double left_s = 0;                  // until the call's timeout
+    Boot boot = Boot::Silent;
+    bool replaced = false;              // it is already a replacement (or was replaced once)
+    int count = 1;                      // servers of the call
+    std::vector<double> sibling_ready_s;  // start-to-ready times of the other servers of the call that are ready
+};
+// True when this process is to be terminated and started again now.
+bool replace_silent(const Waiting &w, const SilentRules &r = SilentRules());
+
 }  // namespace srcds
