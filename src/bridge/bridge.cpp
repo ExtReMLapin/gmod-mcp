@@ -1249,6 +1249,8 @@ json bridge_tools() {
           {"properties",
            {{"instances", {{"type", "array"}, {"items", {{"type", "string"}}}, {"description", "Instance ids to close."}}},
             {"pids", {{"type", "array"}, {"items", {{"type", "integer"}}}, {"description", "Process ids to close."}}},
+            // Issue #57: declared, or a script runtime that checks the schema refuses it before the bridge sees it.
+            {"instance", {{"type", "string"}, {"description", "Same as instances, for one id."}}},
             {"owner", {{"type", "string"}, {"description", "Close every client launched with this owner label (keep: "
                                                            "true ones of an earlier session too)."}}},
             {"all", {{"type", "boolean"}, {"description", "Close every client this session started, other "
@@ -3732,6 +3734,9 @@ void handle_bridge_tool(const json &msg) {
                 alias_note = argcheck::alias_note(renamed);
             }
             if (e.empty() && given.is_object()) e = unknown_argument(name, schema.value("properties", json::object()), given);
+            // `instance` is declared (schema-checking runtimes): next to `instances` it would be silently ignored.
+            if (e.empty() && name == kCloseName && given.is_object() && given.contains("instance") && given.contains("instances"))
+                e = "give `instance` (one id) or `instances` (a list), not both";
             if (e.empty()) e = argcheck::check(schema, given);
             if (!e.empty()) {
                 out(local_result(msg, tool_error("invalid_params", e)));

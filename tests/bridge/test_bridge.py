@@ -4747,6 +4747,11 @@ def case_bridge_aliases():
     if not have_fakegame(): return
     rig = SrcdsRig()
     try:
+        # A script runtime checks arguments against the schema before sending them: the alias must be declared.
+        r = rig.b.req("tools/list", {}, 20)
+        tool = next((t for t in (r or {}).get("result", {}).get("tools", []) if t["name"] == "instances_close"), {})
+        prop = tool.get("inputSchema", {}).get("properties", {}).get("instance", {})
+        check("BRIDGE_ALIASES instances_close declares `instance` (a string) in its input schema", prop.get("type") == "string" and "instances" in prop.get("description", ""), tool.get("inputSchema"))
         sc, err, lines = rig.launch(n=2)
         check("BRIDGE_ALIASES instances_launch {n: 2} starts 2 and says `n` was read as `count`", not err and len(lines) == 2 and "`n` was read as `count`" in json.dumps(sc), sc)
         a, b = [i["instance"] for i in sc.get("instances", [{}, {}])[:2]] if len(sc.get("instances", [])) == 2 else ("?", "?")
@@ -4758,7 +4763,7 @@ def case_bridge_aliases():
             sc, err, _ = rig.call("instances_close", args)
             check("BRIDGE_ALIASES instances_close %s is refused, nothing closed" % why, err and sc.get("error", {}).get("code") == "invalid_params" and alive(apid) and alive(bpid), sc)
         sc, err, _ = rig.call("instances_close", {"instanse": a})
-        check("BRIDGE_ALIASES a typo gets a `did you mean`", "did you mean \"instances\"" in sc.get("error", {}).get("message", ""), sc)
+        check("BRIDGE_ALIASES a typo gets a `did you mean`", "did you mean \"instance\"" in sc.get("error", {}).get("message", ""), sc)
         sc, err, _ = rig.call("instances_close", {"allz": True})
         check("BRIDGE_ALIASES `allz` suggests `all` and closes nothing", err and "did you mean \"all\"" in sc.get("error", {}).get("message", "") and alive(apid) and alive(bpid), sc)
         sc, err, _ = rig.call("instances_close", {"instance": ""})
