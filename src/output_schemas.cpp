@@ -150,12 +150,14 @@ json build(const std::string &tool) {
         // --- jobs
         s["lua_job"] = obj({{"job_id", S}, {"state", S}, {"realm", S}, {"generation", N}, {"concurrent_jobs", ANYS}, {"values", ANYS},
                             {"n", N}, {"reports", ANYS}, {"output", S}, {"frames", N}, {"resumes", N}, {"cpu_ms", N}, {"elapsed_s", N}, {"game_elapsed_s", N}, {"ticks", N},
-                            {"truncated", N}, {"reports_dropped", N}, {"reports_truncated", N}, {"projected", STRS}, {"fields_note", S}, {"blocked_console_commands", STRS}, {"include_failed", STRS}, {"new_errors", new_errors()}},
+                            {"truncated", N}, {"reports_dropped", N}, {"reports_truncated", N}, {"projected", STRS}, {"fields_note", S}, {"blocked_console_commands", STRS}, {"include_failed", STRS}, {"new_errors", new_errors()},
+                            {"already_delivered", Obj}},
                            {"job_id"});
         s["lua_job_status"] = obj({{"job_id", S}, {"state", S}, {"frames", N}, {"elapsed_s", N}, {"game_elapsed_s", N}, {"ticks", N}, {"jobs", ANYS}, {"generation", N},
                                    {"values", ANYS}, {"n", N}, {"reports", ANYS}, {"output", S}, {"resumes", N}, {"cpu_ms", N},
                                    {"truncated", N}, {"reports_from", N}, {"reports_total", N}, {"reports_already_delivered", N}, {"reports_note", S}, {"progress", ANY}, {"projected", STRS}, {"fields_note", S}, {"blocked_console_commands", STRS}, {"include_failed", STRS},
-                                   {"waited_s", N}, {"wait_s", N}, {"stopped", S}});
+                                   {"waited_s", N}, {"wait_s", N}, {"stopped", S},
+                                   {"already_delivered", Obj}, {"delivered", ANYS}});
         s["lua_job_cancel"] = obj({{"job_id", S}, {"cancelled", B}}, {"job_id", "cancelled"});
         // --- session
         s["map_list"] = obj({{"maps", STRS}, {"count", N}, {"truncated", B}, {"filter", S}}, {"maps", "count", "truncated"});

@@ -550,6 +550,122 @@ static void test_long_waits() {
     }
 }
 
+// Issues #51, #52, #56: the answers of lua_job / lua_job_status (pure part, no game).
+static void test_job_answers() {
+    if (mcp::tools().empty()) tools::register_all();
+    // A running job as job_poll gives it to lua_job_status.
+    json snap{{"id", "server-g3-1"}, {"state", "running"}, {"frames", 40}, {"resumes", 40}, {"cpu_ms", 1.5}, {"elapsed_s", 4.0},
+              {"game_elapsed_s", 4.01}, {"ticks", 266}, {"chunkname", "=mcpagent:job:server"}, {"async", true}, {"generation", 3},
+              {"progress", json{{"done", 2}, {"total", 10}, {"seq", 2}}}, {"reports", json::array()}, {"reports_from", 2},
+              {"reports_total", 2}, {"reports_already_delivered", 2}};
+    auto body = [](const json &r) { return r.value("result", json::object()); };
+    auto keys = [](const json &o) {
+        std::string s;
+        for (auto it = o.begin(); it != o.end(); ++it) s += (s.empty() ? "" : ",") + it.key();
+        return s;
+    };
+    // Issue #52: compact by default, whatever wait_s was asked: nothing but what changes from one poll to the next.
+    for (double wait_s : {0.0, 5.0, 30.0}) {
+        json r = body(tools::job_running_answer(snap, json{{"id", "server-g3-1"}}, wait_s, wait_s));
+        CHECK(keys(r) == "elapsed_s,job_id,progress,state");
+    }
+    // New reports come with the index of the first one (for `since`).
+    json withr = snap;
+    withr["reports"] = json::array({"c", "d"});
+    withr["reports_total"] = 4;
+    json r = body(tools::job_running_answer(withr, json::object(), 0, 0));
+    CHECK(keys(r) == "elapsed_s,job_id,progress,reports,reports_from,state" && r["reports_from"] == 2 && r["reports"].size() == 2);
+    // No progress reported yet: no key at all (not null).
+    json noprog = snap;
+    noprog.erase("progress");
+    CHECK(keys(body(tools::job_running_answer(noprog, json::object(), 0, 0))) == "elapsed_s,job_id,state");
+    noprog["progress"] = nullptr;
+    CHECK(keys(body(tools::job_running_answer(noprog, json::object(), 0, 0))) == "elapsed_s,job_id,state");
+    // Game time only when it is not the real time: a fast server, a paused game. Tick jitter at normal speed is not news.
+    struct { double real, game; bool shown; } clocks[] = {{4.0, 4.01, false}, {4.0, 3.9, false}, {4.0, 180.0, true}, {10.0, 2.0, true},
+                                                          {0.0, 0.0, false}, {600.0, 620.0, false}, {600.0, 660.0, true}, {0.2, 0.9, true}};
+    for (const auto &c : clocks) {
+        json s = snap;
+        s["elapsed_s"] = c.real;
+        s["game_elapsed_s"] = c.game;
+        bool shown = body(tools::job_running_answer(s, json::object(), 0, 0)).contains("game_elapsed_s");
+        if (shown != c.shown) std::printf("real %g game %g\n", c.real, c.game);
+        CHECK(shown == c.shown);
+    }
+    json menu = snap;  // the menu realm has no game clock
+    menu.erase("game_elapsed_s");
+    CHECK(!body(tools::job_running_answer(menu, json::object(), 0, 0)).contains("game_elapsed_s"));
+    // verbose: true gives everything back.
+    json v = body(tools::job_running_answer(snap, json{{"verbose", true}}, 5.0, 5.0));
+    for (const char *k : {"job_id", "state", "frames", "elapsed_s", "cpu_ms", "progress", "chunkname", "game_elapsed_s", "ticks", "reports_from",
+                          "reports_total", "reports_already_delivered", "waited_s", "wait_s", "stopped", "next"})
+        CHECK(v.contains(k));
+    CHECK(!body(tools::job_running_answer(snap, json{{"verbose", true}}, 0, 0)).contains("stopped"));
+    // The async acknowledgement: job_id and state. Jobs already running in the realm are news (their timings mix).
+    json start{{"id", "server-g3-2"}, {"generation", 3}};
+    CHECK(keys(body(tools::job_started_answer("server-g3-2", "server", start, json::object()))) == "job_id,state");
+    json busy = start;
+    busy["other_jobs"] = json::array({json{{"id", "server-g3-1"}, {"elapsed_s", 2.0}}});
+    CHECK(keys(body(tools::job_started_answer("server-g3-2", "server", busy, json::object()))) == "concurrent_jobs,job_id,state");
+    json full = body(tools::job_started_answer("server-g3-2", "server", start, json{{"verbose", true}}));
+    CHECK(full.value("realm", "") == "server" && full.value("generation", 0) == 3 && full.value("next", "").find("server-g3-2") != std::string::npos);
+    // ...and no next_call is grafted onto the short acknowledgement (only with verbose).
+    auto annotated = [&](const json &args) {
+        json res{{"content", json::array()}, {"structuredContent", body(tools::job_started_answer("server-g3-2", "server", start, args))},
+                 {"isError", false}};
+        next_call::annotate(res, "lua_job", args);
+        return res["structuredContent"].contains("next_call");
+    };
+    CHECK(!annotated(json{{"async", true}}));
+    CHECK(annotated(json{{"async", true}, {"verbose", true}}));
+    for (const char *tool : {"lua_job", "lua_job_status"}) {
+        const mcp::Tool *t = mcp::find_tool(tool);
+        CHECK(t && t->input_schema["properties"].contains("verbose") && t->input_schema["properties"]["verbose"].value("type", "") == "boolean");
+        CHECK(t && mcp::check_args(tool, json{{"verbose", "yes"}, {"id", "server-g3-1"}, {"code", "x"}}) != "");
+    }
+
+    // Issue #51: a result read again carries the mark, for a success, a failure and a cancel.
+    json mark{{"at", "2026-01-01T00:00:00Z"}, {"ago_s", 12.0}, {"by", "lua_job"}};
+    json done{{"id", "server-g3-1"}, {"state", "done"}, {"values", json::array({1})}, {"n", 1}, {"frames", 3}, {"resumes", 3},
+              {"cpu_ms", 1}, {"elapsed_s", 1}, {"reports", json::array()}, {"output", ""}};
+    CHECK(!body(tools::job_final_answer(done, json::object())).contains("already_delivered"));
+    done["already_delivered"] = mark;
+    CHECK(body(tools::job_final_answer(done, json::object())).value("already_delivered", json()) == mark);
+    json failed{{"id", "server-g3-1"}, {"state", "failed"}, {"error", json{{"code", "lua_error"}, {"message", "boom"}}}, {"traceback", "tb"},
+                {"frames", 3}, {"elapsed_s", 1}, {"already_delivered", mark}};
+    CHECK(tools::job_final_answer(failed, json::object())["error"]["details"].value("already_delivered", json()) == mark);
+    json cancelled{{"id", "server-g3-1"}, {"state", "cancelled"}, {"already_delivered", mark}};
+    CHECK(tools::job_final_answer(cancelled, json::object())["error"]["details"].value("already_delivered", json()) == mark);
+    cancelled.erase("already_delivered");
+    CHECK(!tools::job_final_answer(cancelled, json::object())["error"]["details"].contains("already_delivered"));
+    // The list of every job: delivered ones apart, and no empty key when there are none.
+    json all{{"jobs", json::array()}};
+    tools::job_list_merge(all, json{{"jobs", json::array()}}, "client");
+    CHECK(!all.contains("delivered"));
+    tools::job_list_merge(all, json{{"jobs", json::array({json{{"id", "server-g3-2"}}})}, {"delivered", json::array({json{{"id", "server-g3-1"}}})}}, "server");
+    CHECK(all["jobs"].size() == 1 && all["jobs"][0]["realm"] == "server");
+    CHECK(all.contains("delivered") && all["delivered"].size() == 1 && all["delivered"][0]["id"] == "server-g3-1" && all["delivered"][0]["realm"] == "server");
+    // The declared output shapes take these answers.
+    for (const char *tool : {"lua_job", "lua_job_status"}) {
+        const mcp::Tool *t = mcp::find_tool(tool);
+        CHECK(t && t->output_schema["properties"].contains("already_delivered"));
+    }
+    CHECK(mcp::find_tool("lua_job_status")->output_schema["properties"].contains("delivered"));
+
+    // Issues #51 and #56, what an agent reads: read again for 10 minutes, keep each wait under 120 s.
+    const mcp::Tool *status = mcp::find_tool("lua_job_status"), *job = mcp::find_tool("lua_job");
+    CHECK(status && job);
+    if (status && job) {
+        CHECK(status->description.find("10 min") != std::string::npos && status->description.find("already_delivered") != std::string::npos);
+        CHECK(job->description.find("10 min") != std::string::npos);
+        CHECK(status->description.find("delivered ONCE") == std::string::npos && job->description.find("delivered ONCE") == std::string::npos);
+        std::string wd = status->input_schema["properties"]["wait_s"].value("description", "");
+        CHECK(wd.find("120 s") != std::string::npos);
+        CHECK(job->description.find("120 s") != std::string::npos);
+        CHECK(status->input_schema["properties"]["wait_s"].value("maximum", 0) == 3600);  // not clipped (issue #56 asked to)
+    }
+}
+
 // Fewer turns: map_load {then: {tool, args}} and screenshot {wait_frames} (written without running them). The `then` checks run before
 // anything is loaded, so they need no game; the follow-up itself (after a real load) is a live check.
 static void test_map_load_then_and_screenshot_wait() {
@@ -3363,9 +3479,11 @@ static void test_next_call() {
     CHECK(next_of(err_result("not_found", "x"), "lua_file_read", json::object()).is_null());
     CHECK(next_of(call_result(json{{"values", json::array()}, {"n", 0}}, false), "lua_exec", json::object()).is_null());
     // A started job: poll it.
-    CHECK(next_of(call_result(json{{"job_id", "server-g3-1"}, {"state", "running"}, {"realm", "server"}}, false), "lua_job", json{{"async", true}}) ==
+    // Issue #52: only with verbose (the plain acknowledgement is job_id and state).
+    CHECK(next_of(call_result(json{{"job_id", "server-g3-1"}, {"state", "running"}}, false), "lua_job", json{{"async", true}}).is_null());
+    CHECK(next_of(call_result(json{{"job_id", "server-g3-1"}, {"state", "running"}, {"realm", "server"}}, false), "lua_job", json{{"async", true}, {"verbose", true}}) ==
           (json{{"tool", "lua_job_status"}, {"arguments", {{"id", "server-g3-1"}, {"wait_s", 30}}}}));
-    CHECK(next_of(call_result(json{{"job_id", "server-g3-1"}, {"state", "running"}}, false), "lua_job", json{{"async", true}, {"instance", "c2"}}) ==
+    CHECK(next_of(call_result(json{{"job_id", "server-g3-1"}, {"state", "running"}}, false), "lua_job", json{{"async", true}, {"instance", "c2"}, {"verbose", true}}) ==
           (json{{"tool", "lua_job_status"}, {"arguments", {{"id", "server-g3-1"}, {"wait_s", 30}, {"instance", "c2"}}}}));
     // A finished synchronous job (no state running) gets nothing.
     CHECK(next_of(call_result(json{{"job_id", "server-g3-1"}, {"values", json::array()}, {"n", 0}}, false), "lua_job", json::object()).is_null());
@@ -4701,6 +4819,7 @@ int main(int argc, char **argv) {
     test_job_ids();
     test_job_cross_realm();
     test_job_game_clock();
+    test_job_answers();
     test_console_refusals();
     test_lua_mount_paths();
     test_fs_vtable_layout();

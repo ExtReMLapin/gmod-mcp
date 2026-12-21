@@ -46,7 +46,9 @@ json for_error(const std::string &code, const std::string &tool, const json &arg
 
 // The next call of a success result, or null.
 json for_success(const json &sc, const std::string &tool, const json &args) {
-    if (tool == "lua_job" && sc.value("state", "") == "running" && sc.contains("job_id") && sc["job_id"].is_string()) {
+    // Issue #52: the async acknowledgement is {job_id, state}; the call that follows it is spelled out only with verbose.
+    if (tool == "lua_job" && args.is_object() && args.value("verbose", json()) == json(true) && sc.value("state", "") == "running" &&
+        sc.contains("job_id") && sc["job_id"].is_string()) {
         json a = instance_of(args);
         a["id"] = sc["job_id"];
         a["wait_s"] = 30;  // lua_job_status waits up to this long for the end
