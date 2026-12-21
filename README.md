@@ -186,6 +186,8 @@ like a game: a server alone takes port 27080; next to a client game, use `instan
 
 On Windows, `instances_launch {kind: "srcds"}` starts test servers (loopback only, own ports) from an installed Garry's Mod
 Dedicated Server and warns when that server is older than your game: a SteamCMD server does not update itself.
+With `bench: true` a server runs as fast as the CPU allows; after 30 s without a call or a `lua_job` it goes back to normal
+speed, so a forgotten server does not keep a core busy, and the next call wakes it (`-mcp_bench_idle <seconds>`, 0 = never).
 
 ## Updates
 
@@ -247,7 +249,7 @@ Repos: [ExtReMLapin/gmod-mcp](https://github.com/ExtReMLapin/gmod-mcp) · [AmyJe
 
 | Area | Tools |
 |---|---|
-| Session | `status`, `map_list`, `map_load` (`then: {tool, args}` runs one follow-up, e.g. `lua_exec` or `tests_run`, in the same call once the map is loaded), `disconnect`, `game_quit`, `game_terminate`, `wait_for`, `wait_frames` |
+| Session | `status`, `map_list`, `map_load` (`then: {tool, args}` runs one follow-up, e.g. `lua_exec` or `tests_run`, in the same call once the map is loaded; `bots: N` adds bots first), `disconnect`, `game_quit`, `game_terminate`, `wait_for`, `wait_frames` |
 | Lua | `lua_exec`, `lua_exec_file`, `lua_reload` (run an addon file again from the disk, in its realms), `lua_check` (syntax and globals of a snippet, file or whole addon, without running it), `lua_job` (long work spread over frames, with progress; `async: true` with `lua_job_status` / `lua_job_cancel`), `lua_inspect`, `lua_function_source` (is a running function the code on disk?), `lua_mount` (this game loads Lua from your worktree first), `lua_file_write` / `_read` / `_list` / `_delete`, `tests_run` (GLuaTest format; compact answer by default, `path` may be an array of globs, `exclude` leaves files out) |
 | Hooks | `hook_list`, `hook_trace`, `perf_hook_cost` |
 | Console | `console_exec` (`a 1; b 2` runs two commands like the console; an unknown command is an error; convars it sets are read back), `console_read`, `console_wait` (block until N lines match, e.g. the end of a batch), `console_buffer`, `convar_get`, `convar_set`, `concommand_list` |
