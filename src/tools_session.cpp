@@ -74,13 +74,26 @@ static json map_load_tool(const json &args) {
     }
     auto t0 = Clock::now();
     json res;
+    bool all_bots = true;
     {
         std::unique_lock<std::mutex> lk(g_lifecycle, std::try_to_lock);
         if (!lk.owns_lock()) return agent::err("busy", "another map_load/disconnect is in progress");
         res = map_load_impl(args);
+        // Issue #54: the bots of the old map are gone: add them back before anything else runs on the new one.
+        const int bots = args.value("bots", 0);
+        if (bots > 0 && res.value("ok", false) && res.contains("result")) {
+            reqctx::progress(since(t0), 0, "adding " + std::to_string(bots) + " bot(s)");
+            json entry;
+            all_bots = map_then::bots_entry(agent::rt(realms::SERVER, "bots_add", json{{"n", bots}}, 30.0), bots, entry);
+            res["result"]["bots"] = std::move(entry);
+        }
     }  // the lifecycle lock and the "load in progress" flag end here: a follow-up (lua_job, tests_run) can take long
     if (then.is_null() || !res.value("ok", false) || !res.contains("result")) return res;
-    res["result"]["then"] = run_then(then, args.value("timeout_s", 180.0) - since(t0), t0);
+    if (!all_bots)  // it was written for a map with its bots: a run without them would mislead
+        res["result"]["then"] = map_then::not_run(then["tool"].get<std::string>(), "bots_failed",
+                                                  "the bots asked for were not all added (see bots.error): the follow-up did not run");
+    else
+        res["result"]["then"] = run_then(then, args.value("timeout_s", 180.0) - since(t0), t0);
     return res;
 }
 
@@ -111,6 +124,22 @@ static json map_load_impl(const json &args) {
     }
     if (args.contains("maxplayers") && agent::config().mode == agent::Mode::Dedicated)
         return agent::err("invalid_params", "maxplayers cannot be changed at runtime on srcds (launch parameter)");
+    // Issue #54: refuse before loading what cannot fit. Without a running server (main menu) the slots are unknown: bots_add says so
+    // after the load.
+    if (args.value("bots", 0) > 0) {
+        int current = 0, humans = 0;
+        if (agent::realm_present(realms::SERVER)) {
+            json pl = agent::rt(realms::SERVER, "players_list", json::object(), 5.0);
+            if (pl.value("ok", false)) {
+                current = pl["result"].value("maxplayers", 0);
+                for (const auto &p : pl["result"].value("players", json::array()))
+                    if (p.is_object() && !p.value("bot", false)) ++humans;
+            }
+        }
+        json no = map_then::bots_refusal(args.value("bots", 0), args.value("maxplayers", 0), current, humans,
+                                         agent::config().mode == agent::Mode::Dedicated);
+        if (!no.is_null()) return no;
+    }
     // From here to the answer this map_load is a load in progress for status and instances_list (`loading`), even while it waits for
     // the menu: the engine has not started the load yet and nothing else says so (live verification of 0.3.7: ~18 s of loading false).
     agent::MapLoadCall in_flight;
@@ -307,8 +336,10 @@ void register_session() {
                         "with lua_exec never fires; to test code that reacts to them, put it in a file loaded at map "
                         "load (an addon autorun, or a lua_mount folder). `then` {tool, args} runs one follow-up "
                         "(tests_run, lua_job, lua_exec, lua_exec_file or lua_reload) on the new map in the same "
-                        "call, saving a turn. Result: {map, gamemode, maxplayers, duration_s, server_generation, "
-                        "client_generation, waited_s, warning?, then?, new_errors?}; with a lua_mount folder it "
+                        "call, saving a turn. `bots: N` adds N bots first (none survive a load; no_slots before "
+                        "loading when they cannot fit). Result: {map, gamemode, maxplayers, duration_s, "
+                        "server_generation, client_generation, waited_s, warning?, bots?: {count, ids}, then?, "
+                        "new_errors?}; with a lua_mount folder it "
                         "empties the Lua cache first and warns if its files changed during the load. Errors: "
                         "not_found, busy, timeout, cancelled, launch_in_progress, client_crashed. Run as a "
                         "background task: wait for its result before any realm tool (an earlier call reaches the OLD "
@@ -319,6 +350,8 @@ void register_session() {
                                {"gamemode", {{"type", "string"}, {"description", "Gamemode (e.g. sandbox). Default: unchanged."}}},
                                {"maxplayers", {{"type", "integer"}, {"minimum", 1}, {"maximum", 128}, {"description", "1 = singleplayer, >1 = listen server (bots_add "
                                                                                                                       "needs it). Default: unchanged."}}},
+                               {"bots", {{"type", "integer"}, {"minimum", 0}, {"maximum", 127},
+                                         {"description", "Bots added once loaded, before `then` (needs free slots: maxplayers)."}}},
                                {"timeout_s", {{"type", "number"}, {"minimum", 5}, {"maximum", 900}, {"description", "Max wait in seconds (default 180), `then` "
                                                                                                                     "included."}}},
                                {"then", {{"type", "object"},

@@ -703,6 +703,10 @@ static void test_long_waits() {
 // Issues #51, #52, #56: the answers of lua_job / lua_job_status (pure part, no game).
 static void test_job_answers() {
     if (mcp::tools().empty()) tools::register_all();
+    // Issue #51: "cancelled: false" (unknown or already finished) must not say that the job is about to stop.
+    CHECK(std::string(tools::job_cancel_note(true)).find("stops at its next frame") != std::string::npos);
+    CHECK(std::string(tools::job_cancel_note(false)).find("nothing to cancel") == 0 &&
+          std::string(tools::job_cancel_note(false)).find("lua_job_status") != std::string::npos);
     // A running job as job_poll gives it to lua_job_status.
     json snap{{"id", "server-g3-1"}, {"state", "running"}, {"frames", 40}, {"resumes", 40}, {"cpu_ms", 1.5}, {"elapsed_s", 4.0},
               {"game_elapsed_s", 4.01}, {"ticks", 266}, {"chunkname", "=mcpagent:job:server"}, {"async", true}, {"generation", 3},
@@ -814,6 +818,91 @@ static void test_job_answers() {
         CHECK(job->description.find("120 s") != std::string::npos);
         CHECK(status->input_schema["properties"]["wait_s"].value("maximum", 0) == 3600);  // not clipped (issue #56 asked to)
     }
+}
+
+// Issues #57 and #58: a client that refuses undeclared argument names never sends an alias only the server knows (Claude Code's
+// script calls: "Not sent: ... does not declare `job_id`"), so job_id and count are declared properties, and no schema demands
+// the other name.
+static void test_declared_aliases() {
+    if (mcp::tools().empty()) tools::register_all();
+    auto schema = [](const char *tool) { return mcp::find_tool(tool)->input_schema; };
+    auto required = [&](const char *tool, const char *name) {
+        for (const auto &r : schema(tool).value("required", json::array()))
+            if (r == name) return true;
+        return false;
+    };
+    auto code = [](const json &r) { return r.value("structuredContent", json::object()).value("error", json::object()).value("code", ""); };
+    auto message = [](const json &r) { return r.value("structuredContent", json::object()).value("error", json::object()).value("message", ""); };
+    for (const char *tool : {"lua_job_status", "lua_job_cancel"}) {
+        CHECK(schema(tool)["properties"].contains("id") && schema(tool)["properties"].contains("job_id"));
+        CHECK(!required(tool, "id"));
+    }
+    CHECK(schema("bots_add")["properties"].contains("n") && schema("bots_add")["properties"].contains("count"));
+    CHECK(schema("bots_add")["properties"].contains("verbose") && !required("bots_add", "n"));
+    CHECK(mcp::check_args("bots_add", json{{"count", 2}}).empty() && !mcp::check_args("bots_add", json{{"count", 0}}).empty() &&
+          !mcp::check_args("bots_add", json{{"count", 128}}).empty() && !mcp::check_args("bots_add", json{{"count", "2"}}).empty());
+    // Through the real tools, without a game: past the argument checks, to the realm.
+    CHECK(code(mcp::call_tool("bots_add", json{{"count", 2}})) != "invalid_params");
+    CHECK(code(mcp::call_tool("bots_add", json{{"n", 2}, {"count", 2}})) != "invalid_params");
+    CHECK(code(mcp::call_tool("bots_add", json::object())) == "invalid_params");
+    CHECK(code(mcp::call_tool("bots_add", json{{"n", 1}, {"count", 2}})) == "invalid_params");
+    for (const char *tool : {"lua_job_status", "lua_job_cancel"}) {
+        // job_id is the id: not ignored (lua_job_status without an id lists every job) and checked like one.
+        json r = mcp::call_tool(tool, json{{"job_id", "not-a-job"}});
+        CHECK(code(r) == "invalid_params" && message(r).find("job id") != std::string::npos);
+        json ok_id = mcp::call_tool(tool, json{{"job_id", "server-g999999-1"}, {"instance", agent::config().instance_id}});
+        CHECK(code(ok_id) == "realm_reset" || code(ok_id) == "realm_unavailable");
+        json both = mcp::call_tool(tool, json{{"id", "server-g3-1"}, {"job_id", "server-g3-2"}});
+        CHECK(code(both) == "invalid_params" && message(both).find("job_id") != std::string::npos);
+        CHECK(code(mcp::call_tool(tool, json{{"id", "server-g999999-1"}, {"job_id", "server-g999999-1"}})) != "invalid_params");
+    }
+    json none = mcp::call_tool("lua_job_cancel", json::object());
+    CHECK(code(none) == "invalid_params" && message(none).find("id") != std::string::npos);
+    CHECK(mcp::call_tool("lua_job_status", json::object()).value("isError", true) == false);  // no id at all: every job
+    CHECK(schema("bots_add")["properties"]["n"].value("maximum", 0) == 127);
+    // bots_add's answer: a member running 0.3.10 answers {added, count} through this coordinator, and a client validates it
+    // against THIS schema: only what both versions send may be required.
+    const json out = mcp::find_tool("bots_add")->output_schema;
+    CHECK(out["properties"].contains("ids") && out["properties"].contains("added") && out.value("required", json::array()) == json::array({"count"}));
+}
+
+// Issue #54: map_load {bots: N}.
+static void test_map_load_bots() {
+    if (mcp::tools().empty()) tools::register_all();
+    auto refused = [](int bots, int maxp_arg, int maxp_now, int humans, bool dedicated) {
+        json r = map_then::bots_refusal(bots, maxp_arg, maxp_now, humans, dedicated);
+        return r.is_null() ? std::string() : r.value("error", json::object()).value("code", "") + ": " + r["error"].value("message", "");
+    };
+    CHECK(refused(0, 0, 1, 0, false).empty() && refused(0, 1, 1, 1, false).empty());  // none asked: nothing to check
+    CHECK(refused(1, 0, 1, 1, false).find("no_slots") == 0 && refused(1, 0, 1, 1, false).find("maxplayers: 2") != std::string::npos);  // singleplayer
+    CHECK(refused(1, 1, 8, 1, false).find("no_slots") == 0);                          // singleplayer asked for
+    CHECK(refused(3, 4, 1, 0, false).empty());                                        // listen server: the host and 3 bots
+    CHECK(refused(4, 4, 0, 0, false).find("maxplayers: 5") != std::string::npos);     // one too many: the host takes a slot
+    CHECK(refused(1, 0, 0, 0, false).empty() && refused(127, 0, 0, 0, false).empty());  // nothing known (main menu): after the load
+    CHECK(refused(3, 0, 4, 3, false).empty() && !refused(4, 0, 4, 3, false).empty());  // `map` drops the guests: only the host counts
+    CHECK(refused(1, 0, 4, 3, true).empty() && !refused(2, 0, 4, 3, true).empty());    // srcds: they stay through a changelevel
+    CHECK(refused(2, 0, 2, 0, true).empty());                                         // srcds, empty
+    CHECK(refused(3, 0, 2, 0, true).find("no_slots") == 0 && refused(3, 0, 2, 0, true).find("+maxplayers") != std::string::npos);
+    CHECK(refused(127, 128, 0, 0, false).empty());
+    for (const std::string &m : {refused(9, 0, 8, 1, false), refused(9, 0, 8, 1, true)})
+        CHECK(m.find("nothing was loaded") != std::string::npos);
+
+    // The `bots` entry of the answer, from the runtime's bots_add.
+    json e;
+    CHECK(map_then::bots_entry(json{{"ok", true}, {"result", {{"count", 2}, {"ids", {2, 3}}}}}, 2, e) && e == (json{{"count", 2}, {"ids", {2, 3}}}));
+    CHECK(!map_then::bots_entry(json{{"ok", true}, {"result", {{"count", 1}, {"ids", {2}}, {"requested", 2}}}}, 2, e) && e["count"] == 1 &&
+          e["requested"] == 2 && e.contains("error"));
+    CHECK(!map_then::bots_entry(json{{"ok", false}, {"error", {{"code", "no_slots"}, {"message", "not enough slots"}}}}, 2, e) && e["count"] == 0 &&
+          e["ids"] == json::array() && e["requested"] == 2 && e["error"]["code"] == "no_slots");
+
+    const mcp::Tool *ml = mcp::find_tool("map_load");
+    CHECK(ml && ml->input_schema["properties"].contains("bots") && ml->input_schema["properties"]["bots"].value("type", "") == "integer");
+    CHECK(mcp::check_args("map_load", json{{"map", "gm_construct"}, {"bots", 0}}).empty());
+    CHECK(!mcp::check_args("map_load", json{{"map", "gm_construct"}, {"bots", -1}}).empty());
+    CHECK(!mcp::check_args("map_load", json{{"map", "gm_construct"}, {"bots", 128}}).empty());
+    CHECK(!mcp::check_args("map_load", json{{"map", "gm_construct"}, {"bots", 1.5}}).empty());
+    CHECK(ml && ml->description.find("bots") != std::string::npos);
+    CHECK(ml && ml->output_schema["properties"].contains("bots"));
 }
 
 // Fewer turns: map_load {then: {tool, args}} and screenshot {wait_frames} (written without running them). The `then` checks run before
@@ -4970,6 +5059,8 @@ int main(int argc, char **argv) {
     test_job_cross_realm();
     test_job_game_clock();
     test_job_answers();
+    test_declared_aliases();
+    test_map_load_bots();
     test_console_refusals();
     test_lua_mount_paths();
     test_fs_vtable_layout();
@@ -5336,6 +5427,8 @@ int main(int argc, char **argv) {
     }
 
     test_new_errors_in_results();  // last: it registers a probe tool, which the tests that walk mcp::tools() must not see
+    test_known_errors_are_not_repeated();  // Issue #53 (same probe tool)
+    test_repeated_mount_warning();         // Issue #53
     fs::remove_all(root.parent_path(), ec);
     {
         int p = 0, f = 0;
@@ -5352,5 +5445,3 @@ int main(int argc, char **argv) {
     std::printf("core: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }
-    test_known_errors_are_not_repeated();  // Issue #53 (same probe tool)
-    test_repeated_mount_warning();         // Issue #53

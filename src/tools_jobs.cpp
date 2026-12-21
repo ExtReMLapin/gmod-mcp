@@ -267,9 +267,21 @@ void job_list_merge(json &answer, const json &listing, const std::string &realm)
             }
 }
 
+// Issue #57: lua_job answers `job_id`, so the tools that take it accept that name too. Declared in their schemas, not only an
+// alias of argcheck: a client that refuses undeclared names never sends them. "" when neither is given.
+static std::string job_id_arg(const json &args, json &error) {
+    std::string id = args.value("id", ""), job_id = args.value("job_id", "");
+    if (!id.empty() && !job_id.empty() && id != job_id)
+        error = agent::err("invalid_params", "id and job_id are the same argument and disagree: pass one");
+    return !id.empty() ? id : job_id;
+}
+
 // lua_job_status: one job's state (its result once finished; readable again for 10 min), or every job of the realms.
 static json lua_job_status_tool(const json &args) {
-    if (!args.contains("id")) {
+    json bad;
+    std::string id = job_id_arg(args, bad);
+    if (!bad.is_null()) return bad;
+    if (!args.contains("id") && !args.contains("job_id")) {
         json all{{"jobs", json::array()}};
         for (int r : {realms::MENU, realms::CLIENT, realms::SERVER}) {
             if (!agent::realm_present(r)) continue;
@@ -279,7 +291,6 @@ static json lua_job_status_tool(const json &args) {
         }
         return ok(all);
     }
-    std::string id = args["id"];
     JobId jid = parse_job_id(id);
     int realm = jid.realm;
     if (realm < 0) return agent::err("invalid_params", "id: expected a job id like 'server-g3-1'");
@@ -334,8 +345,16 @@ static json lua_job_status_tool(const json &args) {
     }
 }
 
+const char *job_cancel_note(bool cancelled) {
+    return cancelled ? "the job stops at its next frame; its final state stays readable with lua_job_status"
+                     : "nothing to cancel: no running job has this id (the result of a finished one stays readable with lua_job_status)";
+}
+
 static json lua_job_cancel_tool(const json &args) {
-    std::string id = args["id"];
+    json bad;
+    std::string id = job_id_arg(args, bad);
+    if (!bad.is_null()) return bad;
+    if (id.empty()) return agent::err("invalid_params", "id: pass the job id lua_job answered (job_id is accepted too)");
     JobId jid = parse_job_id(id);
     int realm = jid.realm;
     if (realm < 0) return agent::err("invalid_params", "id: expected a job id like 'server-g3-1'");
@@ -344,7 +363,7 @@ static json lua_job_cancel_tool(const json &args) {
     json r = agent::rt(realm, "job_cancel", json{{"id", id}}, 5.0);
     if (!r.value("ok", false)) return r;
     return ok(json{{"job_id", id}, {"cancelled", r["result"].value("cancelled", false)},
-                   {"note", "the job stops at its next frame; its final state stays readable with lua_job_status"}});
+                   {"note", job_cancel_note(r["result"].value("cancelled", false))}});
 }
 
 void register_jobs() {
@@ -399,6 +418,7 @@ void register_jobs() {
          "readable).\nDetails: guide, Tool details, lua_job_status.",
          json{{"properties",
                {{"id", {{"type", "string"}, {"description", "Job id returned by lua_job (e.g. 'server-g3-1')."}}},
+                {"job_id", {{"type", "string"}, {"description", "Same as id."}}},
                 {"wait_s", {{"type", "number"}, {"minimum", 0}, {"maximum", 3600},
                             {"description", "Wait up to this long for the end (default 0); >= 15 runs as an MCP task. From a "
                                             "script keep it under 120 s and loop (a longer call moves to the background)."}}},
@@ -415,7 +435,8 @@ void register_jobs() {
                         "Asks a running job (lua_job, e.g. async: true) to stop at its next frame. Result: {job_id, "
                         "cancelled (false if the id is unknown), note}; its final state (cancelled) stays readable "
                         "with lua_job_status.",
-                        json{{"properties", {{"id", {{"type", "string"}, {"description", "Job id (e.g. 'server-g3-1')."}}}}}, {"required", {"id"}}},
+                        json{{"properties", {{"id", {{"type", "string"}, {"description", "Job id (e.g. 'server-g3-1')."}}},
+                                             {"job_id", {{"type", "string"}, {"description", "Same as id."}}}}}},
                         json{{"destructiveHint", true}}, lua_job_cancel_tool});
 }
 

@@ -164,7 +164,7 @@ json build(const std::string &tool) {
         s["map_list"] = obj({{"maps", STRS}, {"count", N}, {"truncated", B}, {"filter", S}}, {"maps", "count", "truncated"});
         s["map_load"] = obj({{"map", S}, {"gamemode", ANY}, {"maxplayers", ANY}, {"requested_map", S}, {"duration_s", N}, {"load_s", N},
                              {"waited_s", N}, {"waited_reason", ANY}, {"server_generation", N}, {"client_generation", N}, {"lua_mount", Obj}, {"lua_cache_emptied", B},
-                             {"new_errors", new_errors()}, {"then", Obj}},
+                             {"new_errors", new_errors()}, {"then", Obj}, {"bots", Obj}},
                             {"requested_map", "duration_s"});
         s["disconnect"] = obj({{"disconnected", B}, {"was_in_game", B}, {"duration_s", N}, {"realms", Obj}},
                               {"disconnected", "was_in_game", "duration_s", "realms"});
@@ -206,7 +206,8 @@ json build(const std::string &tool) {
                            {"bot", B}, {"alive", B}, {"health", N}, {"eye_pos", NUMS}, {"eye_ang", NUMS}, {"noclip", B}, {"god", B}});
         s["players_list"] = obj({{"players", arr(player)}, {"count", N}, {"maxplayers", N}}, {"players", "count"});
         s["player_set"] = player;
-        s["bots_add"] = obj({{"added", arr(entity())}, {"count", N}}, {"added", "count"});
+        // Only `count` is required: a member on 0.3.10 answers {added, count} through this coordinator, checked against this.
+        s["bots_add"] = obj({{"added", arr(entity())}, {"count", N}, {"ids", NUMS}, {"requested", N}}, {"count"});
         json tr = surface();
         tr["properties"]["hit"] = B;
         tr["properties"]["hit_world"] = B;

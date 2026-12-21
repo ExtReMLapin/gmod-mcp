@@ -2311,7 +2311,7 @@ def case_retex():
     sc, err = call("lua_job_status", {"id": jid, "wait_s": 10})
     check("RETEX lua_job_status waits for the end and returns the result", not err and sc.get("values") == [7], sc)
     sc, err = call("lua_job_status", {"id": jid})
-    check("RETEX a collected job is forgotten", err and "not_found" in json.dumps(sc), sc)
+    check("RETEX a collected job can be read again, marked (issue #51)", not err and sc.get("values") == [7] and sc.get("already_delivered"), sc)
     sc, err = call("lua_job_cancel", {"id": sc2.get("job_id")})
     check("RETEX lua_job_cancel stops a sleeping job", not err and sc.get("cancelled") is True, sc)
     sc, err = call("lua_job_status", {"id": sc2.get("job_id"), "wait_s": 5})

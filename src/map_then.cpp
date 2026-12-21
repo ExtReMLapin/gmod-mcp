@@ -67,4 +67,35 @@ json from_call_result(const std::string &tool, const json &call_result) {
     return json{{"tool", tool}, {"ok", true}, {"result", sc}};
 }
 
+
+json bots_refusal(int bots, int maxplayers_arg, int current_maxplayers, int humans, bool dedicated) {
+    const int maxp = maxplayers_arg > 0 ? maxplayers_arg : current_maxplayers;
+    if (bots <= 0 || maxp <= 0) return nullptr;
+    // A client loads with `map`, which drops the guests of a listen server: only its own player is certain to be there.
+    const int taken = dedicated ? humans : 1;
+    const int free_slots = std::max(0, maxp - taken);
+    if (bots <= free_slots) return nullptr;
+    const std::string need = std::to_string(bots + taken);
+    std::string msg = "bots: " + std::to_string(bots) + " asked but maxplayers " + std::to_string(maxp) + " leaves " +
+                      std::to_string(free_slots) + " free slot(s), nothing was loaded: ";
+    msg += dedicated ? "maxplayers is a launch parameter on srcds (relaunch with +maxplayers " + need + " or more), or ask for fewer bots"
+                     : "pass maxplayers: " + need + " (or more), or ask for fewer bots";
+    return agent::err("no_slots", msg, json{{"maxplayers", maxp}, {"free_slots", free_slots}, {"bots", bots}});
+}
+
+bool bots_entry(const json &added, int requested, json &out) {
+    if (!added.value("ok", false)) {
+        out = json{{"count", 0}, {"ids", json::array()}, {"requested", requested},
+                   {"error", added.value("error", json{{"code", "internal"}, {"message", "bots_add failed"}})}};
+        return false;
+    }
+    const json res = added.value("result", json::object());
+    const int count = res.value("count", 0);
+    out = json{{"count", count}, {"ids", res.value("ids", json::array())}};
+    if (count >= requested) return true;
+    out["requested"] = requested;
+    out["error"] = json{{"code", "bots_missing"}, {"message", "only " + std::to_string(count) + " of " + std::to_string(requested) + " bots were created"}};
+    return false;
+}
+
 }  // namespace map_then

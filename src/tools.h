@@ -138,6 +138,7 @@ json job_final_answer(const json &snapshot, const json &args);  // a finished jo
 json job_running_answer(const json &snapshot, const json &args, double waited_s, double wait_s);
 json job_started_answer(const std::string &id, const std::string &realm, const json &start, const json &args);  // lua_job {async: true}
 void job_list_merge(json &answer, const json &listing, const std::string &realm);  // one realm's job_list into {jobs, delivered?}
+const char *job_cancel_note(bool cancelled);  // lua_job_cancel's `note`
 // "" if the job may still exist; otherwise why not: the id was issued by an earlier Lua state of its realm (map change).
 std::string job_reset_message(const JobId &id, uint64_t current_generation);
 // Wiki helpers shared with resources and completion.
