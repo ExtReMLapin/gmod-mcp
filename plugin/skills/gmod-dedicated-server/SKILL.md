@@ -47,8 +47,7 @@ A server that never answers (error `timeout`; the ready ones are listed in `inst
 `launch_args: ["-condebug"]` and read `garrysmod/console.log` in its folder. With a module older than 0.3.11, a server
 closed while it was starting made the next one start without gmod-mcp (it then never answers): update the module.
 
-`instances_launch {kind: "srcds"}` starts Windows servers only for now (`unsupported` elsewhere); for a Linux server see
-"Linux server in WSL" below.
+`instances_launch {kind: "srcds"}` starts Windows servers only (`unsupported` elsewhere).
 
 If the module in the server folder is missing or older than the plugin, the answer says so: install it as the `gmod-mcp`
 skill says (section 3, into `<server folder>/garrysmod/...`).
@@ -60,21 +59,10 @@ behind. Tests on an older server than the game are
 not valid: ask the user, then run the command it gives (the same `app_update 4020 -beta x86-64 validate` as the
 install, in the same folder; SteamCMD updates itself when it starts). Check it at least once per testing session.
 
-**Linux server in WSL: about twice as fast.** On Windows with WSL 2, the Linux build of the server runs benchmark-mode
-tests about 2x faster than the Windows build on the same machine (measured 2026-12-11, both servers at the same time,
-gm_construct, no player: median 361x real time in WSL against 175x on Windows; the Windows server still pauses about a
-fifth of each frame, and each frame costs more). Prefer it when `wsl --status` shows a distribution and the tests are
-long:
-
-- Install inside the distribution with the Linux SteamCMD, same command and branch (`+app_update 4020 -beta x86-64
-  validate`); copy the Linux module (`gmsv_mcpagent_linux64.dll`) into `garrysmod/lua/bin/`.
-- Launch inside WSL: `./srcds_run_x64 -console -mcp -mcp_bench -mcpport <port> +sv_lan 1 +maxplayers 2 +map <map>`.
-  Keep stdin open (for example `sleep <seconds> | ./srcds_run_x64 ...`), or the console reads end-of-file and quits.
-- The module answers only on 127.0.0.1 inside WSL: from Windows the port does not answer today. An MCP client that runs
-  inside WSL (Claude Code with the Linux plugin) drives it normally: the Linux bridge finds the running server by itself
-  (checked 2026-12-11: `instances_list`, `status`, `lua_exec`, `lua_job {clock: "game"}`, `errors_since`). From Windows,
-  call it from inside WSL with a small script (token in `$XDG_CONFIG_HOME/gmod-mcp/token`, or `~/.config/gmod-mcp/token`).
-- Stop only your own server (by its port in the command line) and keep the server on the game's version, as above.
+**Do not use a Linux server in WSL to go faster.** Measured 2026-12-21 on one machine, both in benchmark mode: only an
+empty map is faster there (585x real time against 233x). With 40 NextBots (21x) or 200 physics props (11x) both are
+equal, and an addon's suite of 6,709 tests took 38-51 s on Windows, 50-61 s in WSL, about 100 s when WSL read the addon
+from the Windows disk. Files with capitals in their Lua path are not found either once copied to the Linux disk.
 
 ## 2. No server installed (`srcds_not_found`)
 
