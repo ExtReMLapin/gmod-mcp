@@ -35,7 +35,64 @@ bool has(const std::string &hay, const std::string &needle) { return hay.find(ne
 bool ends(const std::string &s, const std::string &tail) { return s.size() >= tail.size() && s.compare(s.size() - tail.size(), tail.size(), tail) == 0; }
 }  // namespace
 
+// Issue #55: when is a server that never registered terminated and started again? Its limits.
+static void test_replace_silent() {
+    auto w = [](double elapsed, double left, std::vector<double> sibs, int count = 3) {
+        Waiting x;
+        x.elapsed_s = elapsed;
+        x.left_s = left;
+        x.sibling_ready_s = std::move(sibs);
+        x.count = count;
+        return x;
+    };
+    // Siblings ready in a few seconds: not before the floor of 45 s, then yes.
+    CHECK(!replace_silent(w(0, 180, {6, 7})));
+    CHECK(!replace_silent(w(44.9, 135, {6, 7})));
+    CHECK(replace_silent(w(45, 135, {6, 7})));
+    CHECK(replace_silent(w(60, 120, {7}, 2)));
+    // Slow siblings (a heavy map): 3 x the slowest one, never the mean.
+    CHECK(!replace_silent(w(100, 500, {10, 40})));
+    CHECK(replace_silent(w(120, 480, {10, 40})));
+    // All are slow, none ready yet: nothing to compare with, nobody is replaced, however long it takes.
+    CHECK(!replace_silent(w(179, 1, {})));
+    CHECK(!replace_silent(w(600, 300, {})));
+    CHECK(!replace_silent(w(600, 300, {}, 8)));
+    // One server alone: only after 120 s AND two thirds of the timeout, with 30 s left for the new one.
+    CHECK(!replace_silent(w(60, 120, {}, 1)));
+    CHECK(!replace_silent(w(119.9, 60.1, {}, 1)));
+    CHECK(replace_silent(w(120, 60, {}, 1)));                                   // timeout 180
+    CHECK(!replace_silent(w(120, 480, {}, 1)));                                 // timeout 600: not before 400 s
+    CHECK(replace_silent(w(400, 200, {}, 1)));
+    CHECK(!replace_silent(w(90, 0, {}, 1)) && !replace_silent(w(100, 20, {}, 1)));  // a short timeout: never
+    // Answered (registered) but still loading its map: never, whatever the siblings and the time.
+    Waiting loading = w(170, 100, {5, 5});
+    loading.boot = Boot::Loading;
+    CHECK(!replace_silent(loading));
+    Waiting ready = w(170, 100, {5, 5});
+    ready.boot = Boot::Ready;
+    CHECK(!replace_silent(ready));
+    // Once: the replacement that stays silent too is left alone.
+    Waiting again = w(100, 500, {5, 5});
+    again.replaced = true;
+    CHECK(!replace_silent(again));
+    // Too little time left for a new one: at least 15 s, and 1.5 x the slowest sibling.
+    CHECK(!replace_silent(w(170, 10, {5})));
+    CHECK(!replace_silent(w(170, 14.9, {5})));
+    CHECK(replace_silent(w(165, 15, {5})));
+    CHECK(!replace_silent(w(150, 29, {20})));
+    CHECK(replace_silent(w(150, 30, {20})));
+    CHECK(!replace_silent(w(170, -5, {5})));
+    // The rules are a parameter (the bridge tests shorten them).
+    SilentRules fast;
+    fast.floor_s = fast.alone_s = 3;
+    fast.alone_share = 0;
+    fast.min_left_s = fast.alone_left_s = 1;
+    CHECK(replace_silent(w(3, 20, {0.5}, 2), fast) && replace_silent(w(3, 20, {}, 1), fast));
+    CHECK(!replace_silent(w(2.9, 20, {0.5}, 2), fast) && !replace_silent(w(3, 20, {}, 2), fast));
+}
+
 void test_srcds() {
+    test_replace_silent();
     // Steam's library list: the "path" entries, with the doubled backslashes of the file un-doubled.
     std::string vdf = "\"libraryfolders\"\n{\n\t\"0\"\n\t{\n\t\t\"path\"\t\t\"C:\\\\Program Files (x86)\\\\Steam\"\n\t\t\"label\"\t\t\"\"\n\t}\n"
                       "\t\"1\"\n\t{\n\t\t\"path\"\t\t\"E:\\\\Games\\\\Steam\"\n\t}\n}\n";

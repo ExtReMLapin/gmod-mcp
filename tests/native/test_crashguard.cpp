@@ -115,6 +115,59 @@ void test_crashguard() {
             if (crashguard::begin(d.u8string(), p, fake_stamp).skip) ++skipped;
         CHECK(skipped == 1);
     }
+    // Issue #55: a server or a test client is closed while it starts all the time (instances_close, the end of a session): that is not
+    // a crash of the module, and the next launch must not run without it.
+    // 11. A test process died while loading: nobody skips, neither a test process nor the user's own game. It is noted and cleaned up.
+    for (bool next_is_test : {true, false}) {
+        g_procs = {{100, 5000}};
+        fs::path d = fresh_dir("test_killed");
+        write(d / marker(300), "300 9000 test\n");
+        auto r = crashguard::begin(d.u8string(), 100, fake_stamp, next_is_test);
+        CHECK(!r.skip);
+        CHECK(r.notes.size() == 1);
+        CHECK(!fs::exists(d / marker(300)));
+        CHECK(fs::exists(d / marker(100)));
+        CHECK(fs::exists(d / "last_crash.txt"));
+        crashguard::end(d.u8string(), 100);
+        CHECK(!fs::exists(d / marker(100)));
+    }
+    // 12. The user's own game died while loading: a test process loads anyway and leaves the marker, so that the game itself still skips once.
+    {
+        g_procs = {{100, 5000}, {101, 5100}, {102, 5200}};
+        fs::path d = fresh_dir("own_crashed");
+        write(d / marker(300), "300 9000\n");
+        CHECK(!crashguard::begin(d.u8string(), 100, fake_stamp, true).skip);
+        crashguard::end(d.u8string(), 100);
+        CHECK(fs::exists(d / marker(300)));
+        CHECK(crashguard::begin(d.u8string(), 101, fake_stamp, false).skip);
+        CHECK(!crashguard::begin(d.u8string(), 102, fake_stamp, false).skip);
+        crashguard::end(d.u8string(), 102);
+    }
+    // 13. What begin() writes for a test process is what the next begin() reads as one (and an older module still reads pid and stamp).
+    {
+        g_procs = {{100, 5000}};
+        fs::path d = fresh_dir("test_roundtrip");
+        CHECK(!crashguard::begin(d.u8string(), 100, fake_stamp, true).skip);
+        g_procs = {{101, 5100}};  // 100 was killed
+        CHECK(!crashguard::begin(d.u8string(), 101, fake_stamp, true).skip);
+        CHECK(!fs::exists(d / marker(100)));
+        crashguard::end(d.u8string(), 101);
+        unsigned long long a = 0, b = 0;
+        write(d / "old_reader.txt", "300 9000 test\n");
+        std::ifstream f(d / "old_reader.txt");
+        CHECK((f >> a >> b) && a == 300 && b == 9000);
+    }
+    // 14. Twelve servers killed while loading, twelve launched at once: all load.
+    {
+        g_procs.clear();
+        fs::path d = fresh_dir("test_burst");
+        for (uint32_t p = 1; p <= 12; ++p) write(d / marker(900 + p), std::to_string(900 + p) + " 1 test\n");
+        for (uint32_t p = 1; p <= 12; ++p) g_procs[p] = p * 11;
+        int skipped = 0;
+        for (uint32_t p = 1; p <= 12; ++p)
+            if (crashguard::begin(d.u8string(), p, fake_stamp, true).skip) ++skipped;
+        CHECK(skipped == 0);
+    }
     // 9. Real process table: this process is alive with a stamp, an absurd pid is not.
     {
         uint64_t s = plat::process_start_stamp(plat::process_id());

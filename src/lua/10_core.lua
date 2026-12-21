@@ -692,9 +692,9 @@ function A.serialize_report(value)
 	local ok, out = pcall(A.serialize, value, opts, 0, {})
 	if not ok then
 		local msg = A.is_fail(out) and out.message or tostring(out)
-		return { __type = "report_too_large", truncated = true, message = msg }, true, 0
+		return { __type = "report_too_large", truncated = true, message = msg }, true, 0, 1
 	end
-	return out, (opts.cut or 0) > 0, opts.bytes or 0
+	return out, (opts.cut or 0) > 0, opts.bytes or 0, opts.nodes or 0
 end
 function A.send_report(channel, serialized)
 	if native.report then native.report(channel, J.encode(serialized), A.realm) end

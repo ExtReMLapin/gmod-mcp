@@ -1,5 +1,7 @@
 // Tool: lua_job (long Lua work spread over frames, with progress, intermediate reports and cancellation).
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 
 #include "agent.h"
 #include "mcp.h"
@@ -21,10 +23,11 @@ static const char *kJobProtocol =
     "ends it. job:sleep/elapsed/wait/dt count REAL seconds: when the server may run faster than real time, wait in game time "
     "(job:sleep_game(s), job:game_elapsed(), job:ticks(n)) or pass clock:\"game\". Realm server by default; `code` or `path`. timeout_s (default 300) cancels a job still running. "
     "Errors: lua_syntax_error, lua_error, realm_reset (map change), cancelled, timeout. With timeout_s >= 15 it runs "
-    "as a background task and the result is delivered ONCE (a later lua_job_status answers not_found with "
-    "details.delivered_at); async: true returns the job id at once: follow with lua_job_status (wait_s >= 15 comes "
-    "back by itself), stop with lua_job_cancel. include() only resolves paths under lua/ (use lua_exec_file for "
-    "other files).\nDetails: guide, Tool details, lua_job.";
+    "as a background task. async: true returns {job_id, state} at once: follow with lua_job_status (wait_s >= 15 "
+    "comes back by itself), stop with lua_job_cancel. From a script keep each wait under 120 s (async, then loop): a "
+    "longer call moves to the background. A finished result can be read again with lua_job_status for 10 min (then "
+    "not_found with details.delivered_at). include() only resolves paths under lua/ (use lua_exec_file for other "
+    "files).\nDetails: guide, Tool details, lua_job.";
 
 const char *job_protocol() { return kJobProtocol; }
 
@@ -53,8 +56,13 @@ static void add_game_timing(json &out, const json &s) {
     if (s.contains("ticks")) out["ticks"] = s["ticks"];
 }
 
+// Issue #51: a result read again (kept for 10 min) says so: {at, ago_s, by}, the first delivery. It is not a new run.
+static void add_delivered_mark(json &out, const json &s) {
+    if (s.contains("already_delivered")) out["already_delivered"] = s["already_delivered"];
+}
+
 // Final result of a finished job (from job_poll), shared by lua_job and lua_job_status.
-static json job_result(const json &s, const json &args) {
+json job_final_answer(const json &s, const json &args) {
     std::string state = s.value("state", "running");
     std::string id = s.value("id", "");
     if (state == "done") {
@@ -63,6 +71,7 @@ static json job_result(const json &s, const json &args) {
                  {"frames", s["frames"]}, {"resumes", s["resumes"]}, {"cpu_ms", s["cpu_ms"]}, {"elapsed_s", s["elapsed_s"]},
                  {"generation", s.value("generation", json())}};
         add_game_timing(out, s);
+        add_delivered_mark(out, s);
         if (s.contains("blocked_console_commands")) {  // issue #11: RunConsoleCommand of a command the engine blocks from Lua
             out["blocked_console_commands"] = s["blocked_console_commands"];
             out["warning"] = s.value("warning", "");
@@ -86,9 +95,12 @@ static json job_result(const json &s, const json &args) {
                      {"output", s.value("output", "")}, {"frames", s["frames"]}, {"elapsed_s", s["elapsed_s"]}};
         add_game_timing(details, s);
         add_report_window(details, s, true);
+        add_delivered_mark(details, s);
         return agent::err(e.value("code", "lua_error"), e.value("message", "job failed"), details);
     }
-    return agent::err("cancelled", "lua_job cancelled", json{{"job_id", id}});
+    json details{{"job_id", id}};
+    add_delivered_mark(details, s);
+    return agent::err("cancelled", "lua_job cancelled", details);
 }
 
 // "server-g3-12" -> server realm, generation 3 (the old "server-12" form has no generation).
@@ -150,13 +162,7 @@ static json lua_job_tool(const json &args) {
     json concurrent = start["result"].value("other_jobs", json());
     uint64_t gen = agent::generation(realm);
     agent::jobs_wake(realm);
-    if (async) {
-        json out{{"job_id", id}, {"state", "running"}, {"realm", realms::name(realm)}, {"generation", start["result"].value("generation", json())},
-                 {"next", job_wait_hint(id) + " lua_job_cancel stops it. An uncollected result is dropped after 1 h; the job dies "
-                          "with its realm (map change)."}};
-        if (!concurrent.is_null()) out["concurrent_jobs"] = concurrent;
-        return ok(out);
-    }
+    if (async) return job_started_answer(id, realms::name(realm), start["result"], args);
     double timeout = args.value("timeout_s", 300.0);
     auto t0 = Clock::now();
     int64_t last_seq = 0;
@@ -187,7 +193,7 @@ static json lua_job_tool(const json &args) {
         }
         std::string state = s.value("state", "running");
         if (state != "running") {
-            json r = job_result(s, args);
+            json r = job_final_answer(s, args);
             if (!concurrent.is_null() && r.value("ok", false)) r["result"]["concurrent_jobs"] = concurrent;
             return r;
         }
@@ -199,22 +205,92 @@ static json lua_job_tool(const json &args) {
     }
 }
 
-// lua_job_status: one job's state (its result once finished, which also forgets it), or every job of the realms.
+static bool verbose(const json &args) { return args.contains("verbose") && args["verbose"].is_boolean() && args["verbose"].get<bool>(); }
+
+// Issue #52: the short answers. These are read once per start and once per poll, so they hold only what differs from one call to
+// the next; what never changes is in the tool descriptions, and verbose: true gives every field.
+json job_started_answer(const std::string &id, const std::string &realm, const json &start, const json &args) {
+    json out{{"job_id", id}, {"state", "running"}};
+    if (verbose(args)) {
+        out["realm"] = realm;
+        out["generation"] = start.value("generation", json());
+        out["next"] = job_wait_hint(id) + " lua_job_cancel stops it. An uncollected result is dropped after 1 h; the job dies with its "
+                                          "realm (map change).";
+    }
+    // News either way: another job runs in this realm, their timings and state mix.
+    json concurrent = start.value("other_jobs", json());
+    if (!concurrent.is_null()) out["concurrent_jobs"] = concurrent;
+    return ok(out);
+}
+
+json job_running_answer(const json &f, const json &args, double w, double wait_s) {
+    std::string id = f.value("id", "");
+    bool has_reports = f.contains("reports") && f["reports"].is_array() && !f["reports"].empty();
+    if (!verbose(args)) {
+        // A wait that ends with the job running ran its whole course (a cut one is the error `cancelled`): nothing to add.
+        json out{{"job_id", id}, {"state", "running"}, {"elapsed_s", f["elapsed_s"]}};
+        if (f.contains("progress") && !f["progress"].is_null()) out["progress"] = f["progress"];
+        // Game time only when it is not the real time (a fast server, a paused game); tick jitter at normal speed is not news.
+        if (f.contains("game_elapsed_s") && f["game_elapsed_s"].is_number() && f["elapsed_s"].is_number()) {
+            double real = f["elapsed_s"].get<double>(), game = f["game_elapsed_s"].get<double>();
+            if (std::fabs(game - real) > std::max(0.5, 0.05 * real)) out["game_elapsed_s"] = f["game_elapsed_s"];
+        }
+        if (has_reports) {
+            out["reports"] = f["reports"];
+            if (f.contains("reports_from")) out["reports_from"] = f["reports_from"];
+        }
+        return ok(out);
+    }
+    json out{{"job_id", id}, {"state", "running"}, {"frames", f["frames"]}, {"elapsed_s", f["elapsed_s"]},
+             {"cpu_ms", f.value("cpu_ms", json())}, {"progress", f.value("progress", json())}, {"chunkname", f.value("chunkname", json())}};
+    add_game_timing(out, f);
+    add_report_window(out, f, false);
+    if (has_reports) out["reports"] = f["reports"];
+    // elapsed_s is the job's own age, not the time this call waited.
+    if (wait_s > 0) {
+        out["waited_s"] = w;
+        out["wait_s"] = wait_s;
+        out["stopped"] = "wait_elapsed";
+        if (wait_s < 15) out["next"] = job_wait_hint(id);
+    }
+    return ok(out);
+}
+
+void job_list_merge(json &answer, const json &listing, const std::string &realm) {
+    if (!answer.contains("jobs")) answer["jobs"] = json::array();
+    // `delivered` (Issue #51: results still readable) only when there are some.
+    for (const char *key : {"jobs", "delivered"})
+        if (listing.contains(key) && listing[key].is_array())
+            for (auto j : listing[key]) {
+                j["realm"] = realm;
+                answer[key].push_back(j);
+            }
+}
+
+// Issue #57: lua_job answers `job_id`, so the tools that take it accept that name too. Declared in their schemas, not only an
+// alias of argcheck: a client that refuses undeclared names never sends them. "" when neither is given.
+static std::string job_id_arg(const json &args, json &error) {
+    std::string id = args.value("id", ""), job_id = args.value("job_id", "");
+    if (!id.empty() && !job_id.empty() && id != job_id)
+        error = agent::err("invalid_params", "id and job_id are the same argument and disagree: pass one");
+    return !id.empty() ? id : job_id;
+}
+
+// lua_job_status: one job's state (its result once finished; readable again for 10 min), or every job of the realms.
 static json lua_job_status_tool(const json &args) {
-    if (!args.contains("id")) {
-        json all = json::array();
+    json bad;
+    std::string id = job_id_arg(args, bad);
+    if (!bad.is_null()) return bad;
+    if (!args.contains("id") && !args.contains("job_id")) {
+        json all{{"jobs", json::array()}};
         for (int r : {realms::MENU, realms::CLIENT, realms::SERVER}) {
             if (!agent::realm_present(r)) continue;
             json l = agent::rt(r, "job_list", json::object(), 5.0);
             if (!l.value("ok", false)) continue;
-            for (auto j : l["result"].value("jobs", json::array())) {
-                j["realm"] = realms::name(r);
-                all.push_back(j);
-            }
+            job_list_merge(all, l["result"], realms::name(r));
         }
-        return ok(json{{"jobs", all}});
+        return ok(all);
     }
-    std::string id = args["id"];
     JobId jid = parse_job_id(id);
     int realm = jid.realm;
     if (realm < 0) return agent::err("invalid_params", "id: expected a job id like 'server-g3-1'");
@@ -235,7 +311,7 @@ static json lua_job_status_tool(const json &args) {
             // `by`: the runtime remembers who got the result, to answer "already delivered" to a later call (Issue #35).
             json fin = agent::rt(realm, "job_poll", poll_new);
             if (!fin.value("ok", false)) return fin;
-            return job_result(fin["result"], args);
+            return job_final_answer(fin["result"], args);
         }
         if (s.contains("progress") && s["progress"].is_object()) {  // the status of the task this call may run as
             const json &pr = s["progress"];
@@ -262,27 +338,23 @@ static json lua_job_status_tool(const json &args) {
             json now = agent::rt(realm, "job_poll", poll_new);
             if (!now.value("ok", false)) return now;
             const json &f = now["result"];
-            if (f.value("state", "running") != "running") return job_result(f, args);
-            json out{{"job_id", id}, {"state", "running"}, {"frames", f["frames"]}, {"elapsed_s", f["elapsed_s"]},
-                     {"cpu_ms", f.value("cpu_ms", json())}, {"progress", f.value("progress", json())}, {"chunkname", f.value("chunkname", json())}};
-            add_game_timing(out, f);
-            add_report_window(out, f, false);
-            if (f.contains("reports") && f["reports"].is_array() && !f["reports"].empty()) out["reports"] = f["reports"];
-            // elapsed_s is the job's own age, not the time this call waited.
-            if (wait_s > 0) {
-                out["waited_s"] = w;
-                out["wait_s"] = wait_s;
-                out["stopped"] = "wait_elapsed";
-                if (wait_s < 15) out["next"] = job_wait_hint(id);
-            }
-            return ok(out);
+            if (f.value("state", "running") != "running") return job_final_answer(f, args);
+            return job_running_answer(f, args, w, wait_s);
         }
         plat::sleep_ms(100);
     }
 }
 
+const char *job_cancel_note(bool cancelled) {
+    return cancelled ? "the job stops at its next frame; its final state stays readable with lua_job_status"
+                     : "nothing to cancel: no running job has this id (the result of a finished one stays readable with lua_job_status)";
+}
+
 static json lua_job_cancel_tool(const json &args) {
-    std::string id = args["id"];
+    json bad;
+    std::string id = job_id_arg(args, bad);
+    if (!bad.is_null()) return bad;
+    if (id.empty()) return agent::err("invalid_params", "id: pass the job id lua_job answered (job_id is accepted too)");
     JobId jid = parse_job_id(id);
     int realm = jid.realm;
     if (realm < 0) return agent::err("invalid_params", "id: expected a job id like 'server-g3-1'");
@@ -291,7 +363,7 @@ static json lua_job_cancel_tool(const json &args) {
     json r = agent::rt(realm, "job_cancel", json{{"id", id}}, 5.0);
     if (!r.value("ok", false)) return r;
     return ok(json{{"job_id", id}, {"cancelled", r["result"].value("cancelled", false)},
-                   {"note", "the job stops at its next frame; its final state stays readable with lua_job_status"}});
+                   {"note", job_cancel_note(r["result"].value("cancelled", false))}});
 }
 
 void register_jobs() {
@@ -304,6 +376,7 @@ void register_jobs() {
                           {"description", "Instead of code: a file, absolute or relative (like lua_exec_file's path)."}}},
                 {"fields", {{"type", "array"}, {"items", {{"type", "string"}}}, {"maxItems", 50},
                             {"description", "Keep only these keys of each returned table."}}},
+                {"verbose", {{"type", "boolean"}, {"description", "async: also realm, generation, next."}}},
                 {"args", {{"type", "object"}, {"description", "Arbitrary data exposed to the script as job.args."}}},
                 {"timeout_s", {{"type", "number"}, {"minimum", 1}, {"maximum", 3600},
                                {"description", "Cancel the job after N seconds (default 300); >= 15 runs as an MCP "
@@ -334,31 +407,36 @@ void register_jobs() {
     mcp::set_task_support("lua_job", "optional");
     mcp::register_tool(
         {"lua_job_status", "State of a Lua job",
-         "State of a job started by lua_job (frames, elapsed_s, progress) plus only the reports added since your "
-         "previous call: reports, reports_from (index of the first), reports_total, reports_already_delivered; "
-         "`since: N` asks from index N (0 = all). Finished: its result like lua_job's, and the job is forgotten. "
+         "State of a job started by lua_job. Running: job_id, state, progress, elapsed_s, game_elapsed_s (when it "
+         "differs) and only the reports added since your previous call (reports, reports_from: index of the first; "
+         "`since: N` asks from index N, 0 = all). verbose: true adds frames, cpu_ms, reports_total, "
+         "reports_already_delivered, waited_s, stopped \"wait_elapsed\"... Finished: its result like lua_job's. "
          "wait_s waits up to that long for the end; wait_s >= 15 runs in the background (when the client supports "
-         "tasks) and comes back by itself: do not poll. A wait that ends with the job running says stopped "
-         "\"wait_elapsed\". A result is delivered once: afterwards the id answers not_found with "
-         "details.delivered_at; an id of an old Lua state answers realm_reset. Without id: every job running or not "
-         "yet collected.\nDetails: guide, Tool details, lua_job_status.",
+         "tasks) and comes back by itself: do not poll. A finished result can be read again for 10 min (marked "
+         "already_delivered), then the id answers not_found with details.delivered_at; an id of an old Lua state "
+         "answers realm_reset. Without id: every job running or not yet collected, plus `delivered` (still "
+         "readable).\nDetails: guide, Tool details, lua_job_status.",
          json{{"properties",
                {{"id", {{"type", "string"}, {"description", "Job id returned by lua_job (e.g. 'server-g3-1')."}}},
+                {"job_id", {{"type", "string"}, {"description", "Same as id."}}},
                 {"wait_s", {{"type", "number"}, {"minimum", 0}, {"maximum", 3600},
-                            {"description", "Wait up to this long for the end (default 0); >= 15 runs as an MCP task."}}},
+                            {"description", "Wait up to this long for the end (default 0); >= 15 runs as an MCP task. From a "
+                                            "script keep it under 120 s and loop (a longer call moves to the background)."}}},
                 {"since", {{"type", "integer"}, {"minimum", 0},
                            {"description", "Return reports from this index (0 = all kept). Default: new ones."}}},
+                {"verbose", {{"type", "boolean"}, {"description", "Running job: every field."}}},
                 {"fields", {{"type", "array"}, {"items", {{"type", "string"}}}, {"maxItems", 50},
                             {"description", "Keep only these keys of each returned table."}}}}}},
-         // Not read-only: a finished job's result is handed over once and the job is forgotten. Not destructive: that only drops
+         // Not read-only: a finished job's first read hands its result over (it then expires). Not destructive: that only drops
          // the module's own bookkeeping of a result the caller just received (the default would say destructive).
          json{{"readOnlyHint", false}, {"destructiveHint", false}, {"idempotentHint", false}}, lua_job_status_tool});
     mcp::set_task_support("lua_job_status", "optional");  // Issue #35: a long wait_s is a task like lua_job's timeout_s
     mcp::register_tool({"lua_job_cancel", "Cancel a Lua job",
                         "Asks a running job (lua_job, e.g. async: true) to stop at its next frame. Result: {job_id, "
                         "cancelled (false if the id is unknown), note}; its final state (cancelled) stays readable "
-                        "once with lua_job_status.",
-                        json{{"properties", {{"id", {{"type", "string"}, {"description", "Job id (e.g. 'server-g3-1')."}}}}}, {"required", {"id"}}},
+                        "with lua_job_status.",
+                        json{{"properties", {{"id", {{"type", "string"}, {"description", "Job id (e.g. 'server-g3-1')."}}},
+                                             {"job_id", {{"type", "string"}, {"description", "Same as id."}}}}}},
                         json{{"destructiveHint", true}}, lua_job_cancel_tool});
 }
 

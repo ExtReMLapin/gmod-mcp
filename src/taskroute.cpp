@@ -1,5 +1,7 @@
 #include "taskroute.h"
 
+#include "reqctx.h"
+
 #include <cctype>
 #include <mutex>
 #include <utility>
@@ -136,6 +138,9 @@ json local(const json &req) {
         if (!req.contains("tool") || !req["tool"].is_string()) return bad_request("bad task request: no tool");
         json args = req.contains("args") && req["args"].is_object() ? req["args"] : json::object();
         json tp = req.contains("task") && req["task"].is_object() ? req["task"] : json::object();
+        reqctx::Ctx caller;  // Issue #53: the coordinator says who asked
+        caller.client = str_of(req, "client", "");
+        reqctx::Scope scope(&caller);
         return tasks::create_tool_task(req["tool"].get<std::string>(), args, tp, era);
     }
     return run_op(op, req.contains("params") && req["params"].is_object() ? req["params"] : json::object(), era);
@@ -147,7 +152,9 @@ json create(const std::string &tool, const json &args, const json &task_params, 
     if (!target.empty() && target != self && remote) {
         json a = args;
         a.erase("instance");
-        json r = remote(target, json{{"op", "create"}, {"era", era_name(era)}, {"tool", tool}, {"args", a}, {"task", task_params}});
+        json req{{"op", "create"}, {"era", era_name(era)}, {"tool", tool}, {"args", a}, {"task", task_params}};
+        if (reqctx::current() && !reqctx::current()->client.empty()) req["client"] = reqctx::current()->client;  // Issue #53
+        json r = remote(target, req);
         if (r.is_object() && !r.empty() && !r.contains("__unavailable") && !r.contains("__rpc_error")) {
             namespace_ids(r, target);
             mark_relayed(r);

@@ -1,8 +1,11 @@
 // Tools: console_exec, console_read, errors_since, errors_clear, convar_get, convar_set, concommand_list.
 #include <algorithm>
 #include <chrono>
+#include <deque>
+#include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <regex>
 #include <set>
 #include <vector>
@@ -447,6 +450,69 @@ static json errors_since_tool(const json &args) {
     return ok(r);
 }
 
+// Issue #53: what each caller was already told, so that the same two errors after every map load are not read 200 times. The
+// caller is its bridge (X-Gmod-Mcp-Client, one per agent session): another session gets everything in full. A caller with no name
+// (plain HTTP, or relayed by a coordinator that does not pass the header on) cannot be told apart from others: everything in
+// full, as before. Agents behind one bridge share the memory, so nothing is ever hidden: what is not repeated is still counted,
+// with its files and the call that lists it. Bounded: the callers quiet the longest and the oldest groups are forgotten (and then given in full again).
+namespace {
+struct Told {
+    std::deque<size_t> order;  // the error groups given in full (hash of message and source), oldest first
+    std::set<size_t> groups;
+    std::string mount;  // the last lua_mount warning given, with the files it was about
+    uint64_t used = 0;
+};
+std::mutex g_told_mu;
+std::map<std::string, Told> g_told;  // by caller
+uint64_t g_told_clock = 0;
+constexpr size_t kMaxCallers = 32, kMaxToldGroups = 512;
+
+// With g_told_mu held: the calling request's memory.
+Told &told_locked() {
+    const reqctx::Ctx *c = reqctx::current();
+    const std::string who = c ? c->client : std::string();
+    if (who.empty()) {
+        static Told nobody;
+        nobody = Told{};
+        return nobody;
+    }
+    auto it = g_told.find(who);
+    if (it == g_told.end()) {
+        if (g_told.size() >= kMaxCallers) {
+            auto oldest = g_told.begin();
+            for (auto o = g_told.begin(); o != g_told.end(); ++o)
+                if (o->second.used < oldest->second.used) oldest = o;
+            g_told.erase(oldest);
+        }
+        it = g_told.emplace(who, Told{}).first;
+    }
+    it->second.used = ++g_told_clock;
+    return it->second;
+}
+}  // namespace
+
+void forget_reported_errors() {
+    std::lock_guard<std::mutex> lk(g_told_mu);
+    g_told.clear();
+}
+
+void add_mount_notice(json &result, const json &state, const std::string &warning) {
+    std::lock_guard<std::mutex> lk(g_told_mu);
+    Told &told = told_locked();
+    if (warning.empty()) {
+        told.mount.clear();
+        return;
+    }
+    const std::string key = warning + "\n" + state.value("stale_files", json()).dump(-1, ' ', false, json::error_handler_t::replace);
+    std::string text = warning;
+    if (key == told.mount)
+        text = "same lua_mount warning as an earlier map_load, still true: status {fields: [\"lua_mount\"]} shows it";
+    else
+        result["lua_mount"] = state;
+    told.mount = key;
+    result["warning"] = result.contains("warning") ? result["warning"].get<std::string>() + "; " + text : text;
+}
+
 // Fewer turns: the Lua errors recorded since `from` (a console::errors_cursor() taken before a call), summed up for the result of the
 // tools that run code (see mcp::set_reports_new_errors). null when there were none, so the normal case costs nothing.
 json new_errors_since(uint64_t from) {
@@ -456,9 +522,29 @@ json new_errors_since(uint64_t from) {
     if (!errs.is_array() || errs.empty()) return nullptr;
     std::vector<json> groups = group_errors(errs);
     const size_t kMaxGroups = 3, kMaxMessage = 200;
-    json out = json::array();
-    for (size_t i = 0; i < groups.size() && i < kMaxGroups; ++i) {
-        const json &g = groups[i];
+    json out = json::array(), sources = json::array();
+    size_t more = 0, known = 0, known_errors = 0;
+    std::lock_guard<std::mutex> lk(g_told_mu);
+    Told &told = told_locked();
+    for (const json &g : groups) {
+        const size_t key = std::hash<std::string>{}(g.value("message", "") + "\n" + g.value("source", ""));
+        if (told.groups.count(key)) {  // Issue #53: given in full before: counted
+            ++known;
+            known_errors += g.value("count", 0);
+            const json src = g.value("source", json());
+            if (src.is_string() && sources.size() < 3 && std::find(sources.begin(), sources.end(), src) == sources.end()) sources.push_back(src);
+            continue;
+        }
+        if (out.size() >= kMaxGroups) {  // not shown, so not told: it comes in full in a later answer
+            ++more;
+            continue;
+        }
+        told.groups.insert(key);
+        told.order.push_back(key);
+        if (told.order.size() > kMaxToldGroups) {
+            told.groups.erase(told.order.front());
+            told.order.pop_front();
+        }
         std::string msg = g.value("message", "");
         if (msg.size() > kMaxMessage) {
             size_t n = kMaxMessage;
@@ -473,8 +559,13 @@ json new_errors_since(uint64_t from) {
         if (g.value("suppressed", 0) > 0) e["suppressed"] = g["suppressed"];  // refusals not kept (a flood): the count is partial
         out.push_back(std::move(e));
     }
-    return json{{"count", errs.size()}, {"groups", out}, {"more_groups", groups.size() > kMaxGroups ? groups.size() - kMaxGroups : 0},
-                {"cursor", from}};
+    json res{{"count", errs.size()}, {"groups", out}, {"more_groups", more}, {"cursor", from}};
+    if (known) {
+        json a{{"groups", known}, {"errors", known_errors}, {"read", "errors_since {cursor: " + std::to_string(from) + "} lists them"}};
+        if (!sources.empty()) a["sources"] = sources;
+        res["already_reported"] = std::move(a);
+    }
+    return res;
 }
 
 static json convar_set_tool(const json &args) {
@@ -655,6 +746,7 @@ void register_console() {
                         json{{"destructiveHint", true}, {"idempotentHint", true}},
                         [](const json &) {
                             console::errors_clear();
+                            forget_reported_errors();  // Issue #53
                             return ok(json{{"cleared", true}, {"next_cursor", console::errors_cursor()}});
                         }});
     mcp::register_tool({"convar_get", "Read a convar",

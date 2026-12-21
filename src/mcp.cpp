@@ -1,4 +1,6 @@
 #include "mcp.h"
+
+#include "activity.h"
 #include "console.h"
 #include "next_call.h"
 #include "output_schemas.h"
@@ -377,6 +379,7 @@ static json call_tool_raw(const std::string &name, const json &args_in) {
     // Fewer turns: the error log is the module's own (it survives the re-creation of the realms by a map load), so a cursor taken
     // here still names the first error of the call when the call ends.
     uint64_t errors_before = t->reports_new_errors ? console::errors_cursor() : 0;
+    activity::Call in_use(activity::tool_counts(name, t->local_only));  // issue #49 (a relayed call returned above: it is the target's)
     try {
         r = t->handler(args);
     } catch (const std::exception &e) {
@@ -949,6 +952,7 @@ static std::string execute_inner(Prepared &p, int &http_status, const Emit &emit
     c.emit = emit ? &emit : nullptr;
     reqctx::Ctx rc;
     if (cancel) rc.cancel = cancel;
+    rc.client = c.client_key;  // Issue #53
     // Progress notifications (on the response stream) when the client sent a progressToken.
     json meta = p.params.value("_meta", json::object());
     if (emit && meta.is_object() && meta.contains("progressToken")) {

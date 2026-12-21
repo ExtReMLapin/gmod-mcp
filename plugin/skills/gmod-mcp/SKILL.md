@@ -176,20 +176,28 @@ The plugin ships the module of its own version. Ask the user first; say that it 
 that on the first start with `-mcp` the module also appends a small loader block to `garrysmod/lua/menu/menu.lua` (the
 original is saved as `menu.lua.mcpagent.bak`; the game console command `mcpagent_uninstall` removes it).
 
-1. Quit the game first if it is running (an update cannot replace a loaded DLL): ask the user to quit it, or use the
-   `game_quit` tool.
-2. Find the module shipped with the plugin. The plugin's `bin/` folder is on the PATH of the Bash tool:
+1. Quit every game and server that runs gmod-mcp first (an update cannot replace a loaded DLL): ask the user to quit
+   them, or use the `game_quit` tool.
+2. **Windows: one command does the install and every update.** It copies the module and its loader
+   (`garrysmod/lua/bin/gmsv_mcpagent_win64.dll`, `garrysmod/lua/autorun/server/mcpagent_boot.lua`, both or neither),
+   keeps the old pair in `garrysmod/data/mcpagent/module_backup/`, reads the copy back and prints a JSON report. The
+   plugin's `bin/` folder is on the PATH of the Bash tool:
 
    ```bash
-   # Windows: name the .exe (the bin/ folder also holds the Linux binary, which Git Bash would pick first and fail on)
-   src=$(gmod-mcp-bridge.exe --module-dir | tr -d '\r')   # Linux: src=$(gmod-mcp-bridge --module-dir)
-   ls "$src/garrysmod/lua/bin" "$src/garrysmod/lua/autorun/server"
+   gmod-mcp-bridge.exe --update-modules --dry-run     # what it would do, nothing is written
+   gmod-mcp-bridge.exe --update-modules               # update every known place: the game, the dedicated servers
+   gmod-mcp-bridge.exe --update-modules --install --place "<game or server folder>"   # first install there
    ```
 
-3. Copy these two files into the game folder at the same relative paths, creating `lua/bin` if needed, and nothing
-   else:
-   - `garrysmod/lua/bin/gmsv_mcpagent_win64.dll` (Linux: `gmsv_mcpagent_linux64.dll`)
-   - `garrysmod/lua/autorun/server/mcpagent_boot.lua`
+   It knows the game Steam installed and the servers started by `instances_launch`; `--place <folder>` (the one holding
+   `garrysmod/`) adds another and remembers it. Exit code 0: nothing left to do; 1: read the report (`state` per place:
+   `in_use` = close that game, `pid` says which; `unreachable`; `missing` = not installed there, add `--install` after
+   asking; `newer` = kept unless `--allow-downgrade`); 2: nothing could be tried. **Updating gmod-mcp always ends with
+   this command**, so no place stays on the old module.
+3. **Linux** (the command covers Windows only), or a plugin without it: copy the two files by hand. Find them with
+   `src=$(gmod-mcp-bridge --module-dir)`; copy `garrysmod/lua/bin/gmsv_mcpagent_linux64.dll` and
+   `garrysmod/lua/autorun/server/mcpagent_boot.lua` into the game folder at the same relative paths, creating `lua/bin`
+   if needed, and nothing else.
 4. Start the game as in section 2, **with `+map gm_construct`** this first time. The game console says
    `main-menu loader installed in lua/menu/menu.lua`. The `gmod` tools come back by themselves.
 5. Optionally, suggest Steam launch options (Garry's Mod → Properties → Launch options), so the server is also up, at
@@ -236,7 +244,7 @@ If the user already has a server, use theirs: it is the folder holding `srcds_wi
 `garrysmod` folder. If that 64-bit binary is missing, the server is on the 32-bit branch: ask the user before switching
 it to `-beta x86-64`.
 
-**Install the module**: as in section 3, the same two files, into `<server folder>/garrysmod/...`.
+**Install the module**: as in section 3 (Windows: `--update-modules --install --place "<server folder>"`).
 A server has no main menu: it needs no `+map gm_construct` "first start", but it needs a map on every start.
 
 **Start it** with the **64-bit** binary (`srcds.exe` and `srcds_run` are 32-bit: the module does not load there):

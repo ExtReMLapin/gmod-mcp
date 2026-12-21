@@ -15,15 +15,16 @@ local MAX_OUTPUT = 262144
 -- Issue #35: a small bounded memory of the jobs whose result is gone, so that "unknown job" can say why. A tombstone is
 -- written when a finished job's result is handed over (job_poll without peek: `by` says to whom) or dropped uncollected
 -- (prune). It lives as long as the Lua state: a realm reload starts with none, and the plain message then applies.
+-- While a delivered result is still kept (below), it is answered instead of the tombstone.
 A.job_tombs = A.job_tombs or {}   -- id -> { wall = os.time(), t = SysTime(), by = string|nil, dropped = bool }
 A.job_tomb_order = A.job_tomb_order or {}
 local MAX_TOMBS = 256
 local TOMB_TTL = 3600
 
-local function add_tomb(id, by, dropped)
+local function add_tomb(id, by, dropped, too_large)
 	local tombs, order = A.job_tombs, A.job_tomb_order
 	if tombs[id] == nil then order[#order + 1] = id end
-	tombs[id] = { wall = os.time(), t = SysTime(), by = by, dropped = dropped or false }
+	tombs[id] = { wall = os.time(), t = SysTime(), by = by, dropped = dropped or false, too_large = too_large or false }
 	while #order > MAX_TOMBS do
 		tombs[table.remove(order, 1)] = nil
 	end
@@ -43,15 +44,59 @@ local function unknown_job(id)
 		end
 		local who = tomb.by == "lua_job_status" and "an earlier lua_job_status call"
 			or "the lua_job call that started it (when that call ran as a background task: the task notification)"
+		local why = tomb.too_large and "it was too large to keep for a second read"
+			or "it could be read again for 10 min and is no longer kept"
 		A.fail("not_found", "job " .. tostring(id) .. ": its result was already delivered at " .. at .. " (" .. math.floor(ago) ..
-			" s ago) to " .. who .. ". The job did not get lost: read that result, a result is delivered once",
+			" s ago) to " .. who .. ". The job did not get lost, but " .. why .. ": run it again if that answer was lost",
 			{ job_id = id, delivered_at = at, delivered_ago_s = ago, delivered_by = tomb.by })
 	end
 	A.fail("not_found", "unknown job " .. tostring(id) .. " (realm reloaded or result already collected)", { job_id = id })
 end
 
--- Drops finished jobs nobody collected (5 min; async jobs 1 h). Called from every entry point, not only from the
--- per-frame tick: the module stops ticking once no job runs, and the results would stay in memory forever.
+-- Issue #51: a delivered result stays readable KEEP_TTL real seconds after its FIRST delivery, because a caller can lose the
+-- answer (its call moved to the background, the script stopped) and the job may have run for minutes. Bounded in count
+-- and in total bytes (the reports of one job can reach 32 MB), the oldest delivery dropped first.
+A.job_kept = A.job_kept or {}              -- id -> finished job, with job.delivered = { t, wall, by, from, bytes }
+A.job_kept_order = A.job_kept_order or {}  -- ids, oldest delivery first
+A.job_kept_bytes = A.job_kept_bytes or 0
+local KEEP_TTL = 600
+local MAX_KEPT = 32
+local MAX_KEPT_BYTES = 67108864
+local NODE_BYTES = 32  -- rough cost of one value in a Lua table, next to the bytes of its strings
+
+local function drop_kept(i)
+	local id = table.remove(A.job_kept_order, i)
+	local job = A.job_kept[id]
+	if not job then return end
+	A.job_kept_bytes = A.job_kept_bytes - job.delivered.bytes
+	A.job_kept[id] = nil
+end
+
+local function result_bytes(job)
+	local n = job._reports_bytes + job._reports_nodes * NODE_BYTES + job._output_size + (job._values_bytes or 0)
+	if job.traceback then n = n + #job.traceback end
+	if job.error then n = n + #tostring(job.error.message) end
+	return n
+end
+
+-- The first delivery of a finished job: it leaves the running / uncollected jobs for the kept ones.
+local function deliver(job, by, from)
+	local jid, bytes = job.id, result_bytes(job)
+	local too_large = bytes > MAX_KEPT_BYTES
+	jobs[jid] = nil
+	add_tomb(jid, by, false, too_large)  -- Issue #35
+	if too_large then return end
+	job.delivered = { t = SysTime(), wall = os.time(), by = by, from = from, bytes = bytes }
+	job.co, job.args = nil, nil  -- the script, its locals and its arguments are not part of the result
+	A.job_kept[jid] = job
+	A.job_kept_order[#A.job_kept_order + 1] = jid
+	A.job_kept_bytes = A.job_kept_bytes + bytes
+	while #A.job_kept_order > MAX_KEPT or A.job_kept_bytes > MAX_KEPT_BYTES do drop_kept(1) end
+end
+
+-- Drops finished jobs nobody collected (5 min; async jobs 1 h) and delivered results past KEEP_TTL. Called from every entry
+-- point, not only from the per-frame tick: the module stops ticking once no job runs, and the results would stay in memory
+-- forever.
 local function prune(now)
 	now = now or SysTime()
 	for id, job in pairs(jobs) do
@@ -59,6 +104,10 @@ local function prune(now)
 			jobs[id] = nil
 			add_tomb(id, nil, true)
 		end
+	end
+	for i = #A.job_kept_order, 1, -1 do
+		local job = A.job_kept[A.job_kept_order[i]]
+		if not job or now - job.delivered.t > KEEP_TTL then drop_kept(i) end
 	end
 end
 
@@ -68,6 +117,7 @@ Job.__index = Job
 
 -- job:progress(done, total, message) / job:progress(message). total is optional (unknown).
 function Job:progress(done, total, message)
+	if self.delivered then return end  -- the result was handed over: a late call (from a hook or a timer) does not change it
 	if type(done) == "string" and total == nil and message == nil then message, done = done, nil end
 	local seq = (self._progress and self._progress.seq or 0) + 1
 	self._progress = { done = tonumber(done), total = tonumber(total), message = message ~= nil and tostring(message) or nil, seq = seq }
@@ -76,11 +126,13 @@ end
 -- job:report(value [, channel]): intermediate result, returned with the final result and readable live with
 -- reports_read (default channel "job:<id>").
 function Job:report(value, channel)
-	local item, cut, bytes = A.serialize_report(value)
+	local item, cut, bytes, nodes = A.serialize_report(value)
+	if self.delivered then return A.send_report(channel or ("job:" .. self.id), item) end  -- the kept result stays as delivered
 	if cut then self._reports_truncated = self._reports_truncated + 1 end
 	if #self._reports < MAX_REPORTS and self._reports_bytes + bytes <= MAX_REPORT_BYTES then
 		self._reports[#self._reports + 1] = item
 		self._reports_bytes = self._reports_bytes + bytes
+		self._reports_nodes = self._reports_nodes + (nodes or 0)
 	else
 		self._reports_dropped = self._reports_dropped + 1
 	end
@@ -171,7 +223,7 @@ function H.job_start(args)
 		started = SysTime(), clock = clock, started_game = A.realm ~= "menu" and CurTime() or nil, started_ticks = A.game_ticks(),
 			_frames = 0, _resumes = 0, _cpu = 0, _blocked = {}, _blocked_seen = {}, _inc_failed = {}, _inc_seen = {},
 		wake_t = 0, wake_frame = 0, state = "running",
-		_reports = {}, _reports_dropped = 0, _reports_truncated = 0, _reports_bytes = 0, _output = {}, _output_size = 0,
+		_reports = {}, _reports_dropped = 0, _reports_truncated = 0, _reports_bytes = 0, _reports_nodes = 0, _output = {}, _output_size = 0,
 	}, Job)
 	-- `job` and `args` (= job.args) are visible as globals inside the chunk. Other global reads go to _G; global writes
 	-- go to _G too, unless fresh_env: they then stay in this job's own table (no leak into the next job).
@@ -330,7 +382,9 @@ local function resume(job)
 		job.state = "done"
 		local r = { n = res.n - 1 }
 		for i = 2, res.n do r[i - 1] = res[i] end
-		local o = A.serialize_values(r, { depth = job.depth, limit = job.items, maxstr = job.maxstr }, {})
+		local sopts = { depth = job.depth, limit = job.items, maxstr = job.maxstr }
+		local o = A.serialize_values(r, sopts, {})
+		job._values_bytes = (sopts.bytes or 0) + (sopts.nodes or 0) * NODE_BYTES
 		job.values, job.n, job.truncated, job.truncated_note = o.values, o.n, o.truncated, o.truncated_note
 		job.finished = SysTime()
 		stamp_finish(job)
@@ -370,20 +424,22 @@ end
 -- return every report and move no cursor.
 local function take_reports(job, args, out)
 	local total = #job._reports
-	local from = job._delivered or 0
+	-- Issue #51: a result read again gives the report window of its first delivery, whose answer may be the lost one.
+	local from = job.delivered and job.delivered.from or job._delivered or 0
 	if args.since ~= nil then from = math.floor(tonumber(args.since) or 0) end
 	from = math.max(0, math.min(from, total))
 	local items = J.array({})
 	for i = from + 1, total do items[#items + 1] = job._reports[i] end
-	job._delivered = total
+	if not job.delivered then job._delivered = total end
 	out.reports, out.reports_from, out.reports_total = items, from, total
 	if from > 0 then out.reports_already_delivered = from end
 end
 
--- State and progress. The finished job is forgotten once its final state has been read.
+-- State and progress. Reading a finished job's final state delivers its result; it stays readable for a while (Issue #51),
+-- marked already_delivered = { at, ago_s, by }.
 function H.job_poll(args)
 	prune()
-	local job = jobs[args.id]
+	local job = jobs[args.id] or A.job_kept[args.id]
 	if not job then unknown_job(args.id) end
 	if args.peek and job.state ~= "running" then
 		return add_timing({ id = job.id, state = job.state, frames = job._frames, elapsed_s = (job.finished or SysTime()) - job.started, progress = job._progress }, job)
@@ -404,8 +460,12 @@ function H.job_poll(args)
 			A.apply_capture_fields(out, job._blocked, job._inc_failed)
 		end
 		if job.state == "failed" then out.error, out.traceback = job.error, job.traceback end
-		jobs[args.id] = nil
-		add_tomb(args.id, type(args.by) == "string" and args.by or nil, false)  -- Issue #35
+		local kept = job.delivered
+		if kept then
+			out.already_delivered = { at = iso_utc(kept.wall), ago_s = math.max(0, SysTime() - kept.t), by = kept.by }
+		else
+			deliver(job, type(args.by) == "string" and args.by or nil, out.reports_from or 0)
+		end
 	end
 	return out
 end
@@ -417,7 +477,14 @@ function H.job_list(args)
 		out[#out + 1] = add_timing({ id = id, state = job.state, async = job.async, chunkname = job.chunkname, frames = job._frames,
 			elapsed_s = (job.finished or SysTime()) - job.started, progress = job._progress }, job)
 	end
-	return { jobs = out, generation = A.generation }
+	-- Delivered results are listed apart: they must not look like results nobody collected.
+	local delivered = J.array({})
+	for _, id in ipairs(A.job_kept_order) do
+		local job = A.job_kept[id]
+		delivered[#delivered + 1] = { id = id, state = job.state, chunkname = job.chunkname,
+			delivered_ago_s = math.max(0, SysTime() - job.delivered.t), delivered_by = job.delivered.by }
+	end
+	return { jobs = out, delivered = #delivered > 0 and delivered or nil, generation = A.generation }
 end
 
 function H.job_cancel(args)

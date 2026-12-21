@@ -39,38 +39,31 @@ of bots), `lua_mount` (your addon worktree: works on srcds too; the launch reloa
 The answer gives the instance id (`srcds-<pid>`): pass it as `instance` to every tool. Close it with
 `instances_close {pids}` when done (or `owner`).
 
-A server that never answers (error `timeout`): the server has no console log by default; relaunch with
-`launch_args: ["-condebug"]` and read `garrysmod/console.log` in its folder. A server killed while the module loaded makes
-the next one skip gmod-mcp once (crash guard, `garrysmod/data/mcpagent/last_crash.txt`): launch again.
+A server that stays silent long after its siblings are ready is terminated and started again once inside the same call
+(`replaced` in the answer: old and new pid). Several servers, or several jobs, need no polling loop: `lua_jobs_wait
+{jobs: [{instance, id}], mode: "any"|"all"}` waits for all of them in one call.
 
-`instances_launch {kind: "srcds"}` starts Windows servers only for now (`unsupported` elsewhere); for a Linux server see
-"Linux server in WSL" below.
+A server that never answers (error `timeout`; the ready ones are listed in `instances` and usable): the server has no console log by default; relaunch with
+`launch_args: ["-condebug"]` and read `garrysmod/console.log` in its folder. With a module older than 0.3.11, a server
+closed while it was starting made the next one start without gmod-mcp (it then never answers): update the module.
 
-If the module in the server folder is missing or older than the plugin, the answer says so: install it as the `gmod-mcp`
+`instances_launch {kind: "srcds"}` starts Windows servers only (`unsupported` elsewhere).
+
+If the module in the server folder is missing or older than the plugin, the answer says so: run
+`gmod-mcp-bridge.exe --update-modules` (it updates the game and the servers at once), or install it as the `gmod-mcp`
 skill says (section 3, into `<server folder>/garrysmod/...`).
 
 **Keep the server on the game's version.** Steam updates the user's game by itself; a server installed with SteamCMD
 never updates by itself. The launch result compares both (`PatchVersion` of each `garrysmod/steam.inf`) and says
-`server_outdated: true` (and `versions.verdict: "server_older"`) with the command in `update_command` when the server is
+`server_outdated: true` (and `versions.verdict: "server_older"`; `versions` is left out when both are the same) with the command in `update_command` when the server is
 behind. Tests on an older server than the game are
 not valid: ask the user, then run the command it gives (the same `app_update 4020 -beta x86-64 validate` as the
 install, in the same folder; SteamCMD updates itself when it starts). Check it at least once per testing session.
 
-**Linux server in WSL: about twice as fast.** On Windows with WSL 2, the Linux build of the server runs benchmark-mode
-tests about 2x faster than the Windows build on the same machine (measured 2026-12-11, both servers at the same time,
-gm_construct, no player: median 361x real time in WSL against 175x on Windows; the Windows server still pauses about a
-fifth of each frame, and each frame costs more). Prefer it when `wsl --status` shows a distribution and the tests are
-long:
-
-- Install inside the distribution with the Linux SteamCMD, same command and branch (`+app_update 4020 -beta x86-64
-  validate`); copy the Linux module (`gmsv_mcpagent_linux64.dll`) into `garrysmod/lua/bin/`.
-- Launch inside WSL: `./srcds_run_x64 -console -mcp -mcp_bench -mcpport <port> +sv_lan 1 +maxplayers 2 +map <map>`.
-  Keep stdin open (for example `sleep <seconds> | ./srcds_run_x64 ...`), or the console reads end-of-file and quits.
-- The module answers only on 127.0.0.1 inside WSL: from Windows the port does not answer today. An MCP client that runs
-  inside WSL (Claude Code with the Linux plugin) drives it normally: the Linux bridge finds the running server by itself
-  (checked 2026-12-11: `instances_list`, `status`, `lua_exec`, `lua_job {clock: "game"}`, `errors_since`). From Windows,
-  call it from inside WSL with a small script (token in `$XDG_CONFIG_HOME/gmod-mcp/token`, or `~/.config/gmod-mcp/token`).
-- Stop only your own server (by its port in the command line) and keep the server on the game's version, as above.
+**Do not use a Linux server in WSL to go faster.** Measured 2026-12-21 on one machine, both in benchmark mode: only an
+empty map is faster there (585x real time against 233x). With 40 NextBots (21x) or 200 physics props (11x) both are
+equal, and an addon's suite of 6,709 tests took 38-51 s on Windows, 50-61 s in WSL, about 100 s when WSL read the addon
+from the Windows disk. Files with capitals in their Lua path are not found either once copied to the Linux disk.
 
 ## 2. No server installed (`srcds_not_found`)
 
@@ -98,7 +91,11 @@ This is a separate install: never change the branch of the user's own game, and 
 - The engine turns `sv_stressbots` on with the mode; the module sets it back to 0 (bot snapshots cost CPU and change
   tests). `{keep_stressbots: true}` keeps it.
 - Without a player the server hibernates and stops running Lua: the mode sets `sv_hibernate_think 1`.
-- Turn it off (or close the server) when you stop testing: it keeps one core busy.
+- At full speed a server uses one core. After 30 s without a tool call or a `lua_job` it **rests** at normal speed (a few %
+  of a core) and goes back to full speed by itself for the next call. `status.bench_mode.resting` says so, and
+  `instances_list` gives `idle_s`. So code left running on its own (a fight started by `lua_exec`, a timer) slows to real
+  time after 30 s: run it in a `lua_job`, or `mcpagent.bench_mode(true, {idle_s = 0})` (or `-mcp_bench_idle 0` in
+  `launch_args`) to never rest. Close the servers you no longer need: a resting server still holds its memory.
 
 ## 4. Write tests that are valid at any speed
 
@@ -107,7 +104,7 @@ In benchmark mode `CurTime()`, timers and every game system run many times faste
 
 - Run jobs with `lua_job {"clock": "game"}`: `job:sleep`, `job:elapsed`, `job:wait`'s timeout and `job:dt` then count
   game seconds, so a job written for real time works unchanged. Or use `job:sleep_game(s)`, `job:game_elapsed()`,
-  `job:ticks(n)` explicitly. `lua_job_status` reports `game_elapsed_s` and `ticks` next to `elapsed_s`.
+  `job:ticks(n)` explicitly. `lua_job_status` reports `game_elapsed_s` next to `elapsed_s` when they differ (`ticks` with `verbose: true`).
 - In your own code, measure game durations with `CurTime()` differences or `engine.TickCount()`, never `SysTime()`.
   Keep real time only for what is about real time (CPU cost, a guard against a hung server).
 - Read back every convar you set (`convar_get`), and check `errors_since`: a command the engine refused (a cheat command

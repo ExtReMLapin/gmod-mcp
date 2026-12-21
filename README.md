@@ -186,6 +186,8 @@ like a game: a server alone takes port 27080; next to a client game, use `instan
 
 On Windows, `instances_launch {kind: "srcds"}` starts test servers (loopback only, own ports) from an installed Garry's Mod
 Dedicated Server and warns when that server is older than your game: a SteamCMD server does not update itself.
+With `bench: true` a server runs as fast as the CPU allows; after 30 s without a call or a `lua_job` it goes back to normal
+speed, so a forgotten server does not keep a core busy, and the next call wakes it (`-mcp_bench_idle <seconds>`, 0 = never).
 
 ## Updates
 
@@ -204,7 +206,9 @@ Dedicated Server and warns when that server is older than your game: a SteamCMD 
   of the marketplace, and without refreshing it `plugin update` answers "already at the latest version".
 - **What is in the plugin**: the bridge Claude Code talks to, the skill, and a copy of the module for the game.
 - **What does not update by itself: the module loaded by the game** (`garrysmod/lua/bin/gmsv_mcpagent_*.dll`). After a
-  plugin update, quit Garry's Mod and ask Claude **`update gmod-mcp`**: the skill copies the new module into the game.
+  plugin update, quit Garry's Mod and your servers and ask Claude **`update gmod-mcp`**: on Windows it runs
+  `gmod-mcp-bridge --update-modules`, which copies the new module into the game and every dedicated server it knows
+  (old files backed up; `--dry-run` shows what it would do, `--place <folder>` adds a folder).
   Until then, tool results carry a warning that names both versions: the bridge learns the module's version when the
   game first answers, so it shows from a moment after that, and the server instructions carry it too.
 - **Without the plugin**: quit the game (it keeps the DLL locked), download the new zip from the
@@ -245,7 +249,7 @@ Repos: [ExtReMLapin/gmod-mcp](https://github.com/ExtReMLapin/gmod-mcp) · [AmyJe
 
 | Area | Tools |
 |---|---|
-| Session | `status`, `map_list`, `map_load` (`then: {tool, args}` runs one follow-up, e.g. `lua_exec` or `tests_run`, in the same call once the map is loaded), `disconnect`, `game_quit`, `game_terminate`, `wait_for`, `wait_frames` |
+| Session | `status`, `map_list`, `map_load` (`then: {tool, args}` runs one follow-up, e.g. `lua_exec` or `tests_run`, in the same call once the map is loaded; `bots: N` adds bots first), `disconnect`, `game_quit`, `game_terminate`, `wait_for`, `wait_frames` |
 | Lua | `lua_exec`, `lua_exec_file`, `lua_reload` (run an addon file again from the disk, in its realms), `lua_check` (syntax and globals of a snippet, file or whole addon, without running it), `lua_job` (long work spread over frames, with progress; `async: true` with `lua_job_status` / `lua_job_cancel`), `lua_inspect`, `lua_function_source` (is a running function the code on disk?), `lua_mount` (this game loads Lua from your worktree first), `lua_file_write` / `_read` / `_list` / `_delete`, `tests_run` (GLuaTest format; compact answer by default, `path` may be an array of globs, `exclude` leaves files out) |
 | Hooks | `hook_list`, `hook_trace`, `perf_hook_cost` |
 | Console | `console_exec` (`a 1; b 2` runs two commands like the console; an unknown command is an error; convars it sets are read back), `console_read`, `console_wait` (block until N lines match, e.g. the end of a batch), `console_buffer`, `convar_get`, `convar_set`, `concommand_list` |
@@ -257,7 +261,7 @@ Repos: [ExtReMLapin/gmod-mcp](https://github.com/ExtReMLapin/gmod-mcp) · [AmyJe
 | Performance | `perf_snapshot` |
 | Documentation | `api_search` (what really exists in each realm), `wiki_search`, `wiki_page` (wiki.facepunch.com, cached) |
 | Events | `events_wait` (long-poll: `map_loaded`, `lua_error`, `main_thread_stalled`…), `reports_read` / `reports_channels` / `reports_clear` (fed by `mcpagent.report()` from your scripts) |
-| Instances | `instances_list`; with the plugin (Windows): `instances_launch` (1 to 8 test clients), `instances_close`, `instance_select` (the session's default instance) |
+| Instances | `instances_list`; with the plugin (Windows): `instances_launch` (1 to 8 test clients), `instances_close`, `instance_select` (the session's default instance), `lua_jobs_wait` (one call that waits for jobs on several instances) |
 
 Besides tools, the server offers:
 
@@ -288,7 +292,7 @@ return { props = props }
 
 Also available: `job:sleep(seconds)`, `job:frames(n)`, `job:wait(fn, timeout)`, `job:report(value)` for intermediate
 results, `job:dt()` (real seconds since the last resume; `FrameTime()` on the server is the tick step, not that interval), `job:call(realm, code)` (runs a chunk in the other realm of the instance and returns its values, so one job can move the player on the server and check what the client sees), and `args` (also `job.args`) for the call's arguments. `job:sleep`, `job:elapsed` and `job:wait`'s timeout count real seconds: when the server runs faster than real time (benchmark mode, `host_timescale`), wait in game time with `job:sleep_game(s)`, `job:game_elapsed()`, `job:ticks(n)` and `job:wait(fn, timeout, {game = true})`, or pass `clock: "game"` so the plain helpers count game seconds. `async: true` returns at once with a job id
-(`lua_job_status` returns only the reports added since your previous call and, with `wait_s` of 15 or more, comes back by itself; `lua_job_cancel`), and `fresh_env: true` keeps the script's globals out of the game's `_G`. The agent learns this protocol from the tool description and the
+(`lua_job_status` returns only the reports added since your previous call and, with `wait_s` of 15 or more, comes back by itself; a finished job's result can be read again for 10 minutes if the first delivery was lost; `lua_job_cancel`), and `fresh_env: true` keeps the script's globals out of the game's `_G`. The agent learns this protocol from the tool description and the
 `write-lua-job` prompt.
 
 ### Testing a branch: the mounted Lua folder
@@ -502,7 +506,7 @@ instances_launch {count: 1, fps_max: 300, fps_max_nofocus: 0,
 
 - `fps_max` and `fps_max_nofocus` (integers, `0` = no cap, otherwise 10 to 1000) replace the preset's frame cap
   (`fps_max_nofocus` follows `fps_max` when only that one is given). The result says what the clients run at (`fps_max`,
-  `fps_max_nofocus`, `fps_note`).
+  `fps_max_nofocus`, and `fps_note` with `verbose: true`).
 - `commands` are console commands run on each client once it answers, before the map loads, in order; `instances[].commands`
   says how each went. `quit`/`exit`, `connect`/`retry`/`redirect`/`connect_lobby` (gmod-mcp never connects to a server) and
   map changes (`map`, `changelevel`, `load`: use `map`) are refused.

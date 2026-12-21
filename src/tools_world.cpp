@@ -318,11 +318,20 @@ void register_world() {
     mcp::register_tool({"bots_add", "Add bots",
                         std::string("Adds n bots in the server realm (player.CreateNextBot), named <name>_<k>. They "
                                     "need free player slots: singleplayer (maxplayers 1) has none (error no_slots): "
-                                    "map_load with maxplayers: 4 first. Bots do not survive a map load.") + kNeedsMap,
+                                    "map_load with maxplayers: 4 first. Bots do not survive a map load (map_load "
+                                    "{bots: N} adds them back). Result: {count, ids}; verbose: true adds `added`, "
+                                    "their summaries.") + kNeedsMap,
                         json{{"properties", {{"n", {{"type", "integer"}, {"minimum", 1}, {"maximum", 127}, {"description", "Number of bots."}}},
-                                             {"name", {{"type", "string"}, {"description", "Name prefix (default mcpbot)."}}}}},
-                             {"required", {"n"}}},
-                        json{{"destructiveHint", false}}, [](const json &a) { return agent::rt(realms::SERVER, "bots_add", pass(a, {"n", "name"})); }});
+                                             {"count", {{"type", "integer"}, {"minimum", 1}, {"maximum", 127}, {"description", "Same as n."}}},
+                                             {"verbose", {{"type", "boolean"}, {"description", "Also each bot's summary."}}},
+                                             {"name", {{"type", "string"}, {"description", "Name prefix (default mcpbot)."}}}}}},
+                        json{{"destructiveHint", false}}, [](const json &a) -> json {
+                            // Issue #57: n or count (declared: see the job tools), checked here since neither is `required`.
+                            if (!a.contains("n") && !a.contains("count")) return agent::err("invalid_params", "n: pass the number of bots (count is accepted too)");
+                            if (a.contains("n") && a.contains("count") && a["n"] != a["count"])
+                                return agent::err("invalid_params", "n and count are the same argument and disagree: pass one");
+                            return agent::rt(realms::SERVER, "bots_add", pass(a, {"n", "count", "name", "verbose"}));
+                        }});
     json trace_props = {{"start", vec_schema("Start, " + std::string(VEC) + ".")},
                         {"end", vec_schema("End, " + std::string(VEC) + ".")},
                         {"mask", {{"type", {"string", "integer"}},

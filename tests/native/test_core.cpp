@@ -20,6 +20,7 @@
 #include <windows.h>
 #endif
 
+#include "activity.h"
 #include "agent.h"
 #include "argcheck.h"
 #include "call_shape.h"
@@ -47,6 +48,7 @@
 #include "resources.h"
 #include "prompts.h"
 #include "taskroute.h"
+#include "tasks.h"
 #include "tools.h"
 #include "platform/platform.h"
 #include "util.h"
@@ -351,6 +353,155 @@ static void test_new_errors_in_results() {
     console::errors_clear();
 }
 
+// Issue #53: an error group this game already gave a caller in full is counted, not repeated. The memory is per caller (the
+// bridge's X-Gmod-Mcp-Client): several agents behind one bridge share it, so what is not repeated stays counted, with the call
+// that lists it.
+static json probe_as(const std::string &client, const json &push) {
+    new_errors_probe(json::array());  // registers the probe
+    json body{{"jsonrpc", "2.0"}, {"id", 1}, {"method", "tools/call"},
+              {"params", {{"name", "zz_probe_new_errors"}, {"arguments", {{"push", push}}}}}};
+    mcp::Headers h;
+    if (!client.empty()) h["x-gmod-mcp-client"] = client;
+    int status = 0;
+    json r = json::parse(mcp::handle(body.dump(), h, status), nullptr, false);
+    if (!r.is_object() || !r.contains("result")) return json::object();
+    return r["result"].value("structuredContent", json::object()).value("new_errors", json::object());
+}
+
+static void test_known_errors_are_not_repeated() {
+    auto err = [](const std::string &m) { return json{{"message", m}, {"realm", "server"}}; };
+    auto clear = [] { CHECK(!mcp::call_tool("errors_clear", json::object()).value("isError", true)); };
+    clear();
+    const std::string one = "lua/k.lua:1: attempt to index a nil value (global 'somethingLongEnoughToCost')";
+    const json twice = json::array({err(one), err(one)});
+    auto groups = [](const json &ne) { return ne.value("groups", json::array()).size(); };
+    auto known = [](const json &ne, const char *k) { return ne.value("already_reported", json::object()).value(k, 0); };
+
+    json first = probe_as("bridge-A", twice);
+    CHECK(first.value("count", 0) == 2 && groups(first) == 1 && first["groups"][0]["message"] == one && !first.contains("already_reported"));
+    json again = probe_as("bridge-A", twice);
+    // The errors are not hidden: counted, with their file and the call that lists them.
+    CHECK(again.value("count", 0) == 2 && groups(again) == 0 && again.value("more_groups", -1) == 0);
+    CHECK(known(again, "groups") == 1 && known(again, "errors") == 2);
+    CHECK(again.value("already_reported", json::object()).value("sources", json()) == json::array({"lua/k.lua:1"}));
+    CHECK(again.value("already_reported", json::object()).value("read", "").find("errors_since {cursor: " + std::to_string(again.value("cursor", (uint64_t)0))) == 0);
+    CHECK(again.dump().find("attempt to index") == std::string::npos);
+    CHECK(known(probe_as("bridge-A", twice), "groups") == 1);  // and a third time
+    // That cursor gives them whole.
+    json es = mcp::call_tool("errors_since", json{{"cursor", again.value("cursor", (uint64_t)0)}});
+    json g = es.value("structuredContent", json::object()).value("groups", json::array());
+    CHECK(g.size() == 1 && g[0].value("message", "") == one);
+
+    // Another caller has not seen it: in full for that one. A caller with no name (plain HTTP, or relayed without the header)
+    // cannot be told apart from another: always in full.
+    json other = probe_as("bridge-B", twice);
+    CHECK(groups(other) == 1 && other["groups"][0]["message"] == one && !other.contains("already_reported"));
+    CHECK(groups(probe_as("", twice)) == 1);
+    CHECK(groups(probe_as("", twice)) == 1 && !probe_as("", twice).contains("already_reported"));
+
+    // A new error next to a known one is given in full.
+    json mixed = probe_as("bridge-A", json::array({err(one), err("lua/k.lua:2: two")}));
+    CHECK(mixed.value("count", 0) == 2 && groups(mixed) == 1 && mixed["groups"][0]["message"] == "lua/k.lua:2: two" && known(mixed, "errors") == 1);
+
+    // Groups left out of an answer (more_groups) were not reported: they come in full later.
+    json five = json::array();
+    for (int i = 1; i <= 5; ++i) five.push_back(err("lua/d.lua:" + std::to_string(i) + ": d"));
+    json d1 = probe_as("bridge-A", five);
+    CHECK(groups(d1) == 3 && d1.value("more_groups", 0) == 2 && !d1.contains("already_reported"));
+    json d2 = probe_as("bridge-A", five);
+    CHECK(groups(d2) == 2 && d2.value("more_groups", -1) == 0 && known(d2, "groups") == 3);
+    json d3 = probe_as("bridge-A", five);
+    CHECK(groups(d3) == 0 && known(d3, "groups") == 5 && known(d3, "errors") == 5);
+    CHECK(d3.value("already_reported", json::object()).value("sources", json::array()).size() == 3);  // 3 at most
+
+    // errors_clear starts afresh.
+    clear();
+    CHECK(groups(probe_as("bridge-A", twice)) == 1);
+
+    // Bounded memory, and forgetting means "shown in full again", never "hidden": 600 groups push the first one out...
+    for (int i = 0; i < 600; ++i) probe_as("bridge-A", json::array({err("lua/m.lua:" + std::to_string(i) + ": m")}));
+    CHECK(groups(probe_as("bridge-A", twice)) == 1);
+    CHECK(groups(probe_as("bridge-A", json::array({err("lua/m.lua:599: m")}))) == 0);
+    // ...and 40 other callers push out the caller that has been quiet the longest.
+    for (int i = 0; i < 40; ++i) probe_as("bridge-x" + std::to_string(i), twice);
+    CHECK(groups(probe_as("bridge-A", twice)) == 1);
+    CHECK(groups(probe_as("bridge-x39", twice)) == 0);
+
+    // A call run as a task keeps its caller (map_load runs so), and so does one another instance's coordinator relays.
+    clear();
+    mcp::set_task_support("zz_probe_new_errors", "optional");
+    auto task_of = [&](const std::string &client, const json &push) {
+        json body{{"jsonrpc", "2.0"}, {"id", 2}, {"method", "tools/call"},
+                  {"params", {{"name", "zz_probe_new_errors"}, {"arguments", {{"push", push}}}, {"task", json::object()}}}};
+        int status = 0;
+        json r = json::parse(mcp::handle(body.dump(), mcp::Headers{{"x-gmod-mcp-client", client}}, status), nullptr, false);
+        std::string id = r.value("result", json::object()).value("task", json::object()).value("taskId", "");
+        json res{{"jsonrpc", "2.0"}, {"id", 3}, {"method", "tasks/result"}, {"params", {{"taskId", id}}}};
+        json out = json::parse(mcp::handle(res.dump(), mcp::Headers{{"x-gmod-mcp-client", client}}, status), nullptr, false);
+        return out.value("result", json::object()).value("structuredContent", json::object()).value("new_errors", json::object());
+    };
+    CHECK(groups(task_of("bridge-T", twice)) == 1);
+    CHECK(groups(task_of("bridge-T", twice)) == 0);
+    CHECK(groups(probe_as("bridge-T", twice)) == 0);  // the same caller, task or not
+    CHECK(groups(task_of("bridge-U", twice)) == 1);
+    auto owner_side = [&](const std::string &client) {
+        json made = taskroute::local(json{{"op", "create"}, {"era", "legacy"}, {"tool", "zz_probe_new_errors"}, {"client", client},
+                                          {"args", {{"push", twice}}}, {"task", json::object()}});
+        std::string id = made.value("task", json::object()).value("taskId", "");
+        return tasks::result(json{{"taskId", id}}).value("structuredContent", json::object()).value("new_errors", json::object());
+    };
+    CHECK(groups(owner_side("bridge-R")) == 1);
+    CHECK(groups(probe_as("bridge-R", twice)) == 0);
+    // ...and the coordinator sends the caller's name with the task it asks another instance to create.
+    std::string sent;
+    taskroute::set_remote([&](const std::string &, const json &req) -> json {
+        sent = req.value("client", "");
+        return json{{"task", {{"taskId", "0123456789abcdef0123456789abcdef"}, {"status", "working"}}}};
+    });
+    {
+        reqctx::Ctx c;
+        c.client = "bridge-C";
+        reqctx::Scope scope(&c);
+        taskroute::create("status", json{{"instance", "elsewhere"}}, json::object(), tasks::Era::Legacy, "elsewhere");
+    }
+    taskroute::set_remote(nullptr);
+    CHECK(sent == "bridge-C");
+    mcp::set_task_support("zz_probe_new_errors", "forbidden");
+    clear();
+}
+
+// Issue #53: the same lua_mount warning after every map load is said once, then in one short line.
+static void test_repeated_mount_warning() {
+    const std::string text = "1 file(s) of the mounted folder changed since the game loaded them, so the game still runs the old code: lua/a.lua.";
+    json state{{"path", "D:/dev/x"}, {"stale_files", json::array({json{{"file", "lua/a.lua"}, {"reason", "modified"}}})}};
+    auto as = [](const std::string &client, const json &st, const std::string &warning, json r = json{{"map", "gm_x"}}) {
+        reqctx::Ctx c;
+        c.client = client;
+        reqctx::Scope scope(&c);
+        tools::add_mount_notice(r, st, warning);
+        return r;
+    };
+    tools::forget_reported_errors();
+    json a = as("m-A", state, text);
+    CHECK(a.value("warning", "") == text && a.value("lua_mount", json()) == state);
+    json b = as("m-A", state, text);
+    CHECK(!b.contains("lua_mount"));  // the state block is the bulk of it
+    CHECK(b.value("warning", "").find("same lua_mount warning") == 0 && b.value("warning", "").find("status") != std::string::npos &&
+          b.value("warning", "").size() < 160);
+    CHECK(as("m-B", state, text).value("warning", "") == text);  // another caller: whole
+    as("", state, text);
+    CHECK(as("", state, text).value("warning", "") == text);      // no name: whole
+    json changed = state;
+    changed["stale_files"].push_back(json{{"file", "lua/b.lua"}, {"reason", "new"}});
+    CHECK(as("m-A", changed, text + " lua/b.lua").value("lua_mount", json()) == changed);  // the state changed: whole again
+    CHECK(as("m-A", state, "").size() == 1);                                               // clean: nothing added...
+    CHECK(as("m-A", changed, text + " lua/b.lua").contains("lua_mount"));                  // ...and the next one is news
+    // After another warning of the same answer.
+    json r = as("m-A", changed, text + " lua/b.lua", json{{"warning", "the loaded map does not match the requested map"}});
+    CHECK(r.value("warning", "").find("the loaded map does not match the requested map; same lua_mount warning") == 0);
+    tools::forget_reported_errors();
+}
+
 // Issue #24: errors_since filters by source (prefix of the file of the error: the place named in the message, else the first
 // stack frame) and by message pattern, with their exclude counterparts. They apply before `limit`, like realm.
 static void test_errors_source_and_pattern_filters() {
@@ -550,6 +701,211 @@ static void test_long_waits() {
     }
 }
 
+// Issues #51, #52, #56: the answers of lua_job / lua_job_status (pure part, no game).
+static void test_job_answers() {
+    if (mcp::tools().empty()) tools::register_all();
+    // Issue #51: "cancelled: false" (unknown or already finished) must not say that the job is about to stop.
+    CHECK(std::string(tools::job_cancel_note(true)).find("stops at its next frame") != std::string::npos);
+    CHECK(std::string(tools::job_cancel_note(false)).find("nothing to cancel") == 0 &&
+          std::string(tools::job_cancel_note(false)).find("lua_job_status") != std::string::npos);
+    // A running job as job_poll gives it to lua_job_status.
+    json snap{{"id", "server-g3-1"}, {"state", "running"}, {"frames", 40}, {"resumes", 40}, {"cpu_ms", 1.5}, {"elapsed_s", 4.0},
+              {"game_elapsed_s", 4.01}, {"ticks", 266}, {"chunkname", "=mcpagent:job:server"}, {"async", true}, {"generation", 3},
+              {"progress", json{{"done", 2}, {"total", 10}, {"seq", 2}}}, {"reports", json::array()}, {"reports_from", 2},
+              {"reports_total", 2}, {"reports_already_delivered", 2}};
+    auto body = [](const json &r) { return r.value("result", json::object()); };
+    auto keys = [](const json &o) {
+        std::string s;
+        for (auto it = o.begin(); it != o.end(); ++it) s += (s.empty() ? "" : ",") + it.key();
+        return s;
+    };
+    // Issue #52: compact by default, whatever wait_s was asked: nothing but what changes from one poll to the next.
+    for (double wait_s : {0.0, 5.0, 30.0}) {
+        json r = body(tools::job_running_answer(snap, json{{"id", "server-g3-1"}}, wait_s, wait_s));
+        CHECK(keys(r) == "elapsed_s,job_id,progress,state");
+    }
+    // New reports come with the index of the first one (for `since`).
+    json withr = snap;
+    withr["reports"] = json::array({"c", "d"});
+    withr["reports_total"] = 4;
+    json r = body(tools::job_running_answer(withr, json::object(), 0, 0));
+    CHECK(keys(r) == "elapsed_s,job_id,progress,reports,reports_from,state" && r["reports_from"] == 2 && r["reports"].size() == 2);
+    // No progress reported yet: no key at all (not null).
+    json noprog = snap;
+    noprog.erase("progress");
+    CHECK(keys(body(tools::job_running_answer(noprog, json::object(), 0, 0))) == "elapsed_s,job_id,state");
+    noprog["progress"] = nullptr;
+    CHECK(keys(body(tools::job_running_answer(noprog, json::object(), 0, 0))) == "elapsed_s,job_id,state");
+    // Game time only when it is not the real time: a fast server, a paused game. Tick jitter at normal speed is not news.
+    struct { double real, game; bool shown; } clocks[] = {{4.0, 4.01, false}, {4.0, 3.9, false}, {4.0, 180.0, true}, {10.0, 2.0, true},
+                                                          {0.0, 0.0, false}, {600.0, 620.0, false}, {600.0, 660.0, true}, {0.2, 0.9, true}};
+    for (const auto &c : clocks) {
+        json s = snap;
+        s["elapsed_s"] = c.real;
+        s["game_elapsed_s"] = c.game;
+        bool shown = body(tools::job_running_answer(s, json::object(), 0, 0)).contains("game_elapsed_s");
+        if (shown != c.shown) std::printf("real %g game %g\n", c.real, c.game);
+        CHECK(shown == c.shown);
+    }
+    json menu = snap;  // the menu realm has no game clock
+    menu.erase("game_elapsed_s");
+    CHECK(!body(tools::job_running_answer(menu, json::object(), 0, 0)).contains("game_elapsed_s"));
+    // verbose: true gives everything back.
+    json v = body(tools::job_running_answer(snap, json{{"verbose", true}}, 5.0, 5.0));
+    for (const char *k : {"job_id", "state", "frames", "elapsed_s", "cpu_ms", "progress", "chunkname", "game_elapsed_s", "ticks", "reports_from",
+                          "reports_total", "reports_already_delivered", "waited_s", "wait_s", "stopped", "next"})
+        CHECK(v.contains(k));
+    CHECK(!body(tools::job_running_answer(snap, json{{"verbose", true}}, 0, 0)).contains("stopped"));
+    // The async acknowledgement: job_id and state. Jobs already running in the realm are news (their timings mix).
+    json start{{"id", "server-g3-2"}, {"generation", 3}};
+    CHECK(keys(body(tools::job_started_answer("server-g3-2", "server", start, json::object()))) == "job_id,state");
+    json busy = start;
+    busy["other_jobs"] = json::array({json{{"id", "server-g3-1"}, {"elapsed_s", 2.0}}});
+    CHECK(keys(body(tools::job_started_answer("server-g3-2", "server", busy, json::object()))) == "concurrent_jobs,job_id,state");
+    json full = body(tools::job_started_answer("server-g3-2", "server", start, json{{"verbose", true}}));
+    CHECK(full.value("realm", "") == "server" && full.value("generation", 0) == 3 && full.value("next", "").find("server-g3-2") != std::string::npos);
+    // ...and no next_call is grafted onto the short acknowledgement (only with verbose).
+    auto annotated = [&](const json &args) {
+        json res{{"content", json::array()}, {"structuredContent", body(tools::job_started_answer("server-g3-2", "server", start, args))},
+                 {"isError", false}};
+        next_call::annotate(res, "lua_job", args);
+        return res["structuredContent"].contains("next_call");
+    };
+    CHECK(!annotated(json{{"async", true}}));
+    CHECK(annotated(json{{"async", true}, {"verbose", true}}));
+    for (const char *tool : {"lua_job", "lua_job_status"}) {
+        const mcp::Tool *t = mcp::find_tool(tool);
+        CHECK(t && t->input_schema["properties"].contains("verbose") && t->input_schema["properties"]["verbose"].value("type", "") == "boolean");
+        CHECK(t && mcp::check_args(tool, json{{"verbose", "yes"}, {"id", "server-g3-1"}, {"code", "x"}}) != "");
+    }
+
+    // Issue #51: a result read again carries the mark, for a success, a failure and a cancel.
+    json mark{{"at", "2026-01-01T00:00:00Z"}, {"ago_s", 12.0}, {"by", "lua_job"}};
+    json done{{"id", "server-g3-1"}, {"state", "done"}, {"values", json::array({1})}, {"n", 1}, {"frames", 3}, {"resumes", 3},
+              {"cpu_ms", 1}, {"elapsed_s", 1}, {"reports", json::array()}, {"output", ""}};
+    CHECK(!body(tools::job_final_answer(done, json::object())).contains("already_delivered"));
+    done["already_delivered"] = mark;
+    CHECK(body(tools::job_final_answer(done, json::object())).value("already_delivered", json()) == mark);
+    json failed{{"id", "server-g3-1"}, {"state", "failed"}, {"error", json{{"code", "lua_error"}, {"message", "boom"}}}, {"traceback", "tb"},
+                {"frames", 3}, {"elapsed_s", 1}, {"already_delivered", mark}};
+    CHECK(tools::job_final_answer(failed, json::object())["error"]["details"].value("already_delivered", json()) == mark);
+    json cancelled{{"id", "server-g3-1"}, {"state", "cancelled"}, {"already_delivered", mark}};
+    CHECK(tools::job_final_answer(cancelled, json::object())["error"]["details"].value("already_delivered", json()) == mark);
+    cancelled.erase("already_delivered");
+    CHECK(!tools::job_final_answer(cancelled, json::object())["error"]["details"].contains("already_delivered"));
+    // The list of every job: delivered ones apart, and no empty key when there are none.
+    json all{{"jobs", json::array()}};
+    tools::job_list_merge(all, json{{"jobs", json::array()}}, "client");
+    CHECK(!all.contains("delivered"));
+    tools::job_list_merge(all, json{{"jobs", json::array({json{{"id", "server-g3-2"}}})}, {"delivered", json::array({json{{"id", "server-g3-1"}}})}}, "server");
+    CHECK(all["jobs"].size() == 1 && all["jobs"][0]["realm"] == "server");
+    CHECK(all.contains("delivered") && all["delivered"].size() == 1 && all["delivered"][0]["id"] == "server-g3-1" && all["delivered"][0]["realm"] == "server");
+    // The declared output shapes take these answers.
+    for (const char *tool : {"lua_job", "lua_job_status"}) {
+        const mcp::Tool *t = mcp::find_tool(tool);
+        CHECK(t && t->output_schema["properties"].contains("already_delivered"));
+    }
+    CHECK(mcp::find_tool("lua_job_status")->output_schema["properties"].contains("delivered"));
+
+    // Issues #51 and #56, what an agent reads: read again for 10 minutes, keep each wait under 120 s.
+    const mcp::Tool *status = mcp::find_tool("lua_job_status"), *job = mcp::find_tool("lua_job");
+    CHECK(status && job);
+    if (status && job) {
+        CHECK(status->description.find("10 min") != std::string::npos && status->description.find("already_delivered") != std::string::npos);
+        CHECK(job->description.find("10 min") != std::string::npos);
+        CHECK(status->description.find("delivered ONCE") == std::string::npos && job->description.find("delivered ONCE") == std::string::npos);
+        std::string wd = status->input_schema["properties"]["wait_s"].value("description", "");
+        CHECK(wd.find("120 s") != std::string::npos);
+        CHECK(job->description.find("120 s") != std::string::npos);
+        CHECK(status->input_schema["properties"]["wait_s"].value("maximum", 0) == 3600);  // not clipped (issue #56 asked to)
+    }
+}
+
+// Issues #57 and #58: a client that refuses undeclared argument names never sends an alias only the server knows (Claude Code's
+// script calls: "Not sent: ... does not declare `job_id`"), so job_id and count are declared properties, and no schema demands
+// the other name.
+static void test_declared_aliases() {
+    if (mcp::tools().empty()) tools::register_all();
+    auto schema = [](const char *tool) { return mcp::find_tool(tool)->input_schema; };
+    auto required = [&](const char *tool, const char *name) {
+        for (const auto &r : schema(tool).value("required", json::array()))
+            if (r == name) return true;
+        return false;
+    };
+    auto code = [](const json &r) { return r.value("structuredContent", json::object()).value("error", json::object()).value("code", ""); };
+    auto message = [](const json &r) { return r.value("structuredContent", json::object()).value("error", json::object()).value("message", ""); };
+    for (const char *tool : {"lua_job_status", "lua_job_cancel"}) {
+        CHECK(schema(tool)["properties"].contains("id") && schema(tool)["properties"].contains("job_id"));
+        CHECK(!required(tool, "id"));
+    }
+    CHECK(schema("bots_add")["properties"].contains("n") && schema("bots_add")["properties"].contains("count"));
+    CHECK(schema("bots_add")["properties"].contains("verbose") && !required("bots_add", "n"));
+    CHECK(mcp::check_args("bots_add", json{{"count", 2}}).empty() && !mcp::check_args("bots_add", json{{"count", 0}}).empty() &&
+          !mcp::check_args("bots_add", json{{"count", 128}}).empty() && !mcp::check_args("bots_add", json{{"count", "2"}}).empty());
+    // Through the real tools, without a game: past the argument checks, to the realm.
+    CHECK(code(mcp::call_tool("bots_add", json{{"count", 2}})) != "invalid_params");
+    CHECK(code(mcp::call_tool("bots_add", json{{"n", 2}, {"count", 2}})) != "invalid_params");
+    CHECK(code(mcp::call_tool("bots_add", json::object())) == "invalid_params");
+    CHECK(code(mcp::call_tool("bots_add", json{{"n", 1}, {"count", 2}})) == "invalid_params");
+    for (const char *tool : {"lua_job_status", "lua_job_cancel"}) {
+        // job_id is the id: not ignored (lua_job_status without an id lists every job) and checked like one.
+        json r = mcp::call_tool(tool, json{{"job_id", "not-a-job"}});
+        CHECK(code(r) == "invalid_params" && message(r).find("job id") != std::string::npos);
+        json ok_id = mcp::call_tool(tool, json{{"job_id", "server-g999999-1"}, {"instance", agent::config().instance_id}});
+        CHECK(code(ok_id) == "realm_reset" || code(ok_id) == "realm_unavailable");
+        json both = mcp::call_tool(tool, json{{"id", "server-g3-1"}, {"job_id", "server-g3-2"}});
+        CHECK(code(both) == "invalid_params" && message(both).find("job_id") != std::string::npos);
+        CHECK(code(mcp::call_tool(tool, json{{"id", "server-g999999-1"}, {"job_id", "server-g999999-1"}})) != "invalid_params");
+    }
+    json none = mcp::call_tool("lua_job_cancel", json::object());
+    CHECK(code(none) == "invalid_params" && message(none).find("id") != std::string::npos);
+    CHECK(mcp::call_tool("lua_job_status", json::object()).value("isError", true) == false);  // no id at all: every job
+    CHECK(schema("bots_add")["properties"]["n"].value("maximum", 0) == 127);
+    // bots_add's answer: a member running 0.3.10 answers {added, count} through this coordinator, and a client validates it
+    // against THIS schema: only what both versions send may be required.
+    const json out = mcp::find_tool("bots_add")->output_schema;
+    CHECK(out["properties"].contains("ids") && out["properties"].contains("added") && out.value("required", json::array()) == json::array({"count"}));
+}
+
+// Issue #54: map_load {bots: N}.
+static void test_map_load_bots() {
+    if (mcp::tools().empty()) tools::register_all();
+    auto refused = [](int bots, int maxp_arg, int maxp_now, int humans, bool dedicated) {
+        json r = map_then::bots_refusal(bots, maxp_arg, maxp_now, humans, dedicated);
+        return r.is_null() ? std::string() : r.value("error", json::object()).value("code", "") + ": " + r["error"].value("message", "");
+    };
+    CHECK(refused(0, 0, 1, 0, false).empty() && refused(0, 1, 1, 1, false).empty());  // none asked: nothing to check
+    CHECK(refused(1, 0, 1, 1, false).find("no_slots") == 0 && refused(1, 0, 1, 1, false).find("maxplayers: 2") != std::string::npos);  // singleplayer
+    CHECK(refused(1, 1, 8, 1, false).find("no_slots") == 0);                          // singleplayer asked for
+    CHECK(refused(3, 4, 1, 0, false).empty());                                        // listen server: the host and 3 bots
+    CHECK(refused(4, 4, 0, 0, false).find("maxplayers: 5") != std::string::npos);     // one too many: the host takes a slot
+    CHECK(refused(1, 0, 0, 0, false).empty() && refused(127, 0, 0, 0, false).empty());  // nothing known (main menu): after the load
+    CHECK(refused(3, 0, 4, 3, false).empty() && !refused(4, 0, 4, 3, false).empty());  // `map` drops the guests: only the host counts
+    CHECK(refused(1, 0, 4, 3, true).empty() && !refused(2, 0, 4, 3, true).empty());    // srcds: they stay through a changelevel
+    CHECK(refused(2, 0, 2, 0, true).empty());                                         // srcds, empty
+    CHECK(refused(3, 0, 2, 0, true).find("no_slots") == 0 && refused(3, 0, 2, 0, true).find("+maxplayers") != std::string::npos);
+    CHECK(refused(127, 128, 0, 0, false).empty());
+    for (const std::string &m : {refused(9, 0, 8, 1, false), refused(9, 0, 8, 1, true)})
+        CHECK(m.find("nothing was loaded") != std::string::npos);
+
+    // The `bots` entry of the answer, from the runtime's bots_add.
+    json e;
+    CHECK(map_then::bots_entry(json{{"ok", true}, {"result", {{"count", 2}, {"ids", {2, 3}}}}}, 2, e) && e == (json{{"count", 2}, {"ids", {2, 3}}}));
+    CHECK(!map_then::bots_entry(json{{"ok", true}, {"result", {{"count", 1}, {"ids", {2}}, {"requested", 2}}}}, 2, e) && e["count"] == 1 &&
+          e["requested"] == 2 && e.contains("error"));
+    CHECK(!map_then::bots_entry(json{{"ok", false}, {"error", {{"code", "no_slots"}, {"message", "not enough slots"}}}}, 2, e) && e["count"] == 0 &&
+          e["ids"] == json::array() && e["requested"] == 2 && e["error"]["code"] == "no_slots");
+
+    const mcp::Tool *ml = mcp::find_tool("map_load");
+    CHECK(ml && ml->input_schema["properties"].contains("bots") && ml->input_schema["properties"]["bots"].value("type", "") == "integer");
+    CHECK(mcp::check_args("map_load", json{{"map", "gm_construct"}, {"bots", 0}}).empty());
+    CHECK(!mcp::check_args("map_load", json{{"map", "gm_construct"}, {"bots", -1}}).empty());
+    CHECK(!mcp::check_args("map_load", json{{"map", "gm_construct"}, {"bots", 128}}).empty());
+    CHECK(!mcp::check_args("map_load", json{{"map", "gm_construct"}, {"bots", 1.5}}).empty());
+    CHECK(ml && ml->description.find("bots") != std::string::npos);
+    CHECK(ml && ml->output_schema["properties"].contains("bots"));
+}
+
 // Fewer turns: map_load {then: {tool, args}} and screenshot {wait_frames} (written without running them). The `then` checks run before
 // anything is loaded, so they need no game; the follow-up itself (after a real load) is a live check.
 static void test_map_load_then_and_screenshot_wait() {
@@ -693,12 +1049,12 @@ static void test_frictions_small() {
     json gd = resources::read("mcpagent://guide");
     std::string guide = gd.is_object() && gd.contains("text") ? gd["text"].get<std::string>() : "";
     for (const char *needle : {"Map load and InitPostEntity", "IsFlagSet(FCVAR_ARCHIVE)", "archived_from", "net.Start", "util.AddNetworkString", "pcall",
-                               "bots_add", "connect 127.0.0.1", "newline=\"\"", "Every call to another instance goes through the coordinator", "relayed_by"})
+                               "bots_add", "connect 127.0.0.1", "Every call to another instance goes through the coordinator", "relayed_by"})
         if (guide.find(needle) == std::string::npos) std::printf("guide lacks: %s\n", needle);
     CHECK(guide.find("Map load and InitPostEntity") != std::string::npos && guide.find("IsFlagSet(FCVAR_ARCHIVE)") != std::string::npos &&
           guide.find("archived_from") != std::string::npos && guide.find("net.Start") != std::string::npos &&
           guide.find("util.AddNetworkString") != std::string::npos && guide.find("bots_add") != std::string::npos &&
-          guide.find("connect 127.0.0.1") != std::string::npos && guide.find("newline=\"\"") != std::string::npos &&
+          guide.find("connect 127.0.0.1") != std::string::npos &&
           guide.find("Every call to another instance goes through the coordinator") != std::string::npos && guide.find("relayed_by") != std::string::npos);
     auto desc_of = [](const char *tool) {
         const mcp::Tool *t = mcp::find_tool(tool);
@@ -2545,6 +2901,7 @@ static void test_crash_report_coordinator() {
     tools::register_core();     // status
     tools::register_session();  // game_terminate
     tools::register_instances();
+    tools::register_console();  // console_read (step 10b)
     auto &cfg = agent::config();
     std::string saved_token = cfg.token, saved_id = cfg.instance_id, saved_dir = cfg.game_dir;
     cfg.token = "coretests-token-0123456789abcdef";
@@ -2716,6 +3073,66 @@ static void test_crash_report_coordinator() {
         sc = mcp::call_tool("instances_list", json::object()).value("structuredContent", json::object());
         CHECK(!sc.contains("coordinator_changing") && sc.value("coordinator_id", "") == "coordinator-test");
     }
+    // 10b. Issue #49: what counts as using this game. A tool call that runs here does; a look at the list, a refused call and a call
+    // relayed to another instance do not. 10c. Issue #58: the list is short for healthy instances and complete on request.
+    {
+        const std::string me = agent::config().instance_id;
+        activity::set_idle_for_tests(500);
+        mcp::call_tool("instances_list", json::object());
+        mcp::call_tool("status", json{{"instance", me}});
+        mcp::call_tool("no_such_tool", json::object());
+        mcp::call_tool("lua_exec", json{{"nonsense", 1}});
+        mcp::call_tool("console_read", json{{"instance", "nobody-1"}});
+        CHECK(activity::idle_s() >= 500);
+        json self = coordinator::instances().at(0);
+        CHECK(self.value("idle_s", -1.0) >= 500);
+        mcp::call_tool("console_read", json{{"instance", me}});
+        CHECK(activity::idle_s() < 5);
+
+        const std::string v = agent::config().version;
+        json healthy{{"id", "srcds-1"}, {"mode", "srcds"}, {"port", 27081}, {"pid", 7}, {"map", "gm_construct"}, {"state", "running"}, {"role", "member"},
+                     {"self", false}, {"realms", {{"menu", false}, {"client", false}, {"server", true}}}, {"agent_version", v}, {"uptime_s", 90},
+                     {"fps", 66}, {"main_thread_stalled", false}, {"last_tick_age_s", 0.01}, {"lua_errors", 0}, {"idle_s", 12}, {"loading", false},
+                     {"test_client", false}, {"owner", "team"}, {"heartbeat_age_s", 1.2}, {"silent_s", 1.2}, {"stalled_s", 0.0}, {"fps_low_s", 0.0}};
+        json want{{"id", "srcds-1"}, {"mode", "srcds"}, {"port", 27081}, {"pid", 7}, {"map", "gm_construct"}, {"state", "running"},
+                  {"fps", 66}, {"idle_s", 12}, {"owner", "team"}};
+        CHECK(coordinator::compact_entry(healthy, v) == want);
+        // Whatever is not the ordinary value stays.
+        auto kept = [&](const char *k, json val) {
+            json e = healthy;
+            e[k] = val;
+            json c = coordinator::compact_entry(e, v);
+            bool ok = c.contains(k) && c[k] == val;
+            if (!ok) std::printf("  compact entry lost %s: %s\n", k, c.dump().c_str());
+            return ok;
+        };
+        CHECK(kept("role", "coordinator"));
+        CHECK(kept("self", true));
+        CHECK(kept("agent_version", "0.0.1"));
+        CHECK(kept("lua_errors", 3));
+        CHECK(kept("loading", true));
+        CHECK(kept("test_client", true));
+        CHECK(kept("warnings", json::array({"w"})));
+        CHECK(kept("a_field_of_a_newer_version", 1));
+        CHECK(kept("realms", json{{"menu", false}, {"client", false}, {"server", false}}));
+        CHECK(kept("silent_s", 9.0));
+        // An instance in trouble is shown whole.
+        for (auto bad : {json{{"state", "hung"}}, json{{"state", "unresponsive"}}, json{{"state", "crashed"}}, json{{"main_thread_stalled", true}}, json{{"stalled_s", 7.0}}}) {
+            json e = healthy;
+            e.update(bad);
+            CHECK(coordinator::compact_entry(e, v) == e);
+        }
+        CHECK(coordinator::compact_entry(json::object(), v) == json::object());
+        // A client: its realms say whether a map is loaded and whether it is on somebody else's server.
+        json cl = healthy;
+        cl["mode"] = "client";
+        cl["realms"] = json{{"menu", true}, {"client", true}, {"server", false}};
+        CHECK(coordinator::compact_entry(cl, v).contains("realms"));
+        json quick = mcp::call_tool("instances_list", json::object()).value("structuredContent", json::object());
+        json full = mcp::call_tool("instances_list", json{{"verbose", true}}).value("structuredContent", json::object());
+        CHECK(quick["instances"].size() == full["instances"].size() && full["instances"][0].contains("heartbeat_age_s"));
+        CHECK(quick["instances"][0].value("id", "") == me && quick["instances"][0].contains("idle_s"));
+    }
     // 11. Issue #6: game_quit / game_terminate on the coordinator while other instances live say the role moves.
     {
         // The earlier members are dead and purged: nobody else lives, nothing to warn about.
@@ -2824,6 +3241,33 @@ static void test_crash_report_coordinator() {
         CHECK(entry_of("slow-1").value("fps_low_s", -1.0) == 0);
         c.end(1);
         coordinator::set_timing_for_tests(-1, -1, -1, -1);
+    }
+    // 14b. Issue #53: a relayed call says who asked, as a direct one does (the member remembers per caller what it already told).
+    // A caller that gave no name gets none.
+    {
+        httplib::Server fake;
+        std::mutex names_mu;
+        std::vector<std::string> names;
+        fake.Post("/mcp", [&](const httplib::Request &rq, httplib::Response &res) {
+            std::lock_guard<std::mutex> lk(names_mu);
+            names.push_back(rq.has_header("X-Gmod-Mcp-Client") ? rq.get_header_value("X-Gmod-Mcp-Client") : "(none)");
+            res.set_content("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"structuredContent\":{}}}", "application/json");
+        });
+        int fport = fake.bind_to_any_port("127.0.0.1");
+        std::thread srv([&] { fake.listen_after_bind(); });
+        Child c;
+        CHECK(fport > 0 && c.start());
+        CHECK(heartbeat("named-1", "client", c.pi.dwProcessId, false, json::object(), fport));
+        const std::string body = json{{"jsonrpc", "2.0"}, {"id", 5}, {"method", "tools/call"},
+                                      {"params", {{"name", "status"}, {"arguments", {{"instance", "named-1"}}}}}}.dump();
+        int status = 0;
+        mcp::handle(body, mcp::Headers{{"x-gmod-mcp-client", "bridge-R1"}}, status);
+        mcp::handle(body, mcp::Headers{{"x-gmod-mcp-client", "bridge-R2"}}, status);
+        mcp::handle(body, mcp::Headers{}, status);
+        fake.stop();
+        srv.join();
+        c.end(0);
+        CHECK(names == (std::vector<std::string>{"bridge-R1", "bridge-R2", "(none)"}));
     }
     // 15. Issue #8: the process dies while a call to it is in flight and its connection stays open (a crash dialog, a handle
     // inherited by another process): the call fails at once with client_crashed, it does not wait for its own timeout.
@@ -3363,9 +3807,11 @@ static void test_next_call() {
     CHECK(next_of(err_result("not_found", "x"), "lua_file_read", json::object()).is_null());
     CHECK(next_of(call_result(json{{"values", json::array()}, {"n", 0}}, false), "lua_exec", json::object()).is_null());
     // A started job: poll it.
-    CHECK(next_of(call_result(json{{"job_id", "server-g3-1"}, {"state", "running"}, {"realm", "server"}}, false), "lua_job", json{{"async", true}}) ==
+    // Issue #52: only with verbose (the plain acknowledgement is job_id and state).
+    CHECK(next_of(call_result(json{{"job_id", "server-g3-1"}, {"state", "running"}}, false), "lua_job", json{{"async", true}}).is_null());
+    CHECK(next_of(call_result(json{{"job_id", "server-g3-1"}, {"state", "running"}, {"realm", "server"}}, false), "lua_job", json{{"async", true}, {"verbose", true}}) ==
           (json{{"tool", "lua_job_status"}, {"arguments", {{"id", "server-g3-1"}, {"wait_s", 30}}}}));
-    CHECK(next_of(call_result(json{{"job_id", "server-g3-1"}, {"state", "running"}}, false), "lua_job", json{{"async", true}, {"instance", "c2"}}) ==
+    CHECK(next_of(call_result(json{{"job_id", "server-g3-1"}, {"state", "running"}}, false), "lua_job", json{{"async", true}, {"instance", "c2"}, {"verbose", true}}) ==
           (json{{"tool", "lua_job_status"}, {"arguments", {{"id", "server-g3-1"}, {"wait_s", 30}, {"instance", "c2"}}}}));
     // A finished synchronous job (no state running) gets nothing.
     CHECK(next_of(call_result(json{{"job_id", "server-g3-1"}, {"values", json::array()}, {"n", 0}}, false), "lua_job", json::object()).is_null());
@@ -4241,6 +4687,21 @@ static void test_task_routing_remote() {
 // that a call for one of them is not answered `unknown_instance` meanwhile.
 static const char *kClusterToken = "coretests-cluster-token-0123456789abcdef";
 
+#ifdef _WIN32
+// 16 ports nobody else uses while this process lives: several suites may run at once (parts of one suite, other worktrees). A named
+// mutex per slot, kept until the process ends, so that two processes never draw the same slot.
+static int claim_base_port() {
+    for (int i = 0; i < 100; ++i) {
+        int slot = (int)((GetCurrentProcessId() + i) % 100);
+        HANDLE h = CreateMutexA(nullptr, TRUE, ("Local\\gmod-mcp-coretests-ports-" + std::to_string(slot)).c_str());
+        if (h && GetLastError() != ERROR_ALREADY_EXISTS) return 39800 + slot * 16;
+        if (h) CloseHandle(h);
+    }
+    CHECK(!"no free port slot");
+    return 39800;
+}
+#endif
+
 static int cluster_node(int base, const std::string &id) {
     auto &cfg = agent::config();
     cfg.token = kClusterToken;
@@ -4315,7 +4776,7 @@ static std::set<std::string> cluster_running_ids(const json &list) {
 }
 
 static void test_coordinator_handover_cluster() {
-    int base = 39800 + (int)(GetCurrentProcessId() % 100) * 16;
+    int base = claim_base_port();
     Node a, b, c;
     CHECK(a.start(base, "node-a"));
     // Wait for the first node to hold the base port, then start the two members.
@@ -4391,7 +4852,7 @@ static void test_coordinator_handover_cluster() {
 // members keep it, and the one that takes the role over remembers who vanished: the call for a dead instance answers
 // instance_gone (or client_crashed) at once, never unknown_instance.
 static void test_coordinator_tombstone_cluster() {
-    int base = 39800 + ((int)(GetCurrentProcessId() % 100) + 50) % 100 * 16;
+    int base = claim_base_port();
     Node a, b, c;
     CHECK(a.start(base, "node-a"));
     auto until = [](auto pred, double max_s) {
@@ -4523,7 +4984,7 @@ static json cluster_rpc(int port, const std::string &method, const json &params,
 // survivors' tasks are read, listed and cancelled through whichever node took the base port. One of them is the new coordinator's
 // own task, the other is relayed: both ways are checked whoever wins the election.
 static void test_tasks_survive_coordinator_cluster() {
-    int base = 39800 + ((int)(GetCurrentProcessId() % 100) + 12) % 100 * 16;
+    int base = claim_base_port();
     Node a, b, c;
     CHECK(a.start(base, "node-a"));
     auto until = [](auto pred, double max_s) {
@@ -4643,20 +5104,30 @@ static void test_tasks_survive_coordinator_cluster() {
     c.kill();
 }
 
-static void test_coordinator_closed_cluster() {
-    int base = 39800 + ((int)(GetCurrentProcessId() % 100) + 25) % 100 * 16;
-    cluster_closing_case(base, true);
-    cluster_closing_case(39800 + ((int)(GetCurrentProcessId() % 100) + 75) % 100 * 16, false);
-}
+static void test_coordinator_closed_cluster_1() { cluster_closing_case(claim_base_port(), true); }
+static void test_coordinator_closed_cluster_2() { cluster_closing_case(claim_base_port(), false); }
 #endif
 
 int main(int argc, char **argv) {
 #ifdef _WIN32
     if (argc >= 4 && std::string(argv[1]) == "--cluster-node") return cluster_node(std::atoi(argv[2]), argv[3]);
 #endif
-    (void)argc;
-    (void)argv;
     std::setvbuf(stdout, nullptr, _IONBF, 0);  // failures stay visible even if a test crashes the process (CI pipes stdout)
+    // The tests that start other processes and wait for them take most of the 90 s, on almost no CPU: `--fast` leaves them out, `--slow <n>`
+    // runs one of them (0 to 5), so that a caller can run all the parts side by side (each with its own TMP). No argument: everything.
+    const std::string part = argc >= 2 ? argv[1] : "";
+#ifdef _WIN32
+    const std::vector<void (*)()> slow = {test_crash_report_coordinator,      test_coordinator_handover_cluster, test_coordinator_tombstone_cluster,
+                                          test_coordinator_closed_cluster_1,  test_coordinator_closed_cluster_2, test_tasks_survive_coordinator_cluster};
+    if (part == "--slow") {
+        size_t n = argc >= 3 ? (size_t)std::atoi(argv[2]) : slow.size();
+        if (n >= slow.size()) return 2;
+        slow[n]();
+        std::printf("core: %d passed, %d failed\n", g_pass, g_fail);
+        return g_fail ? 1 : 0;
+    }
+#endif
+    if (!part.empty() && part != "--fast") return 2;
     test_map_load_call_flag();  // first: later tests (map loads, server states) leave the load flag on for the rest of the run
     test_installer_roundtrip();
     test_guide_result_conventions();
@@ -4701,6 +5172,9 @@ int main(int argc, char **argv) {
     test_job_ids();
     test_job_cross_realm();
     test_job_game_clock();
+    test_job_answers();
+    test_declared_aliases();
+    test_map_load_bots();
     test_console_refusals();
     test_lua_mount_paths();
     test_fs_vtable_layout();
@@ -4718,11 +5192,8 @@ int main(int argc, char **argv) {
     test_port_conflict_link();
     test_owner_in_list();
 #ifdef _WIN32
-    test_crash_report_coordinator();
-    test_coordinator_handover_cluster();  // Issue #6
-    test_coordinator_tombstone_cluster();  // Issue #6
-    test_coordinator_closed_cluster();  // Issue #6
-    test_tasks_survive_coordinator_cluster();  // Issue #43
+    if (part != "--fast")
+        for (auto t : slow) t();
 #endif
     test_loading_stuck_wording();
     test_task_ids();  // Issue #43
@@ -5067,6 +5538,8 @@ int main(int argc, char **argv) {
     }
 
     test_new_errors_in_results();  // last: it registers a probe tool, which the tests that walk mcp::tools() must not see
+    test_known_errors_are_not_repeated();  // Issue #53 (same probe tool)
+    test_repeated_mount_warning();         // Issue #53
     fs::remove_all(root.parent_path(), ec);
     {
         int p = 0, f = 0;

@@ -131,9 +131,11 @@ json create_tool_task(const std::string &tool, const json &args, const json &tas
         g_tasks[t->id] = t;
     }
     logx::info("task %s created for tool %s (%s)", t->id.c_str(), tool.c_str(), era == Era::Modern ? "extension" : "2025-11-25");
-    std::thread([t, tool, args] {
+    const std::string client = reqctx::current() ? reqctx::current()->client : std::string();  // Issue #53: the task's caller
+    std::thread([t, tool, args, client] {
         reqctx::Ctx ctx;
         ctx.cancel = t->cancel;
+        ctx.client = client;
         ctx.progress = [t](double done, double total, const std::string &msg) {
             std::lock_guard<std::mutex> lk(t->m);
             if (t->state != "working") return;

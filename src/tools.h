@@ -45,6 +45,10 @@ json ok(json result);
 // source?, realm}] (3 at most), more_groups, cursor}, or null when there were none. mcp::call_tool adds it as `new_errors` to the result
 // of the tools marked with mcp::set_reports_new_errors.
 json new_errors_since(uint64_t from);
+// Issue #53: map_load's lua_mount warning, said once per caller: unchanged since the last one, one short line and no state block.
+// `warning` "" (the folder is fine) forgets it.
+void add_mount_notice(json &result, const json &state, const std::string &warning);
+void forget_reported_errors();  // errors_clear (and tests): every error and warning is news again
 json realm_prop(const std::string &desc, bool with_menu = true);
 // The realm the module itself lives in: menu in client mode, server on srcds (a dedicated server has no menu). The default realm of
 // the Lua tools.
@@ -128,6 +132,13 @@ struct JobId {
     uint64_t generation = 0;
 };
 JobId parse_job_id(const std::string &id);
+// The answers of lua_job / lua_job_status, made from what the runtime returns (pure: tested without a game). `args` are the tool's
+// arguments (`verbose`, `fields`); `snapshot` is a job_poll result; `start` a job_start result.
+json job_final_answer(const json &snapshot, const json &args);  // a finished job: its result, or the job's error
+json job_running_answer(const json &snapshot, const json &args, double waited_s, double wait_s);
+json job_started_answer(const std::string &id, const std::string &realm, const json &start, const json &args);  // lua_job {async: true}
+void job_list_merge(json &answer, const json &listing, const std::string &realm);  // one realm's job_list into {jobs, delivered?}
+const char *job_cancel_note(bool cancelled);  // lua_job_cancel's `note`
 // "" if the job may still exist; otherwise why not: the id was issued by an earlier Lua state of its realm (map change).
 std::string job_reset_message(const JobId &id, uint64_t current_generation);
 // Wiki helpers shared with resources and completion.

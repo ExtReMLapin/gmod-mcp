@@ -11,7 +11,9 @@ void test_imagecap();
 void test_platform();
 void test_modcheck();  // Issue #13
 void test_benchmode();  // Issue #46
+void test_activity();   // Issue #49
 void test_srcds();     // Issue #47
+void test_module_sync();  // --update-modules
 
 int main() {
     test_crashguard();
@@ -24,7 +26,9 @@ int main() {
     test_platform();
     test_modcheck();  // Issue #13
     test_benchmode();  // Issue #46
+    test_activity();   // Issue #49
     test_srcds();     // Issue #47
+    test_module_sync();  // --update-modules
     std::printf("unittests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

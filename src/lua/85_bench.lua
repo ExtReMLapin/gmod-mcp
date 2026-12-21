@@ -1,5 +1,5 @@
 -- Dedicated server benchmark mode (issue #46, src/benchmode.h): the server runs one tick per frame as fast as the CPU allows.
--- Server realm of a dedicated server only. Public API: mcpagent.bench_mode(on [, {keep_stressbots = true}]) -> result table.
+-- Server realm of a dedicated server only. Public API: mcpagent.bench_mode(on [, {keep_stressbots = true, idle_s = 30}]) -> result table.
 -- The native side checks the engine code before calling it; this side then checks the effect over CHECK_FRAMES frames and
 -- turns the mode off (for the rest of the process) when the engine does not run one tick per frame faster than real time.
 local A = __mcpagent
@@ -54,7 +54,12 @@ end
 
 function mcpagent.bench_mode(on, opts)
 	opts = type(opts) == "table" and opts or {}
-	local ok, r = pcall(J.decode, native.bench_mode(on and true or false, opts.keep_stressbots == true))
+	-- Issue #49: opts.idle_s = seconds without a tool call or lua_job before the server rests at normal speed (0 = never).
+	local rest = tonumber(opts.idle_s)
+	if opts.idle_s ~= nil and not (rest and rest >= 0 and rest < math.huge) then
+		return { ok = false, error = "invalid_params", reason = "idle_s: seconds, 0 (never rests) or more" }
+	end
+	local ok, r = pcall(J.decode, native.bench_mode(on and true or false, opts.keep_stressbots == true, rest or -1))
 	if not ok or type(r) ~= "table" then return { ok = false, error = "internal", reason = "unreadable answer from the module" } end
 	if r.ok and on then
 		-- Without a client the server hibernates and stops running Lua (and the check): keep it awake.

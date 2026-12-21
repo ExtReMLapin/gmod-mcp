@@ -193,20 +193,29 @@ function H.player_set(args)
 	return o
 end
 
+-- Issue #58: {count, ids} by default, the full summaries (`added`) with verbose. Issue #57: `count` is read as `n` (declared in
+-- the tool's schema: a client that refuses undeclared names never sends an alias only the server knows).
 function H.bots_add(args)
 	if not SERVER then A.fail("wrong_realm", "bots_add: requires the server realm") end
-	local n = args.n or 1
+	if args.n ~= nil and args.count ~= nil and args.n ~= args.count then
+		A.fail("invalid_params", "bots_add: n and count disagree (they are the same argument): pass one")
+	end
+	local n = args.n or args.count
+	if not n then A.fail("invalid_params", "bots_add: pass n, the number of bots (count is accepted too)") end
 	local free = game.MaxPlayers() - #player.GetAll()
 	if free < n then
 		A.fail("no_slots", string.format("not enough slots: maxplayers=%d, players=%d, requested=%d (load the map with a higher maxplayers)",
 			game.MaxPlayers(), #player.GetAll(), n))
 	end
-	local out = J.array({})
+	local added, ids = J.array({}), J.array({})
 	for i = 1, n do
 		local b = player.CreateNextBot((args.name or "mcpbot") .. "_" .. (#player.GetBots() + 1))
-		if IsValid(b) then out[#out + 1] = ent_summary(b) end
+		if IsValid(b) then
+			ids[#ids + 1] = b:EntIndex()
+			if args.verbose then added[#added + 1] = ent_summary(b) end
+		end
 	end
-	return { added = out, count = #out }
+	return { count = #ids, ids = ids, requested = #ids < n and n or nil, added = args.verbose and added or nil }
 end
 
 -- Traces.

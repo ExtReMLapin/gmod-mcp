@@ -593,9 +593,13 @@ age_all()
 local lst2 = call("job_list", {})
 check(lst2.ok and #lst2.result.jobs == 0 and count_jobs() == 0, "job_list prunes old finished jobs (" .. count_jobs() .. ")")
 
--- Issue #35 (written without running it): a result is delivered once; asking again says it was delivered (when, to whom)
--- instead of the bare "realm reloaded or result already collected", which read as "the job was lost".
+-- Issue #35 (written without running it): once a delivered result is gone, asking says it was delivered (when, to whom)
+-- instead of the bare "realm reloaded or result already collected", which read as "the job was lost". Issue #51: a delivered
+-- result stays readable for 10 min, so these answers start after that (the clock is moved forward here).
 do
+	local real_clock, offset = SysTime, 0
+	SysTime = function() return real_clock() + offset end
+	local function expire() offset = offset + 601 end
 	local function finish(code, by)
 		local st = call("job_start", { code = code or "return 5", async = true })
 		for _ = 1, 5 do H.job_tick() end
@@ -604,6 +608,7 @@ do
 		return st.result.id
 	end
 	local id1 = finish("return 5", "lua_job")
+	expire()
 	local again = call("job_poll", { id = id1 })
 	local e = again.error or {}
 	check(not again.ok and e.code == "not_found" and tostring(e.message):find("already delivered", 1, true) ~= nil, "tombstone: second poll says already delivered")
@@ -614,11 +619,13 @@ do
 	local peek = call("job_poll", { id = id1, peek = true })
 	check(not peek.ok and peek.error.code == "not_found" and peek.error.details and peek.error.details.delivered_at, "tombstone: a peek says it too")
 	local id2 = finish("return 6", "lua_job_status")
+	expire()
 	local e2 = call("job_poll", { id = id2 }).error or {}
 	check(e2.details and e2.details.delivered_by == "lua_job_status" and tostring(e2.message):find("earlier lua_job_status", 1, true) ~= nil,
 		"tombstone: a lua_job_status delivery says so")
 	-- A result delivered without `by` is still remembered.
 	local id3 = finish("return 7", nil)
+	expire()
 	local e3 = call("job_poll", { id = id3 }).error or {}
 	check(e3.details and e3.details.delivered_at and e3.details.delivered_by == nil, "tombstone: delivery without `by`")
 	-- An id nobody knows (a realm reload starts with no tombstones) keeps the old wording.
@@ -645,9 +652,11 @@ do
 	local n = 0
 	for _ in pairs(A.job_tombs) do n = n + 1 end
 	check(n <= 256, "tombstone: bounded (" .. n .. ")")
+	expire()
 	check(call("job_poll", { id = last }).error.details.delivered_at ~= nil, "tombstone: the latest one is kept")
 	local gone = call("job_poll", { id = first })
 	check(not gone.ok and not tostring(gone.error.message):find("delivered", 1, true), "tombstone: the oldest was evicted (plain message again)")
+	SysTime = real_clock
 end
 
 -- Issue #39: lua_job_status returns only the reports added since its previous call (a cursor kept per job, `incremental`), with
@@ -689,7 +698,9 @@ do
 	local fin = status()
 	check(fin.state == "done" and fin.values[1] == "end" and #fin.reports == 1 and fin.reports[1] == "d" and fin.reports_from == 3
 		and fin.reports_total == 4 and fin.reports_already_delivered == 3, "Issue #39: the final result leaves out what earlier calls delivered")
-	check(call("job_poll", { id = id }).error.code == "not_found", "Issue #39: the finished job is forgotten after the final status")
+	local reread = status()  -- Issue #51: the finished job stays readable (it was forgotten before)
+	check(reread.state == "done" and reread.reports_from == 3 and #reread.reports == 1 and reread.already_delivered ~= nil,
+		"Issue #51: after the final status the same report window can be read again")
 	-- A job nobody asked about: the final status call returns every report. A plain poll (lua_job) too.
 	local st2 = call("job_start", { code = "job:report(1) job:report(2) return 0", async = true })
 	for _ = 1, 3 do H.job_tick() end
@@ -1683,7 +1694,7 @@ end
 do
 	local calls, refused, timers = {}, nil, {}
 	local nat = A.native
-	nat.bench_mode = function(on, keep) calls[#calls + 1] = { on, keep } return J.encode({ ok = true, on = on, stressbots_reset = not keep }) end
+	nat.bench_mode = function(on, keep, rest) calls[#calls + 1] = { on, keep, rest } return J.encode({ ok = true, on = on, stressbots_reset = not keep }) end
 	nat.bench_refuse = function(why) refused = why end
 	nat.frames = nat.frames or function() return 0 end
 	local frame, clock, curtime, ticks = 0, 0, 0, 0
@@ -1725,8 +1736,223 @@ do
 	check(r.ok and calls[#calls][1] == false and A.bench_status().check == nil, "bench_mode(false): off, no check left")
 	mcpagent.bench_mode(true, { keep_stressbots = true })
 	check(calls[#calls][2] == true, "bench_mode keep_stressbots is passed to the module")
+	check(calls[#calls][3] == -1, "bench_mode without idle_s leaves the rest delay alone")
+	for _, s in ipairs({ 0, 5, "7.5" }) do
+		mcpagent.bench_mode(true, { idle_s = s })
+		check(calls[#calls][3] == tonumber(s), "bench_mode idle_s is passed to the module: " .. tostring(s))
+	end
+	local before = #calls
+	for _, s in ipairs({ -1, 0 / 0, math.huge, "x", true }) do
+		r = mcpagent.bench_mode(true, { idle_s = s })
+		check(not r.ok and r.error == "invalid_params" and #calls == before, "bench_mode refuses idle_s = " .. tostring(s) .. " and changes nothing")
+	end
 	nat.frames, SysTime, CurTime, engine, timer, MsgN = frames0, sys0, cur0, eng0, timer0, mcp_print
 	nat.bench_mode, nat.bench_refuse, nat.thread_cpu = nil, nil, nil
+end
+
+-- Issue #51: a finished job's result can be read again for 10 minutes (real time) after its first delivery, marked
+-- already_delivered so that nobody takes it for a new run. Bounded in count and in total bytes, the oldest dropped first.
+do
+	local real_clock, offset = SysTime, 0
+	SysTime = function() return real_clock() + offset end
+	local function ticks(n) for _ = 1, n or 6 do H.job_tick() end end
+	local function start(code, extra)
+		local a = { code = code, async = true }
+		for k, v in pairs(extra or {}) do a[k] = v end
+		return call("job_start", a).result.id
+	end
+	local function status(id, extra)
+		local a = { id = id, incremental = true, by = "lua_job_status" }
+		for k, v in pairs(extra or {}) do a[k] = v end
+		return call("job_poll", a)
+	end
+	local function listed(key, id)
+		for _, j in ipairs(call("job_list", {}).result[key] or {}) do if j.id == id then return j end end
+	end
+
+	local id = start("job:report('r1') print('out') return 41, { a = 1 }")
+	ticks()
+	local first = status(id)
+	check(first.ok and first.result.state == "done" and first.result.already_delivered == nil, "Issue #51: the first delivery carries no mark")
+	local second = status(id)
+	local a, b = first.result, second.result or {}
+	check(second.ok and b.state == "done" and b.n == 2 and b.values[1] == 41 and b.values[2].a == 1, "Issue #51: a second read returns the values again")
+	check(second.ok and b.output == a.output and b.output:find("out", 1, true) ~= nil and #b.reports == 1 and b.reports[1] == "r1"
+		and b.elapsed_s == a.elapsed_s and b.frames == a.frames and b.cpu_ms == a.cpu_ms and b.reports_from == a.reports_from,
+		"Issue #51: output, reports, timing and report window are those of the first delivery")
+	local m = b.already_delivered or {}
+	check(type(m.at) == "string" and m.at:match("^%d%d%d%d%-%d%d%-%d%dT%d%d:%d%d:%d%dZ$") ~= nil and type(m.ago_s) == "number" and m.by == "lua_job_status",
+		"Issue #51: the mark says when and to whom")
+	local third = status(id)
+	check(third.ok and third.result.already_delivered and third.result.already_delivered.at == m.at, "Issue #51: a third read too, with the first delivery's time")
+	check(listed("jobs", id) == nil, "Issue #51: a delivered job is not listed with the running / uncollected ones")
+	local kept = listed("delivered", id)
+	check(kept and kept.state == "done" and type(kept.delivered_ago_s) == "number" and kept.delivered_by == "lua_job_status",
+		"Issue #51: job_list lists it apart, as delivered")
+	check(call("job_cancel", { id = id }).result.cancelled == false, "Issue #51: a delivered job cannot be cancelled")
+	local peek = call("job_poll", { id = id, peek = true })
+	check(peek.ok and peek.result.state == "done", "Issue #51: a peek sees it finished")
+	check(status(id).ok, "Issue #51: still readable after a cancel and a peek")
+	check(__mcpagent.job_kept[id].co == nil and __mcpagent.job_kept[id].args == nil, "Issue #51: the coroutine and the args of a kept job are released")
+
+	-- A hook or timer of the script still holds `job` and reports after the delivery: the kept result does not change.
+	local late = start("LATE_JOB = job job:report('in time') return 1")
+	ticks()
+	status(late)
+	LATE_JOB:report("too late")
+	LATE_JOB:progress(9, 9, "late")
+	local lr = status(late).result or {}
+	check(lr.reports and #lr.reports == 1 and lr.reports_total == 1 and lr.progress == nil, "Issue #51: a late report does not change the kept result")
+	LATE_JOB = nil
+
+	-- Delivered by lua_job's own wait (a sync call whose caller vanished): readable by lua_job_status, every report.
+	local sid = call("job_start", { code = "job:report(1) job:report(2) return 'sync'" }).result.id
+	ticks()
+	local by_job = call("job_poll", { id = sid, by = "lua_job" })
+	local re = status(sid)
+	check(by_job.ok and re.ok and re.result.values[1] == "sync" and #re.result.reports == 2 and re.result.reports_from == 0
+		and re.result.already_delivered and re.result.already_delivered.by == "lua_job", "Issue #51: a result delivered to lua_job is readable by lua_job_status")
+
+	-- The report window of the lost delivery: earlier status calls had taken 'a'.
+	local wid = start("job:report('a') job:yield() job:report('b') return 0")
+	H.job_tick()
+	status(wid)
+	ticks()
+	local lost = status(wid).result
+	local again = status(wid).result or {}
+	check(lost.reports_from == 1 and again.reports_from == 1 and again.reports_total == 2 and #again.reports == 1 and again.reports[1] == "b",
+		"Issue #51: the re-read gives the report window of the lost delivery")
+	local all = status(wid, { since = 0 }).result or {}
+	check(all.reports and #all.reports == 2 and all.reports_from == 0, "Issue #51: since 0 on a re-read returns every report")
+	local none = status(wid, { since = 99 }).result or {}
+	check(none.reports and #none.reports == 0 and none.reports_from == 2, "Issue #51: since past the end on a re-read")
+	check((status(wid).result or {}).reports_from == 1, "Issue #51: since does not move the window of the next plain re-read")
+
+	-- Failed and cancelled jobs are read again too.
+	local fid = start("job:report('x') error('bad thing')")
+	ticks()
+	local f1, f2 = status(fid).result, status(fid).result or {}
+	check(f2.state == "failed" and f2.error and f2.error.message == f1.error.message and f2.traceback == f1.traceback and f2.already_delivered ~= nil,
+		"Issue #51: a failed job is read again with its error and traceback")
+	local cid = start("job:sleep(100)")
+	call("job_cancel", { id = cid })
+	ticks()
+	status(cid)
+	local c2 = status(cid).result or {}
+	check(c2.state == "cancelled" and c2.already_delivered ~= nil, "Issue #51: a cancelled job is read again")
+
+	-- 10 minutes from the FIRST delivery: a re-read does not extend it.
+	local xid = start("return 1")
+	ticks()
+	status(xid)
+	offset = offset + 599
+	check(status(xid).ok, "Issue #51: readable at 599 s")
+	offset = offset + 2
+	local gone = status(xid)
+	check(not gone.ok and gone.error.code == "not_found" and gone.error.details and gone.error.details.delivered_at
+		and tostring(gone.error.message):find("already delivered", 1, true) ~= nil, "Issue #51: after 10 min the precise not_found")
+	check(listed("delivered", xid) == nil and __mcpagent.job_kept[xid] == nil, "Issue #51: an expired result leaves the list and the memory")
+	-- Uncollected results are still dropped as before, and never turn into delivered ones.
+	local uid = start("return 1")
+	ticks()
+	offset = offset + 3601
+	local dropped = status(uid)
+	check(not dropped.ok and dropped.error.details and dropped.error.details.dropped_at, "Issue #51: an uncollected result is still dropped after 1 h")
+
+	-- Count bound (32): the oldest delivered results are dropped first.
+	local ids = {}
+	for i = 1, 40 do
+		ids[i] = start("return " .. i)
+		ticks(2)
+		status(ids[i])
+	end
+	local n = 0
+	for _ in pairs(__mcpagent.job_kept) do n = n + 1 end
+	check(n == 32, "Issue #51: at most 32 results kept (" .. n .. ")")
+	check(not status(ids[8]).ok and status(ids[9]).ok and status(ids[40]).ok, "Issue #51: the 8 oldest were dropped, the newest are readable")
+	check(tostring((status(ids[1]).error or {}).message):find("already delivered", 1, true) ~= nil, "Issue #51: an evicted result answers with its tombstone")
+
+	-- Byte bound (64 MiB over all kept results): values, reports and output count.
+	offset = offset + 601
+	call("job_list", {})
+	local function big(mib)
+		local bid = start("return string.rep('x', " .. mib .. " * 1048576)")
+		ticks(2)
+		local r = status(bid)
+		check(r.ok and r.result.state == "done", "Issue #51: a big result is delivered (" .. mib .. " MiB)")
+		return bid
+	end
+	local b1, b2, b3 = big(30), big(30), big(30)
+	check(not status(b1).ok and status(b2).ok and status(b3).ok, "Issue #51: past 64 MiB the oldest goes first")
+	local rep = start("for i = 1, 30 do job:report(string.rep('y', 1048576)) end return 1")
+	ticks(2)
+	status(rep)
+	check(not status(b2).ok and status(b3).ok and status(rep).ok, "Issue #51: the reports count in the bound")
+	local num = start("for i = 1, 200 do local t = {} for k = 1, 5000 do t[k] = k end job:report(t) end return 1")
+	ticks(2)
+	check(status(num).ok, "Issue #51: many numeric reports are delivered")
+	local kept_bytes = 0
+	for _, j in pairs(__mcpagent.job_kept) do kept_bytes = kept_bytes + j.delivered.bytes end
+	check(kept_bytes <= 64 * 1048576, "Issue #51: numbers count in the bound too (" .. kept_bytes .. ")")
+	-- One result over the whole bound is not kept at all, and does not empty the others for nothing.
+	local small = start("return 'small'")
+	ticks(2)
+	status(small)
+	local huge = start("for i = 1, 30 do job:report(string.rep('z', 1048576)) end return string.rep('x', 40 * 1048576)")
+	ticks(2)
+	check(status(huge).ok, "Issue #51: a result over the bound is still delivered once")
+	local h2 = status(huge)
+	check(not h2.ok and h2.error.code == "not_found" and tostring(h2.error.message):find("too large", 1, true) ~= nil, "Issue #51: and says why it cannot be read again")
+	check(status(small).ok, "Issue #51: the other kept results stay")
+	SysTime = real_clock
+	offset = 0
+end
+
+-- Issues #58 and #57: bots_add answers the count and the entity ids (summaries with verbose), and takes `count` for `n`.
+do
+	local saved = { player = player, game = game, IsValid = IsValid, ent = __mcpagent.ent_summary }
+	local bots, slots, refuse = {}, 8, 0
+	local function bot(i)
+		return { valid = true, EntIndex = function() return i end, GetClass = function() return "player" end,
+			GetPos = function() return Vector(1, 2, 3) end, GetAngles = function() return Angle(0, 90, 0) end,
+			GetModel = function() return "models/player/kleiner.mdl" end, IsPlayer = function() return true end,
+			Nick = function() return "mcpbot_" .. i end }
+	end
+	game = { MaxPlayers = function() return slots end, ConsoleCommand = function() end }
+	player = {
+		GetAll = function() return bots end, GetBots = function() return bots end,
+		CreateNextBot = function()
+			if refuse > 0 then refuse = refuse - 1 return { valid = false } end
+			bots[#bots + 1] = bot(#bots + 2)
+			return bots[#bots]
+		end,
+	}
+	IsValid = function(e) return e ~= nil and e.valid == true end
+	assert(loadfile(dir .. "/60_world.lua"))()
+	local function add(a) return call("bots_add", a) end
+
+	local r1 = add({ n = 2 })
+	check(r1.ok and r1.result.count == 2 and r1.result.added == nil and r1.result.requested == nil, "Issue #58: bots_add answers a count, no summaries")
+	check(r1.ok and r1.result.ids and #r1.result.ids == 2 and r1.result.ids[1] == 2 and r1.result.ids[2] == 3, "Issue #58: and the entity ids")
+	local rv = add({ n = 1, verbose = true })
+	check(rv.ok and rv.result.count == 1 and rv.result.ids[1] == 4 and rv.result.added and rv.result.added[1].id == 4 and rv.result.added[1].nick == "mcpbot_4"
+		and rv.result.added[1].model ~= nil, "Issue #58: verbose: true gives the summaries too")
+	local rc = add({ count = 2 })
+	check(rc.ok and rc.result.count == 2, "Issue #57: count is read as n")
+	check(add({ n = 1, count = 1 }).ok, "Issue #57: n and count with the same value")
+	local both = add({ n = 1, count = 2 })
+	check(not both.ok and both.error.code == "invalid_params" and both.error.message:find("count", 1, true) ~= nil, "Issue #57: n and count that disagree are refused")
+	local none = add({})
+	check(not none.ok and none.error.code == "invalid_params" and none.error.message:find("n", 1, true) ~= nil, "Issue #57: neither n nor count is refused")
+	local before = #bots
+	local full = add({ n = 100 })
+	check(not full.ok and full.error.code == "no_slots" and #bots == before, "bots_add: not enough slots, nothing added")
+	slots = #bots
+	check(add({ n = 1 }).error.code == "no_slots", "bots_add: a full server")
+	slots, refuse = 20, 1
+	local part = add({ n = 3 })
+	check(part.ok and part.result.count == 2 and part.result.requested == 3 and #part.result.ids == 2, "bots_add: fewer created than asked is said")
+	player, game, IsValid, __mcpagent.ent_summary = saved.player, saved.game, saved.IsValid, saved.ent
 end
 
 print(string.format("runtime_test: %d passed, %d failed", passes, fails))

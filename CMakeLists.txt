@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(gmod_mcp VERSION 0.3.10 LANGUAGES CXX)
+project(gmod_mcp VERSION 0.3.11 LANGUAGES CXX)
 if(WIN32)
   enable_language(RC)  # version resources (gmod_mcp_version_resource)
 endif()
@@ -139,14 +139,15 @@ add_custom_command(
 
 # --- gmod-mcp-bridge: stdio MCP server started by the MCP client, relays to the module (works while the game is closed) ---
 add_executable(gmod-mcp-bridge src/bridge/bridge.cpp src/crashinfo.cpp src/lowmem.cpp src/gamedir.cpp src/util.cpp src/lua_mount_path.cpp src/argcheck.cpp src/modcheck.cpp src/srcds.cpp src/launch_opts.cpp src/early_lua.cpp src/cmdline.cpp src/next_call.cpp src/mdmp.cpp ${PLATFORM_SOURCES} ${SNAPSHOT_H}
-  src/bridge/fp7137.cpp)  # FP7137: the launch/map_load lock, see docs/FP7137.md
+  src/bridge/fp7137.cpp  # FP7137: the launch/map_load lock, see docs/FP7137.md
+  src/bridge/module_sync.cpp)  # --update-modules
 target_include_directories(gmod-mcp-bridge PRIVATE src ${httplib_SOURCE_DIR} ${CMAKE_BINARY_DIR}/generated)
 gmod_mcp_version_resource(gmod-mcp-bridge "gmod-mcp-bridge.exe" "gmod-mcp bridge: stdio MCP server that relays to Garry's Mod" VFT_APP)
 target_link_libraries(gmod-mcp-bridge PRIVATE nlohmann_json::nlohmann_json)
 if(MSVC)
   target_compile_options(gmod-mcp-bridge PRIVATE /W4 /utf-8 /EHsc /permissive- /wd4100 /wd4996)
   target_compile_definitions(gmod-mcp-bridge PRIVATE _CRT_SECURE_NO_WARNINGS WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
-  target_link_libraries(gmod-mcp-bridge PRIVATE ws2_32 bcrypt iphlpapi user32 advapi32)
+  target_link_libraries(gmod-mcp-bridge PRIVATE ws2_32 bcrypt iphlpapi user32 advapi32 rstrtmgr)
 else()
   target_compile_options(gmod-mcp-bridge PRIVATE -Wall -Wextra -Wno-unused-parameter)
   target_link_libraries(gmod-mcp-bridge PRIVATE pthread -static-libstdc++ -static-libgcc)
@@ -159,9 +160,11 @@ add_executable(gmod-mcp-unittests tests/native/test_crashguard.cpp tests/native/
   tests/native/test_uiinput.cpp src/uiinput.cpp  # ui_click / ui_key: the pure part
   tests/native/test_modcheck.cpp src/modcheck.cpp  # Issue #13: module installed vs shipped
   tests/native/test_srcds.cpp src/srcds.cpp  # Issue #47: dedicated servers started by instances_launch
+  tests/native/test_module_sync.cpp src/bridge/module_sync.cpp  # --update-modules
   tests/native/test_enginejpeg.cpp src/enginejpeg.cpp  # screenshot through the engine's jpeg command: the pure part and the capture sequence
   tests/native/test_imagecap.cpp src/imagecap.cpp src/jpegcodec.cpp src/util.cpp  # image size cap, PNG decode/scale/encode (Issues #17, #11); util: base64
-  tests/native/test_benchmode.cpp src/benchmode_shape.cpp)  # Issue #46: dedicated server benchmark mode slot check
+  tests/native/test_benchmode.cpp src/benchmode_shape.cpp
+  tests/native/test_activity.cpp src/activity.cpp)  # Issue #46: dedicated server benchmark mode slot check
 target_include_directories(gmod-mcp-unittests PRIVATE src ${httplib_SOURCE_DIR})
 if(NOT WIN32)
   # A shared object without SONAME that the platform test loads by full path (see tests/native/test_platform.cpp).
@@ -173,7 +176,7 @@ target_link_libraries(gmod-mcp-unittests PRIVATE nlohmann_json::nlohmann_json)  
 if(MSVC)
   target_compile_options(gmod-mcp-unittests PRIVATE /W4 /utf-8 /EHsc /permissive- /wd4100 /wd4996)
   target_compile_definitions(gmod-mcp-unittests PRIVATE _CRT_SECURE_NO_WARNINGS WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
-  target_link_libraries(gmod-mcp-unittests PRIVATE ws2_32 bcrypt iphlpapi user32)
+  target_link_libraries(gmod-mcp-unittests PRIVATE ws2_32 bcrypt iphlpapi user32 rstrtmgr)
 else()
   target_compile_options(gmod-mcp-unittests PRIVATE -Wall -Wextra -Wno-unused-parameter)
   target_link_libraries(gmod-mcp-unittests PRIVATE dl pthread)
