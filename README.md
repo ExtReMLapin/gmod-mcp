@@ -204,7 +204,9 @@ Dedicated Server and warns when that server is older than your game: a SteamCMD 
   of the marketplace, and without refreshing it `plugin update` answers "already at the latest version".
 - **What is in the plugin**: the bridge Claude Code talks to, the skill, and a copy of the module for the game.
 - **What does not update by itself: the module loaded by the game** (`garrysmod/lua/bin/gmsv_mcpagent_*.dll`). After a
-  plugin update, quit Garry's Mod and ask Claude **`update gmod-mcp`**: the skill copies the new module into the game.
+  plugin update, quit Garry's Mod and your servers and ask Claude **`update gmod-mcp`**: on Windows it runs
+  `gmod-mcp-bridge --update-modules`, which copies the new module into the game and every dedicated server it knows
+  (old files backed up; `--dry-run` shows what it would do, `--place <folder>` adds a folder).
   Until then, tool results carry a warning that names both versions: the bridge learns the module's version when the
   game first answers, so it shows from a moment after that, and the server instructions carry it too.
 - **Without the plugin**: quit the game (it keeps the DLL locked), download the new zip from the
