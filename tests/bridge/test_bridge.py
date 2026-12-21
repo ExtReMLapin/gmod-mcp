@@ -4335,6 +4335,32 @@ def case_srcds_launch():
         time.sleep(0.5)
         check("SRCDS_LAUNCH instances_close {owner} closes the server (process gone)", [c.get("pid") for c in sc.get("closed", [])] == [inst.get("pid")] and not alive(inst.get("pid", 0)), sc)
 
+        # 1b. The launch adds no waits of its own (docs/BOOT_TIME.md): a server that is ready is seen at once, and asking a port nobody
+        # listens on (no game runs: the usual case) does not cost a second. The best of three, so a busy machine does not fail it.
+        def quick_launch(bridge):
+            r = bridge.req("tools/call", {"name": "instances_launch", "arguments": {"kind": "srcds", "server_dir": srvdir, "owner": "srv", "timeout_s": 30}}, 60)
+            sc = (r or {}).get("result", {}).get("structuredContent", {})
+            for i in sc.get("instances", []): pids_all.append(i.get("pid"))
+            bridge.req("tools/call", {"name": "instances_close", "arguments": {"owner": "srv"}}, 30)
+            return sc
+        times = [quick_launch(b).get("load_s", 99) for _ in range(3)]
+        check("SRCDS_LAUNCH a server that is ready at once is reported at once (load_s under 0.7 s)", min(times) < 0.7, times)
+        times = []
+        for _ in range(3):
+            port2, late = free_port(), []
+            before = set(os.listdir(pid_dir))
+            def game_appears():  # nobody listens until the server process runs, like the real one
+                for _ in range(600):
+                    if set(os.listdir(pid_dir)) - before: break
+                    time.sleep(0.01)
+                f = FakeServer(port2, version=bridge_version()); f.instances_answer = listing; late.append(f)
+            b2 = Bridge(port2, env)
+            th = threading.Thread(target=game_appears, daemon=True); th.start()
+            times.append(quick_launch(b2).get("duration_s", 99))
+            th.join(10); b2.close()
+            for f in late: f.stop()
+        check("SRCDS_LAUNCH ... also when nothing listened before (duration_s under 1.2 s)", min(times) < 1.2, times)
+
         # 2. several servers, their own game ports, options.
         srv.srv_map = "gm_flatgrass"
         sc, err, lines = launch(count=3, map="gm_flatgrass", maxplayers=8, bots=4, cheats=False, bench=True, launch_args=["+sv_gravity", "400"])

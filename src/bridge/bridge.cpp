@@ -369,6 +369,15 @@ const std::string &client_tag() {
 
 // Sends one message to the game. Notifications seen on an SSE response (progress...) go to on_note as they arrive;
 // the final response is returned.
+// How long this thread waits for a connection. Windows answers a refused loopback connection only after the whole timeout, so asking a
+// port nobody listens on costs a second: a server launch, which does that before its first server runs, asks with QuickConnect.
+thread_local int t_connect_ms = 1000;
+struct QuickConnect {
+    int saved = t_connect_ms;
+    QuickConnect() { t_connect_ms = 150; }
+    ~QuickConnect() { t_connect_ms = saved; }
+};
+
 Relay relay(const json &msg, double read_timeout_s, std::shared_ptr<Inflight> cancel = nullptr, NoteFn on_note = nullptr) {
     Relay r;
     std::string token;
@@ -395,7 +404,7 @@ Relay relay(const json &msg, double read_timeout_s, std::shared_ptr<Inflight> ca
     }
 
     httplib::Client cli("127.0.0.1", g_port);
-    cli.set_connection_timeout(1, 0);
+    cli.set_connection_timeout(t_connect_ms / 1000, (t_connect_ms % 1000) * 1000);
     cli.set_read_timeout((time_t)read_timeout_s, 0);
     cli.set_write_timeout(10, 0);
 
@@ -2128,7 +2137,11 @@ json launch_srcds(const json &args, const json &token) {
         return tool_error("srcds_not_found", exe + " is not a 64-bit program: the module is 64-bit. Reinstall the server with SteamCMD `+app_update 4020 -beta x86-64` (gmod-mcp skill, section Dedicated server).");
     ModuleCheck module_chk = check_installed_module(root);
     if (module_chk.verdict.outdated() && !args.value("ignore_outdated_module", false)) return module_outdated_result(module_chk, root, true);
-    json peers_list = game_call("instances_list", json::object(), 3);
+    auto list_instances = [](double read_timeout_s) {
+        QuickConnect quick;
+        return game_call("instances_list", json::object(), read_timeout_s);
+    };
+    json peers_list = list_instances(3);
     if (g_conflict && peers_list.is_object() && peers_list.value("error", json::object()).value("code", "") == "port_conflict") {
         for (int i = 0; i < 25 && !g_found_port; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));
         return tool_error("port_conflict", "instances_launch refused: " + port_conflict_text() + " Nothing was started: a server launched now would register with whatever answers on that port, "
@@ -2221,7 +2234,7 @@ json launch_srcds(const json &args, const json &token) {
     const double kConflictGiveUpS = 10.0;
     double conflict_since = -1;
     while ((int)ready.size() < count && elapsed() < timeout && !(conflict_since >= 0 && elapsed() - conflict_since > kConflictGiveUpS)) {
-        json lst = game_call("instances_list", json::object(), 5);
+        json lst = list_instances(5);
         if (g_conflict) {
             if (conflict_since < 0) conflict_since = elapsed();
         } else {
@@ -2321,7 +2334,7 @@ json launch_srcds(const json &args, const json &token) {
             replaced.push_back(json{{"pid", old_pid}, {"by_pid", next.pid}, {"after_s", std::round(w.elapsed_s * 10) / 10}});
             progress(token, (double)ready.size(), count, "server pid " + std::to_string(old_pid) + " never answered: replaced by pid " + std::to_string(next.pid));
         }
-        if ((int)ready.size() < count) std::this_thread::sleep_for(std::chrono::seconds(1));
+        if ((int)ready.size() < count) std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
     const double ready_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_procs).count();
     {

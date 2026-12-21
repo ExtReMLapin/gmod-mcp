@@ -28,15 +28,15 @@ takes 2.45 s against 2.04 s.
 
 ## The safe gain: the bridge's own waits
 
-In `src/bridge/bridge.cpp` the launch asks for the instance list once a second, and a refused loopback connection takes the
-whole 1 s connect timeout on Windows (which happens once before any server is started). `load_s` counts from the server's
+Up to 0.3.10 the launch (`src/bridge/bridge.cpp`) asked for the instance list once a second, and a refused loopback connection takes the
+whole 1 s connect timeout on Windows (which happened once before any server is started). `load_s` counts from the server's
 spawn. The two waits hide each other: the shorter poll alone does not shorten the call.
 
 | 8 launches each, alternated | `instances_launch` | `load_s` |
 |---|---|---|
-| Today | 3.10 s | 3.02 s |
+| 0.3.10 | 3.10 s | 3.02 s |
 | Poll every 100 ms | 3.11 s | 2.17 s |
-| Poll every 100 ms and 150 ms connect timeout | **2.25 s** | 2.13 s |
+| Poll every 100 ms and 150 ms connect timeout (0.3.11, for the launch's own questions only) | **2.25 s** | 2.13 s |
 
 ## Where a `map_load` goes
 
