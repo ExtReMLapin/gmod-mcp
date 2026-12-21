@@ -6,8 +6,8 @@ Other work was running on the machine part of the time.
 
 ## Where a start goes
 
-`instances_launch {kind: "srcds"}` took **3.10 s**: about 1 s before the server starts, then the engine (1.95 s when started
-alone), then up to 1 s until the bridge looks again.
+`instances_launch {kind: "srcds"}` took **3.10 s**: the engine (1.95 s when started alone) and the bridge's own waits (see
+"The safe gain").
 
 | Step (engine) | Seconds after process start |
 |---|---|
@@ -29,7 +29,8 @@ takes 2.45 s against 2.04 s.
 ## The safe gain: the bridge's own waits
 
 In `src/bridge/bridge.cpp` the launch asks for the instance list once a second, and a refused loopback connection takes the
-whole 1 s connect timeout on Windows (which happens once before any server is started).
+whole 1 s connect timeout on Windows (which happens once before any server is started). `load_s` counts from the server's
+spawn. The two waits hide each other: the shorter poll alone does not shorten the call.
 
 | 8 launches each, alternated | `instances_launch` | `load_s` |
 |---|---|---|
