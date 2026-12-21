@@ -107,7 +107,7 @@ In benchmark mode `CurTime()`, timers and every game system run many times faste
 
 - Run jobs with `lua_job {"clock": "game"}`: `job:sleep`, `job:elapsed`, `job:wait`'s timeout and `job:dt` then count
   game seconds, so a job written for real time works unchanged. Or use `job:sleep_game(s)`, `job:game_elapsed()`,
-  `job:ticks(n)` explicitly. `lua_job_status` reports `game_elapsed_s` and `ticks` next to `elapsed_s`.
+  `job:ticks(n)` explicitly. `lua_job_status` reports `game_elapsed_s` next to `elapsed_s` when they differ (`ticks` with `verbose: true`).
 - In your own code, measure game durations with `CurTime()` differences or `engine.TickCount()`, never `SysTime()`.
   Keep real time only for what is about real time (CPU cost, a guard against a hung server).
 - Read back every convar you set (`convar_get`), and check `errors_since`: a command the engine refused (a cheat command
