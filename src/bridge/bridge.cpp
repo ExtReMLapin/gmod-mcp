@@ -1056,6 +1056,7 @@ struct Launched {
     uint32_t pid = 0;
     std::string id;
     std::string owner;  // free label given at launch (a sub-agent's name): instances_close {owner} closes only those
+    bool srcds = false;  // a dedicated server, not a client: its crash is a server_crashed
     bool keep = false;
     bool private_desktop = false;  // issue #14: started on the session's private desktop
     std::string root;  // game folder it was started from (where its crash dumps go)
@@ -1373,6 +1374,7 @@ double unix_now() { return std::chrono::duration<double>(std::chrono::system_clo
 
 // The error object for a launched client that crashed ({code, message, details}), or null when it still runs or ended normally.
 json launched_crash_error(const Launched &l, int wait_ms = 0) {
+    const std::string mode = l.srcds ? "srcds" : "client";
     crashinfo::Verdict v;
     uint32_t code = 0;
     double ended = 0;
@@ -1381,9 +1383,9 @@ json launched_crash_error(const Launched &l, int wait_ms = 0) {
     json details{{"instance", l.id.empty() ? json(nullptr) : json(l.id)}, {"pid", l.pid}, {"dump", v.dump.empty() ? json(nullptr) : json(v.dump)},
                  {"evidence", v.evidence}, {"exit_code", code}};
     crashinfo::add_fault_details(details, v);  // issue #8: fault, stack_candidates
-    std::string message = crashinfo::crash_message("client", l.id.empty() ? "started by this session" : l.id, l.pid, ago, v, true, code);
+    std::string message = crashinfo::crash_message(mode, l.id.empty() ? "started by this session" : l.id, l.pid, ago, v, true, code);
     lowmem::annotate_crash(lowmem::current(), details, message);  // issue #8: free memory now, and a hint when it is low
-    return json{{"code", crashinfo::crash_code("client")}, {"message", message}, {"details", details}};
+    return json{{"code", crashinfo::crash_code(mode)}, {"message", message}, {"details", details}};
 }
 
 // instances_list, completed by the bridge: the owner label of each client it launched, the clients it launched that
@@ -2216,6 +2218,7 @@ json launch_srcds(const json &args, const json &token) {
         }
         CloseHandle(pi.hThread);
         l = Launched();
+        l.srcds = true;
         l.pid = pi.dwProcessId;
         l.h = pi.hProcess;
         l.keep = keep;

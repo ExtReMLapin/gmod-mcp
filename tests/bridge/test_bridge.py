@@ -4362,6 +4362,20 @@ def case_srcds_launch():
             for f in late: f.stop()
         check("SRCDS_LAUNCH ... also when nothing listened before (duration_s under 1.2 s)", min(times) < 1.2, times)
 
+        # 1c. A server that crashed is called a server.
+        sc, err, lines = launch()
+        dead = (sc.get("instances") or [{}])[0]
+        import ctypes
+        k = ctypes.windll.kernel32
+        k.OpenProcess.restype = ctypes.c_void_p
+        h = ctypes.c_void_p(k.OpenProcess(1, False, dead.get("pid", 0)))
+        k.TerminateProcess(h, ctypes.c_uint(0xC0000005)); k.CloseHandle(h)
+        time.sleep(0.5)
+        sc, err, res = call("lua_jobs_wait", {"jobs": [{"instance": dead.get("instance", "?"), "id": "server-g1-1"}], "wait_s": 1})
+        e = ((sc.get("finished") or [{}])[0]).get("error", {})
+        check("SRCDS_LAUNCH a crashed server answers server_crashed, not client_crashed", e.get("code") == "server_crashed" and "client" not in e.get("message", "").lower(), sc)
+        close_owner()
+
         # 2. several servers, their own game ports, options.
         srv.srv_map = "gm_flatgrass"
         sc, err, lines = launch(count=3, map="gm_flatgrass", maxplayers=8, bots=4, cheats=False, bench=True, launch_args=["+sv_gravity", "400"])
