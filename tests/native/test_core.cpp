@@ -3242,6 +3242,33 @@ static void test_crash_report_coordinator() {
         c.end(1);
         coordinator::set_timing_for_tests(-1, -1, -1, -1);
     }
+    // 14b. Issue #53: a relayed call says who asked, as a direct one does (the member remembers per caller what it already told).
+    // A caller that gave no name gets none.
+    {
+        httplib::Server fake;
+        std::mutex names_mu;
+        std::vector<std::string> names;
+        fake.Post("/mcp", [&](const httplib::Request &rq, httplib::Response &res) {
+            std::lock_guard<std::mutex> lk(names_mu);
+            names.push_back(rq.has_header("X-Gmod-Mcp-Client") ? rq.get_header_value("X-Gmod-Mcp-Client") : "(none)");
+            res.set_content("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"structuredContent\":{}}}", "application/json");
+        });
+        int fport = fake.bind_to_any_port("127.0.0.1");
+        std::thread srv([&] { fake.listen_after_bind(); });
+        Child c;
+        CHECK(fport > 0 && c.start());
+        CHECK(heartbeat("named-1", "client", c.pi.dwProcessId, false, json::object(), fport));
+        const std::string body = json{{"jsonrpc", "2.0"}, {"id", 5}, {"method", "tools/call"},
+                                      {"params", {{"name", "status"}, {"arguments", {{"instance", "named-1"}}}}}}.dump();
+        int status = 0;
+        mcp::handle(body, mcp::Headers{{"x-gmod-mcp-client", "bridge-R1"}}, status);
+        mcp::handle(body, mcp::Headers{{"x-gmod-mcp-client", "bridge-R2"}}, status);
+        mcp::handle(body, mcp::Headers{}, status);
+        fake.stop();
+        srv.join();
+        c.end(0);
+        CHECK(names == (std::vector<std::string>{"bridge-R1", "bridge-R2", "(none)"}));
+    }
     // 15. Issue #8: the process dies while a call to it is in flight and its connection stays open (a crash dialog, a handle
     // inherited by another process): the call fails at once with client_crashed, it does not wait for its own timeout.
     {

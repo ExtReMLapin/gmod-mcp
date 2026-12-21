@@ -46,6 +46,7 @@
 #include "mcp.h"
 #include "platform/platform.h"
 #include "realms.h"
+#include "reqctx.h"
 #include "taskroute.h"
 
 using nlohmann::json;
@@ -554,6 +555,8 @@ static json send_to_instance(const std::string &instance, const std::string &pat
         if (ends_it) t->requested = true;
     }
     auto cli = client(port, kRelayReadTimeoutS);
+    // Issue #53: the instance remembers per caller which errors it already told: pass the caller's name on.
+    if (const reqctx::Ctx *rc = reqctx::current(); rc && !rc->client.empty()) cli->set_default_headers({{"X-Gmod-Mcp-Client", rc->client}});
     // Issue #8: the call waits for the instance's answer (up to kRelayReadTimeoutS), but watches the instance meanwhile: when its process ends
     // (the connection may stay open: a crash dialog holds the process, a handle may be inherited) or its heartbeats stop for
     // good, the call is cut and answered at once (client_crashed / instance_hung) instead of at its own timeout.
