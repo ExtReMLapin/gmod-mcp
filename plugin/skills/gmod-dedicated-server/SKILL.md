@@ -39,7 +39,11 @@ of bots), `lua_mount` (your addon worktree: works on srcds too; the launch reloa
 The answer gives the instance id (`srcds-<pid>`): pass it as `instance` to every tool. Close it with
 `instances_close {pids}` when done (or `owner`).
 
-A server that never answers (error `timeout`): the server has no console log by default; relaunch with
+A server that stays silent long after its siblings are ready is terminated and started again once inside the same call
+(`replaced` in the answer: old and new pid). Several servers, or several jobs, need no polling loop: `lua_jobs_wait
+{jobs: [{instance, id}], mode: "any"|"all"}` waits for all of them in one call.
+
+A server that never answers (error `timeout`; the ready ones are listed in `instances` and usable): the server has no console log by default; relaunch with
 `launch_args: ["-condebug"]` and read `garrysmod/console.log` in its folder. A server killed while the module loaded makes
 the next one skip gmod-mcp once (crash guard, `garrysmod/data/mcpagent/last_crash.txt`): launch again.
 
@@ -51,7 +55,7 @@ skill says (section 3, into `<server folder>/garrysmod/...`).
 
 **Keep the server on the game's version.** Steam updates the user's game by itself; a server installed with SteamCMD
 never updates by itself. The launch result compares both (`PatchVersion` of each `garrysmod/steam.inf`) and says
-`server_outdated: true` (and `versions.verdict: "server_older"`) with the command in `update_command` when the server is
+`server_outdated: true` (and `versions.verdict: "server_older"`; `versions` is left out when both are the same) with the command in `update_command` when the server is
 behind. Tests on an older server than the game are
 not valid: ask the user, then run the command it gives (the same `app_update 4020 -beta x86-64 validate` as the
 install, in the same folder; SteamCMD updates itself when it starts). Check it at least once per testing session.

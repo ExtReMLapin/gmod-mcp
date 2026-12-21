@@ -1155,6 +1155,7 @@ bool takes_instance(const std::string &tool) {
 const char *kLaunchName = "instances_launch";
 const char *kCloseName = "instances_close";
 const char *kSelectName = "instance_select";
+const char *kJobsWaitName = "lua_jobs_wait";  // Issue #50 (comment 2, item 1)
 
 json bridge_tools() {
     json launch{
@@ -1228,7 +1229,8 @@ json bridge_tools() {
                                                                    "base Lua files (else shadows_base_lua)."}}},
             {"game_dir", {{"type", "string"}, {"description", "Game folder (with gmod_win64.exe) if Steam does not "
                                                               "know it."}}},
-            {"timeout_s", {{"type", "number"}, {"minimum", 10}, {"maximum", 900}, {"description", "Max wait for all of them, map included (default 180)."}}}}},
+            {"timeout_s", {{"type", "number"}, {"minimum", 10}, {"maximum", 900}, {"description", "Max wait for all of them, map included (default 180)."}}},
+            {"verbose", {{"type", "boolean"}, {"description", "Also module, versions and notes (else only when wrong)."}}}}},
           {"additionalProperties", false}}},
         {"annotations", {{"title", "Launch test clients"}, {"readOnlyHint", false}, {"destructiveHint", false}, {"openWorldHint", false}}}};
     json close{
@@ -1267,10 +1269,29 @@ json bridge_tools() {
           {"required", json::array({"instance"})},
           {"additionalProperties", false}}},
         {"annotations", {{"title", "Set the default instance"}, {"readOnlyHint", false}, {"destructiveHint", false}, {"idempotentHint", true}, {"openWorldHint", false}}}};
-    return json::array({launch, close, select});
+    json jobs_wait{
+        {"name", kJobsWaitName},
+        {"title", "Wait for several Lua jobs"},
+        {"description",
+         "Waits for several lua_job jobs (started with async: true), on one or several instances, in ONE call instead of "
+         "polling each with lua_job_status. Returns when all of them ended (mode all, default) or at the first end (any), "
+         "or after wait_s. Result: {finished: [{instance, id, state, result | error}], running: [{instance, id, progress}], "
+         "ready: ended but left uncollected because the answer was full (call again with them), stopped}. Running jobs "
+         "are not touched; a finished result is delivered once."},
+        {"inputSchema",
+         {{"type", "object"},
+          {"properties",
+           {{"jobs", {{"type", "array"}, {"minItems", 1}, {"maxItems", 200}, {"items", {{"type", "object"}}},
+                      {"description", "[{instance, id}]: job ids as lua_job answered them (instance optional)."}}},
+            {"mode", {{"type", "string"}, {"enum", json::array({"all", "any"})}, {"description", "all (default) or any."}}},
+            {"wait_s", {{"type", "number"}, {"minimum", 0}, {"maximum", 3600}, {"description", "Longest wait (default 60); 0 = look once."}}}}},
+          {"required", json::array({"jobs"})},
+          {"additionalProperties", false}}},
+        {"annotations", {{"title", "Wait for several Lua jobs"}, {"readOnlyHint", false}, {"destructiveHint", false}, {"openWorldHint", false}}}};
+    return json::array({launch, close, select, jobs_wait});
 }
 
-bool is_bridge_tool(const std::string &name) { return name == kLaunchName || name == kCloseName || name == kSelectName; }
+bool is_bridge_tool(const std::string &name) { return name == kLaunchName || name == kCloseName || name == kSelectName || name == kJobsWaitName; }
 
 json tool_text(json structured, bool error);
 
@@ -1399,15 +1420,15 @@ json annotate_instances(json sc, const json &args, bool from_game = true) {
             continue;
         }
 #endif
-        json x{{"pid", l.pid}, {"note", "launched by this session, not answering: still starting, or gmod-mcp did not load in it "
-                                        "(see garrysmod/data/mcpagent/last_crash.txt). instances_close {pids} closes it."}};
+        json x{{"pid", l.pid}, {"note", "not answering: starting, or gmod-mcp did not load (data/mcpagent/last_crash.txt); instances_close {pids} closes it"}};
         if (!l.owner.empty()) x["owner"] = l.owner;
         x["desktop"] = l.private_desktop ? "private" : "shared";  // issue #14
         silent.push_back(x);
     }
     if (!silent.empty()) sc["launched_not_answering"] = silent;
     if (!want.empty()) sc["owner_filter"] = want;
-    if (coord_warning.is_string()) sc["coordinator_warning"] = coord_warning;
+    // Issue #59: relaying is cheap and a lost coordinator costs no job, so this is only said when asked (instances_close says it anyway).
+    if (coord_warning.is_string() && args.value("verbose", false)) sc["coordinator_warning"] = coord_warning;
     return sc;
 }
 
@@ -1913,6 +1934,21 @@ inline void close_private_desktop() {}
 
 void early_cleanup(const Launched &l);  // defined below
 
+// Issue #58: a launch answer is read by a model, often again and again: what never changes or says "all is well" is left out unless
+// verbose: true. `module` stays when it is not the shipped version (or unknown), `versions` when the server differs from the game.
+void compact_launch(json &res, bool verbose) {
+    if (verbose) return;
+    for (const char *k : {"note", "next", "address", "found_by", "fps_note", "desktop_note"}) res.erase(k);
+    if (res.contains("module") && res["module"].value("state", "") == "current") res.erase("module");
+    if (res.contains("versions") && res["versions"].value("verdict", "") == "same") res.erase("versions");
+    if (res.value("keep", true) == false) res.erase("keep");
+    if (res.contains("lua_mount") && res["lua_mount"].is_null()) res.erase("lua_mount");
+    if (res.value("kind", "") != "srcds") return;
+    if (res.value("cheats", false)) res.erase("cheats");
+    if (res.value("bench", true) == false) res.erase("bench");
+    if (res.value("maxplayers", 0) == srcds::kDefaultMaxPlayers) res.erase("maxplayers");
+}
+
 // --- Issue #47: dedicated servers (instances_launch {kind: "srcds"}) ---
 // A test server is a srcds_win64.exe of an installed Garry's Mod Dedicated Server (Steam app 4020), on loopback, in LAN mode, started below
 // normal priority without a window. It is registered by its own module like a client (instances_list: mode srcds). It has no GPU: the
@@ -2121,9 +2157,9 @@ json launch_srcds(const json &args, const json &token) {
         }
         started.clear();
     };
-    const auto t_procs = std::chrono::steady_clock::now();
-    for (int i = 0; i < count; ++i) {
-        so.game_port = ports[i];
+    // One server on `game_port` (also the replacement of a silent one, Issue #55). "" or why it could not be started.
+    auto spawn = [&](int game_port, Launched &l) -> std::string {
+        so.game_port = game_port;
         std::wstring wcmd = utf8_to_wide("\"" + exe + "\" " + srcds::command_line(so)), wdir = utf8_to_wide(root);
         STARTUPINFOW si{};
         si.cb = sizeof si;
@@ -2135,21 +2171,31 @@ json launch_srcds(const json &args, const json &token) {
         DWORD flags = BELOW_NORMAL_PRIORITY_CLASS | (job ? CREATE_SUSPENDED : 0);
         if (!CreateProcessW(nullptr, wcmd.data(), nullptr, nullptr, FALSE, flags, nullptr, wdir.c_str(), &si, &pi)) {
             DWORD cpe = GetLastError();
-            abort_started();
-            return tool_error("launch_failed", "CreateProcess failed (error " + std::to_string(cpe) + ") for " + exe);
+            return "CreateProcess failed (error " + std::to_string(cpe) + ") for " + exe;
         }
         if (job) {
             AssignProcessToJobObject(job, pi.hProcess);
             ResumeThread(pi.hThread);
         }
         CloseHandle(pi.hThread);
-        Launched l;
+        l = Launched();
         l.pid = pi.dwProcessId;
         l.h = pi.hProcess;
         l.keep = keep;
         l.owner = owner;
         l.root = root;
         l.slot = std::make_shared<EndSlot>();
+        return "";
+    };
+    const auto t_procs = std::chrono::steady_clock::now();
+    auto since_procs = [&] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t_procs).count(); };
+    for (int i = 0; i < count; ++i) {
+        Launched l;
+        std::string se = spawn(ports[i], l);
+        if (!se.empty()) {
+            abort_started();
+            return tool_error("launch_failed", se);
+        }
         started.push_back(l);
     }
     {
@@ -2161,7 +2207,17 @@ json launch_srcds(const json &args, const json &token) {
     auto t0 = std::chrono::steady_clock::now();
     auto elapsed = [&] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); };
     std::map<uint32_t, json> seen, ready;
-    std::map<uint32_t, double> ready_at;
+    std::map<uint32_t, double> ready_at;                  // from the start of the server's own process
+    std::vector<double> born((size_t)count, 0.0);         // when each process was started, after t_procs (a replacement: later)
+    std::vector<char> replaced_slot((size_t)count, 0);
+    json replaced = json::array();                        // Issue #55: {pid, by_pid, after_s}
+    // Issue #55: a server still silent long after its siblings is stuck (gmod-mcp did not load in it). The tests shorten the limits.
+    srcds::SilentRules silent_rules;
+    if (const char *e = std::getenv("GMOD_MCP_SRCDS_SILENT_S")) {
+        silent_rules.floor_s = silent_rules.alone_s = std::max(0.5, std::atof(e));
+        silent_rules.alone_share = 0;
+        silent_rules.min_left_s = silent_rules.alone_left_s = 1;
+    }
     const double kConflictGiveUpS = 10.0;
     double conflict_since = -1;
     while ((int)ready.size() < count && elapsed() < timeout && !(conflict_since >= 0 && elapsed() - conflict_since > kConflictGiveUpS)) {
@@ -2182,7 +2238,7 @@ json launch_srcds(const json &args, const json &token) {
                     seen[l.pid] = in;
                     if (!ready.count(l.pid) && in.value("map", "") == map && !in.value("loading", false)) {
                         ready[l.pid] = in;
-                        ready_at[l.pid] = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_procs).count();
+                        ready_at[l.pid] = since_procs() - born[(size_t)(&l - started.data())];
                         progress(token, (double)ready.size(), count, l.id + " ready");
                     }
                 }
@@ -2200,6 +2256,7 @@ json launch_srcds(const json &args, const json &token) {
                 json ce = launched_crash_error(l);
                 if (ce.is_null()) ce = json{{"code", "launch_failed"}, {"message", "server pid " + std::to_string(l.pid) + " exited during startup (see " + root + "\\garrysmod\\console.log if it exists; a port, a missing map or a broken addon are the usual causes)"}};
                 json res_err{{"error", ce}};
+                if (!replaced.empty()) res_err["replaced"] = replaced;
                 if (!alive_sibs.empty()) {
                     if (!ce.contains("details") || !ce["details"].is_object()) ce["details"] = json::object();
                     ce["details"]["still_running"] = alive_sibs;
@@ -2209,6 +2266,61 @@ json launch_srcds(const json &args, const json &token) {
                 }
                 return tool_text(res_err, true);
             }
+        // Issue #55: replace a silent server once. Only on a directory that was read: an unreachable one says nothing about silence.
+        const bool listed = !g_conflict && lst.contains("instances") && lst["instances"].is_array() && !lst.contains("error");
+        for (size_t i = 0; listed && i < started.size(); ++i) {
+            Launched &l = started[i];
+            if (ready.count(l.pid) || seen.count(l.pid) || WaitForSingleObject(l.h, 0) != WAIT_TIMEOUT) continue;
+            srcds::Waiting w;
+            w.elapsed_s = since_procs() - born[i];
+            w.left_s = timeout - elapsed();
+            w.replaced = replaced_slot[i] != 0;
+            w.count = count;
+            for (size_t k = 0; k < started.size(); ++k)
+                if (k != i && ready_at.count(started[k].pid)) w.sibling_ready_s.push_back(ready_at[started[k].pid]);
+            if (!srcds::replace_silent(w, silent_rules)) continue;
+            const uint32_t old_pid = l.pid;
+            {
+                // Taken under the lock: a server instances_close removed meanwhile is gone on purpose, never started again.
+                std::lock_guard<std::mutex> lk(g_launch_mu);
+                auto it = std::find_if(g_launched.begin(), g_launched.end(), [&](const Launched &g) { return g.pid == old_pid; });
+                if (it == g_launched.end()) continue;
+                TerminateProcess(it->h, 0);
+                WaitForSingleObject(it->h, 5000);
+                CloseHandle(it->h);
+                g_launched.erase(it);
+            }
+            replaced_slot[i] = 1;
+            auto taken = [&](int p) {
+                for (size_t k = 0; k < ports.size(); ++k)
+                    if (k != i && ports[k] == p) return true;
+                return false;
+            };
+            // The same game port when it is free again (a moment after the process ended), else the next free one.
+            int port = ports[i];
+            for (int t = 0; t < 20 && !port_free(port); ++t) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            if (!port_free(port)) {
+                std::vector<int> other = srcds::pick_ports(1, srcds::kFirstGamePort, [&](int p) { return !taken(p) && port_free(p); });
+                if (!other.empty()) port = other[0];
+            }
+            Launched next;
+            std::string se = spawn(port, next);
+            if (!se.empty()) {
+                json res_err{{"error", {{"code", "launch_failed"}, {"message", "server pid " + std::to_string(old_pid) + " never answered and was terminated, but its replacement did not start: " + se +
+                                                                                   ". The other server(s) of this call keep running: instances_close {owner} or {pids}."}}},
+                             {"replaced", replaced}};
+                return tool_text(res_err, true);
+            }
+            ports[i] = port;
+            born[i] = since_procs();
+            l = next;
+            {
+                std::lock_guard<std::mutex> lk(g_launch_mu);
+                g_launched.push_back(next);
+            }
+            replaced.push_back(json{{"pid", old_pid}, {"by_pid", next.pid}, {"after_s", std::round(w.elapsed_s * 10) / 10}});
+            progress(token, (double)ready.size(), count, "server pid " + std::to_string(old_pid) + " never answered: replaced by pid " + std::to_string(next.pid));
+        }
         if ((int)ready.size() < count) std::this_thread::sleep_for(std::chrono::seconds(1));
     }
     const double ready_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_procs).count();
@@ -2218,23 +2330,13 @@ json launch_srcds(const json &args, const json &token) {
             for (auto &l : started)
                 if (g.pid == l.pid) g.id = l.id;
     }
-    if ((int)ready.size() < count) {
-        json silent = json::array(), loading = json::array(), answered = json::array();
-        for (auto &l : started) {
-            if (ready.count(l.pid)) answered.push_back(json{{"instance", l.id}, {"pid", l.pid}});
-            else if (seen.count(l.pid)) loading.push_back(json{{"instance", l.id}, {"pid", l.pid}});
-            else silent.push_back(l.pid);
-        }
-        json terr{{"code", "timeout"},
-                  {"message", std::to_string(ready.size()) + " of " + std::to_string(count) + " servers ready on " + map + " within " + std::to_string((int)std::min(timeout, elapsed() + 0.5)) +
-                                  " s (still loading the map, or gmod-mcp did not load in them: see garrysmod/data/mcpagent/last_crash.txt (a server killed while gmod-mcp was loading makes the next one skip it once: relaunch), "
-                                  "launch_args [\"-condebug\"] writes garrysmod/console.log (one file for every server of the folder), and check that garrysmod/lua/autorun/server/mcpagent_boot.lua and "
-                                  "lua/bin/" + module_file_name() + " are installed). They keep running: close them with instances_close {pids}." +
-                                  (g_conflict ? " port_conflict: " + port_conflict_text() : "")}};
-        return tool_text(json{{"error", terr}, {"silent_pids", silent}, {"loading", loading}, {"answered", answered}}, true);
-    }
+    // The servers of this call that are ready: all of them, or (on a timeout) the ones the caller can still use.
+    std::vector<size_t> up;
+    for (size_t i = 0; i < started.size(); ++i)
+        if (ready.count(started[i].pid)) up.push_back(i);
+    const bool timed_out = (int)up.size() < count;
     // Remember where the server is (and steamcmd.exe when it sits near it): the next launch needs no server_dir.
-    cache_put("srcds_root", root);
+    if (!up.empty()) cache_put("srcds_root", root);
     {
         // steamcmd.exe: the remembered one while it exists, else one near the server (steamapps/common/<server> sits in a SteamCMD folder: up to
         // three folders up) or in the usual places (not when the search is limited by GMOD_MCP_SRCDS_SEARCH).
@@ -2251,9 +2353,9 @@ json launch_srcds(const json &args, const json &token) {
     // Mount the folder, load the map again (servers are outside the FP7137 lock), and check what the engine reports, like for a client.
     std::vector<json> mount_res(started.size());
     if (!mount_root.empty()) {
-        progress(token, count, count, "mounting " + mount_root + " and reloading the map");
+        progress(token, (double)up.size(), count, "mounting " + mount_root + " and reloading the map");
         std::vector<std::thread> th;
-        for (size_t i = 0; i < started.size(); ++i)
+        for (size_t i : up)
             th.emplace_back([&, i] {
                 json ap = game_call("lua_mount", json{{"instance", started[i].id}, {"path", mount_root}}, 30);
                 json v = lua_mount_verdict(mount_root, ap);
@@ -2273,19 +2375,21 @@ json launch_srcds(const json &args, const json &token) {
     }
     // Bots: the module's own bots_add on each server (a console `bot` before the map would do nothing).
     std::vector<json> bot_res(started.size());
-    if (bots > 0) {
-        progress(token, count, count, "adding " + std::to_string(bots) + " bot(s) on each server");
+    if (bots > 0 && !up.empty()) {
+        progress(token, (double)up.size(), count, "adding " + std::to_string(bots) + " bot(s) on each server");
         std::vector<std::thread> th;
-        for (size_t i = 0; i < started.size(); ++i)
+        for (size_t i : up)
             th.emplace_back([&, i] { bot_res[i] = game_call("bots_add", json{{"n", bots}, {"instance", started[i].id}}, 30); });
         for (auto &t : th) t.join();
     }
     json results = json::array();
     bool all_ok = true;
-    for (size_t i = 0; i < started.size(); ++i) {
+    for (size_t i : up) {
         const json &in = ready[started[i].pid];
         json e{{"instance", started[i].id}, {"pid", started[i].pid}, {"port", in.value("port", 0)}, {"game_port", ports[i]}, {"map", map}, {"load_s", std::round(ready_at[started[i].pid] * 10) / 10}};
         if (!owner.empty()) e["owner"] = owner;
+        for (const auto &r : replaced)
+            if (r.value("by_pid", 0u) == started[i].pid) e["replaced_pid"] = r["pid"];
         if (!mount_root.empty()) {
             e["lua_mount"] = mount_res[i];
             if (!mount_res[i].value("active", false) || mount_res[i].value("map_reloaded", false) == false) all_ok = false;
@@ -2298,15 +2402,38 @@ json launch_srcds(const json &args, const json &token) {
         }
         results.push_back(e);
     }
+    if (timed_out) {
+        json silent = json::array(), loading = json::array(), answered = json::array();
+        for (auto &l : started) {
+            if (ready.count(l.pid)) answered.push_back(json{{"instance", l.id}, {"pid", l.pid}});
+            else if (seen.count(l.pid)) loading.push_back(json{{"instance", l.id}, {"pid", l.pid}});
+            else silent.push_back(l.pid);
+        }
+        json terr{{"code", "timeout"},
+                  {"message", std::to_string(ready.size()) + " of " + std::to_string(count) + " servers ready on " + map + " within " + std::to_string((int)std::min(timeout, elapsed() + 0.5)) +
+                                  " s (still loading the map, or gmod-mcp did not load in them: see garrysmod/data/mcpagent/last_crash.txt (a server killed while gmod-mcp was loading makes the next one skip it once: relaunch), "
+                                  "launch_args [\"-condebug\"] writes garrysmod/console.log (one file for every server of the folder), and check that garrysmod/lua/autorun/server/mcpagent_boot.lua and "
+                                  "lua/bin/" + module_file_name() + " are installed). They keep running: close them with instances_close {pids}." +
+                                  (g_conflict ? " port_conflict: " + port_conflict_text() : "")}};
+        std::string note;
+        for (const auto &e : results) note += (note.empty() ? "" : ", ") + e.value("instance", std::string("?")) + " (pid " + std::to_string(e.value("pid", 0u)) + ")";
+        if (!note.empty()) terr["message"] = terr["message"].get<std::string>() + " Ready and usable now (see instances): " + note + ".";
+        for (const auto &r : replaced)
+            terr["message"] = terr["message"].get<std::string>() + " Server pid " + std::to_string(r.value("pid", 0u)) + " never answered and was replaced once by pid " + std::to_string(r.value("by_pid", 0u)) + ".";
+        json res{{"error", terr}, {"instances", results}, {"silent_pids", silent}, {"loading", loading}, {"answered", answered}};
+        if (!replaced.empty()) res["replaced"] = replaced;
+        return tool_text(res, true);
+    }
     json res{{"kind", "srcds"}, {"instances", results}, {"server_dir", root}, {"found_by", found.how}, {"keep", keep}, {"maxplayers", maxplayers},
              {"cheats", so.cheats}, {"bench", so.bench}, {"address", "127.0.0.1"},
              {"note", "dedicated test servers on loopback (-ip 127.0.0.1, +sv_lan 1): never public. Pass `instance` to target one; instances_close when done."},
              {"next", "Pass `instance` to target one, or instance_select to make one the default; instances_close when done."}};
     if (!extra_args.empty()) res["launch_args"] = extra_args;
     if (!mount_root.empty()) res["lua_mount"] = mount_root;
+    if (!replaced.empty()) res["replaced"] = replaced;
     res["duration_s"] = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_call).count();
     res["load_s"] = ready_s;
-    if (module_chk.verdict.state != modcheck::State::Unknown) {
+    {
         res["module"] = module_json(module_chk);
         std::string w;
         if (module_chk.verdict.outdated())
@@ -2355,6 +2482,7 @@ json launch_srcds(const json &args, const json &token) {
                 why += (why.empty() ? "" : "; ") + e.value("instance", std::string("a server")) + ": lua_mount not active (" + e["lua_mount"].value("error", std::string("the map was not reloaded")) + ")";
         res["error"] = json{{"code", "launch_incomplete"}, {"message", "the servers were started (see instances), but not everything you asked for worked: " + why}};
     }
+    compact_launch(res, args.value("verbose", false));
     json out_res = tool_text(res, !all_ok);
     fp7137::annotate_result(out_res, 0, "", {}, false);  // issue #41: every launch answer says what it waited (nothing: servers are outside the FP7137 lock)
     return out_res;
@@ -2907,7 +3035,7 @@ json launch_tool(const json &args, const json &token) {
             "The clients of this session share the desktop, so a client that starts still disturbs the others of the session: launch them in one call. desktop: \"shared\" starts them on the user's desktop.";
     }
     // Issue #13: what the module check found (an outdated module only gets here with ignore_outdated_module).
-    if (module_chk.verdict.state != modcheck::State::Unknown) {
+    {
         json m = module_json(module_chk);
         res["module"] = m;
         if (module_chk.verdict.outdated()) {
@@ -2946,6 +3074,7 @@ json launch_tool(const json &args, const json &token) {
         res["error"] = json{{"code", "launch_incomplete"},
                             {"message", "the clients were started (see instances), but not everything you asked for worked: " + (why.empty() ? std::string("see instances[]") : why)}};
     }
+    compact_launch(res, args.value("verbose", false));
     json fp_res = tool_text(res, !all_ok);  // FP7137
     fp_gate.annotate(fp_res);  // FP7137
     return fp_res;  // FP7137
@@ -3281,6 +3410,297 @@ void fp7137_finish_map_load(fp7137::Gate &gate, Relay &r, const json &msg) {
     });
 }
 
+// --- Issue #57: aliases of the bridge tools' own arguments. argcheck::apply_aliases only renames; these also turn a single value
+// into the list the tool wants. `instances_close {instance: "x"}` closes exactly x: an alias is never combined with all / owner.
+struct BridgeAlias {
+    const char *tool, *from, *to;
+};
+const BridgeAlias kBridgeAliases[] = {
+    {"instances_close", "instance", "instances"}, {"instances_close", "inst", "instances"},  {"instances_close", "instance_id", "instances"},
+    {"instances_close", "instance_ids", "instances"}, {"instances_close", "ids", "instances"}, {"instances_close", "id", "instances"},
+    {"instances_close", "pid", "pids"},           {"instance_select", "id", "instance"},     {"instance_select", "instances", "instance"},
+    {"instances_launch", "n", "count"},           {"instances_launch", "max_players", "maxplayers"},
+    {"lua_jobs_wait", "timeout", "wait_s"},       {"lua_jobs_wait", "timeout_s", "wait_s"}};
+
+std::vector<argcheck::Renamed> apply_bridge_aliases(const std::string &tool, json &args) {
+    std::vector<argcheck::Renamed> done;
+    for (const auto &a : kBridgeAliases) {
+        if (tool != a.tool || !args.contains(a.from) || args.contains(a.to)) continue;
+        json v = args[a.from];
+        if (tool == kSelectName && v.is_array()) {
+            if (v.size() != 1) continue;  // two instances cannot both be the default
+            v = json(v[0]);
+        }
+        args.erase(a.from);
+        args[a.to] = std::move(v);
+        done.push_back({a.from, a.to});
+    }
+    if (tool == kCloseName)  // {instance: "x"}: one value where the list's alias was used (the list itself stays typed)
+        for (const auto &r : done)
+            if ((r.to == "instances" || r.to == "pids") && (args[r.to].is_string() || args[r.to].is_number_integer())) args[r.to] = json::array({json(args[r.to])});
+    if (tool == kJobsWaitName && args.contains("jobs") && args["jobs"].is_array())
+        for (auto &j : args["jobs"]) {
+            if (j.is_string()) j = json{{"id", j}};
+            if (!j.is_object()) continue;
+            for (const auto &al : {std::pair<const char *, const char *>{"job_id", "id"}, {"job", "id"}, {"inst", "instance"}, {"instance_id", "instance"}})
+                if (j.contains(al.first) && !j.contains(al.second)) {
+                    j[al.second] = json(j[al.first]);
+                    j.erase(al.first);
+                }
+        }
+    return done;
+}
+
+size_t edit_distance(const std::string &a, const std::string &b) {
+    std::vector<size_t> row(b.size() + 1);
+    for (size_t j = 0; j <= b.size(); ++j) row[j] = j;
+    for (size_t i = 1; i <= a.size(); ++i) {
+        size_t diag = row[0];
+        row[0] = i;
+        for (size_t j = 1; j <= b.size(); ++j) {
+            size_t up = row[j];
+            row[j] = std::min({up + 1, row[j - 1] + 1, diag + (a[i - 1] == b[j - 1] ? 0 : 1)});
+            diag = up;
+        }
+    }
+    return row[b.size()];
+}
+
+// "" when every key of `args` is one of `props`, else the invalid_params text with the closest accepted name.
+std::string unknown_argument(const std::string &tool, const json &props, const json &args, const std::string &where = "") {
+    for (auto it = args.begin(); it != args.end(); ++it) {
+        if (props.contains(it.key())) continue;
+        std::string best, valid;
+        for (const auto &a : kBridgeAliases)
+            if (where.empty() && tool == a.tool && it.key() == a.from) best = a.to;
+        const bool by_alias = !best.empty();
+        size_t best_d = 3;  // two letters off at most
+        for (auto p = props.begin(); p != props.end(); ++p) {
+            valid += (valid.empty() ? "" : ", ") + p.key();
+            size_t d = edit_distance(it.key(), p.key());
+            if (!by_alias && d < best_d) best_d = d, best = p.key();
+        }
+        return where + it.key() + ": unknown argument" + (best.empty() ? "" : ", did you mean \"" + best + "\"?") + " (valid: " + valid + ")";
+    }
+    return "";
+}
+
+// --- Issue #50 (comment 2, item 1): lua_jobs_wait. It polls with the job LIST of each instance (lua_job_status without id), which
+// consumes nothing, and collects a result (lua_job_status {id}, delivered once) only when it is about to answer. A 0.3.10 module
+// has both forms.
+std::mutex g_stash_mu;
+std::deque<std::pair<std::string, json>> g_stash;  // "instance id" -> entry: collected by a call that was cancelled, for the next one
+
+std::string stash_key(const std::string &instance, const std::string &id) { return instance + " " + id; }
+void stash_put(const std::string &key, const json &entry) {
+    std::lock_guard<std::mutex> lk(g_stash_mu);
+    g_stash.emplace_back(key, entry);
+    while (g_stash.size() > 64) g_stash.pop_front();
+}
+bool stash_take(const std::string &key, json &entry) {
+    std::lock_guard<std::mutex> lk(g_stash_mu);
+    for (auto it = g_stash.begin(); it != g_stash.end(); ++it)
+        if (it->first == key) {
+            entry = it->second;
+            g_stash.erase(it);
+            return true;
+        }
+    return false;
+}
+
+struct WaitJob {
+    std::string instance, id;
+    std::string listed;  // the state the list showed once it ended ("" while running)
+    json entry;          // set once the job is over (its result or error)
+    json running = json::object();  // what is known of it while it runs: elapsed_s, progress, last_error
+    bool collected = false;         // entry holds what the game delivered: it must not be lost
+};
+
+// Errors that say nothing about the job: the game is busy or moving, ask again.
+bool passing_error(const std::string &code) {
+    for (const char *c : {"timeout", "main_thread_timeout", "instance_unreachable", "instance_hung", "coordinator_changing", "relay_lost", "relay_error",
+                          "rpc_error", "realm_unavailable", "port_conflict", "budget_exceeded"})
+        if (code == c) return true;
+    return false;
+}
+
+const size_t kWaitEntryMax = 2u << 20;    // one result over this is cut (with its size and its start)
+const size_t kWaitAnswerFull = 1u << 20;  // no further result is collected once the answer holds this much: it stays in the game
+
+// The entry of a finished job, from what lua_job_status {id} answered.
+json wait_entry(const WaitJob &j, json sc) {
+    json e{{"id", j.id}};
+    if (!j.instance.empty()) e["instance"] = j.instance;
+    if (sc.is_object()) {
+        sc.erase("answered_by");
+        sc.erase("relayed_by");
+    }
+    if (sc.is_object() && sc.contains("error")) {
+        const json &er = sc["error"];
+        const std::string code = er.is_object() ? er.value("code", "") : "";
+        const bool job_failed = er.is_object() && er.contains("details") && er["details"].is_object() && er["details"].contains("traceback");
+        e["state"] = j.listed == "failed" || job_failed ? "failed" : (j.listed == "cancelled" || code == "cancelled") ? "cancelled" : "error";
+        e["error"] = er;
+    } else {
+        e["state"] = "done";
+        e["result"] = std::move(sc);
+    }
+    const std::string all = e.dump(-1, ' ', false, json::error_handler_t::replace);
+    if (all.size() > kWaitEntryMax) {
+        const char *field = e.contains("result") ? "result" : "error";
+        e.erase(field);
+        e["truncated_bytes"] = all.size();
+        size_t cut = 2000;
+        while (cut < all.size() && (static_cast<unsigned char>(all[cut]) & 0xC0) == 0x80) ++cut;  // not inside a UTF-8 character
+        e["preview"] = all.substr(0, cut);
+        e["note"] = "the result was over " + std::to_string(kWaitEntryMax >> 20) + " MB and was cut: have the job return less, or write it to a file";
+    }
+    return e;
+}
+
+// Asks for one job by id: collects it when it has ended (j.entry), else notes why it is still waited for.
+void collect_job(WaitJob &j) {
+    json a{{"id", j.id}};
+    if (!j.instance.empty()) a["instance"] = j.instance;
+    json sc = game_call("lua_job_status", a, 15);
+    if (sc.is_object() && sc.value("state", "") == "running") {
+        j.listed.clear();
+        return;
+    }
+    if (sc.is_object() && sc.contains("error") && sc["error"].is_object()) {
+        const json &er = sc["error"];
+        const bool job_failed = er.contains("details") && er["details"].is_object() && er["details"].contains("traceback");
+        if (!job_failed && passing_error(er.value("code", ""))) {
+            j.running["last_error"] = er;
+            return;
+        }
+        j.entry = wait_entry(j, sc);
+        j.collected = j.entry.value("state", "") != "error";
+        return;
+    }
+    j.entry = wait_entry(j, std::move(sc));
+    j.collected = true;
+}
+
+// One look at the jobs of one instance (the others are polled by other threads).
+void poll_instance(const std::string &instance, std::vector<WaitJob *> &jobs, const std::atomic<bool> &cancelled) {
+    json crash;
+    if (!instance.empty()) {
+        std::lock_guard<std::mutex> lk(g_launch_mu);
+        for (const auto &l : g_launched)
+            if (l.id == instance) crash = launched_crash_error(l);
+    }
+    json lst = crash.is_null() ? game_call("lua_job_status", instance.empty() ? json::object() : json{{"instance", instance}}, 10) : json{{"error", crash}};
+    const std::string answered = lst.is_object() ? lst.value("answered_by", "") : "";
+    for (WaitJob *j : jobs) {
+        if (lst.is_object() && lst.contains("error")) {
+            if (passing_error(lst["error"].value("code", ""))) j->running["last_error"] = lst["error"];
+            else j->entry = wait_entry(*j, lst);
+            continue;
+        }
+        const json *found = nullptr;
+        if (lst.is_object() && lst.contains("jobs") && lst["jobs"].is_array())
+            for (const auto &x : lst["jobs"])
+                if (x.is_object() && x.value("id", "") == j->id) found = &x;
+        if (j->instance.empty()) j->instance = answered;
+        if (found) {
+            j->running = json::object();
+            const std::string state = found->value("state", "running");
+            if (state != "running") j->listed = state;
+            for (const char *k : {"elapsed_s", "progress"})
+                if (found->contains(k)) j->running[k] = (*found)[k];
+            continue;
+        }
+        // Not in the list: unknown, already delivered, gone with its map, or collected earlier by a cancelled call of this tool.
+        if (stash_take(stash_key(j->instance, j->id), j->entry)) j->collected = true;
+        else if (!cancelled) collect_job(*j);
+    }
+}
+
+// The answer of lua_jobs_wait, or null when the call was cancelled (what had been collected is kept for the next call).
+json jobs_wait_tool(const json &args, const json &token, const std::atomic<bool> &cancelled) {
+    const bool any = args.value("mode", "all") == "any";
+    const double wait_s = args.value("wait_s", 60.0);
+    std::string dflt;
+    {
+        std::lock_guard<std::mutex> lk(g_default_mu);
+        dflt = g_default_instance;
+    }
+    std::vector<WaitJob> jobs;
+    std::set<std::string> seen;
+    const json item_keys{{"id", 0}, {"instance", 0}};
+    for (size_t i = 0; i < args["jobs"].size(); ++i) {
+        const json &it = args["jobs"][i];
+        const std::string where = "jobs[" + std::to_string(i) + "].";
+        std::string bad = unknown_argument(kJobsWaitName, item_keys, it, where);
+        if (bad.empty() && (!it.contains("id") || !it["id"].is_string() || it["id"].get<std::string>().empty())) bad = where + "id: required (a job id string, as lua_job answered it)";
+        if (bad.empty() && it.contains("instance") && !it["instance"].is_string()) bad = where + "instance: expected string";
+        if (!bad.empty()) return tool_error("invalid_params", bad);
+        WaitJob j;
+        j.id = it["id"].get<std::string>();
+        j.instance = it.value("instance", dflt);
+        if (seen.insert(stash_key(j.instance, j.id)).second) jobs.push_back(std::move(j));
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    auto waited = [&] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); };
+    auto over = [](const WaitJob &j) { return !j.entry.is_null() || !j.listed.empty(); };
+    auto satisfied = [&] {
+        size_t n = 0;
+        for (const auto &j : jobs) n += over(j) ? 1 : 0;
+        return any ? n > 0 : n == jobs.size();
+    };
+    size_t reported = 0;
+    for (double nap = 0.25; !cancelled; nap = std::min(2.0, nap * 1.5)) {
+        std::map<std::string, std::vector<WaitJob *>> by_instance;
+        for (auto &j : jobs)
+            if (!over(j)) by_instance[j.instance].push_back(&j);
+        std::vector<std::thread> th;
+        for (auto &kv : by_instance) th.emplace_back([&kv, &cancelled] { poll_instance(kv.first, kv.second, cancelled); });
+        for (auto &t : th) t.join();
+        size_t n = 0;
+        for (const auto &j : jobs) n += over(j) ? 1 : 0;
+        if (n != reported) {
+            reported = n;
+            progress(token, (double)n, (double)jobs.size(), std::to_string(n) + " of " + std::to_string(jobs.size()) + " jobs ended");
+        }
+        if (satisfied() || waited() >= wait_s) break;
+        const double until = std::min(wait_s, waited() + nap);
+        while (waited() < until && !cancelled) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    // Collect what ended, in the order asked, while the answer has room.
+    size_t size = 0;
+    for (auto &j : jobs) {
+        if (cancelled) break;
+        if (j.entry.is_null()) {
+            if (j.listed.empty() || size >= kWaitAnswerFull) continue;
+            collect_job(j);
+        }
+        if (!j.entry.is_null()) size += j.entry.dump(-1, ' ', false, json::error_handler_t::replace).size();
+    }
+    if (cancelled) {  // no answer goes out: nothing delivered may be lost
+        for (const auto &j : jobs)
+            if (j.collected) stash_put(stash_key(j.instance, j.id), j.entry);
+        return json();
+    }
+    json finished = json::array(), running = json::array(), ready = json::array();
+    const bool done = satisfied();
+    for (auto &j : jobs) {
+        if (!j.entry.is_null()) {
+            finished.push_back(std::move(j.entry));
+            continue;
+        }
+        json r = j.running;
+        r["id"] = j.id;
+        if (!j.instance.empty()) r["instance"] = j.instance;
+        if (j.listed.empty()) running.push_back(std::move(r));
+        else ready.push_back(std::move(r));
+    }
+    json res{{"finished", std::move(finished)}, {"running", std::move(running)}, {"waited_s", std::round(waited() * 10) / 10},
+             {"stopped", done ? (any ? "any" : "all") : "wait_elapsed"}};
+    if (!ready.empty()) res["ready"] = std::move(ready);
+    return tool_text(res, false);
+}
+
 void handle_bridge_tool(const json &msg) {
     json p = params_of(msg);
     std::string name = p.value("name", "");
@@ -3294,16 +3714,25 @@ void handle_bridge_tool(const json &msg) {
         if (t.value("name", "") == name) {
             json schema = t.value("inputSchema", json::object());
             json given = p.contains("arguments") ? p["arguments"] : json::object();
-            // Fewer turns: a known alias of an argument (`inst` for `instance`, `name` for `map`...) is read as the real one when that
+            // Fewer turns: a known alias of an argument (`inst` for `instance`, `n` for `count`...) is read as the real one when that
             // makes the call valid, and the answer says so.
             json aliased = given;
-            std::vector<argcheck::Renamed> renamed = argcheck::apply_aliases(schema, aliased);
-            if (!renamed.empty() && argcheck::check(schema, aliased).empty()) {
+            std::vector<argcheck::Renamed> renamed;
+            if (aliased.is_object()) {
+                renamed = apply_bridge_aliases(name, aliased);
+                for (auto &r : argcheck::apply_aliases(schema, aliased)) renamed.push_back(r);
+            }
+            std::string e;
+            if (aliased != given && argcheck::check(schema, aliased).empty()) {
+                // Issue #57: an alias names particular instances: never let it ride on a selector that closes more.
+                if (name == kCloseName && (aliased.value("all", false) || !aliased.value("owner", "").empty()))
+                    e = "`instance`-like aliases are not combined with all or owner (they would close more than the named ones): pass `instances` or `pids`";
                 given = aliased;
                 args = aliased;
                 alias_note = argcheck::alias_note(renamed);
             }
-            std::string e = argcheck::check(schema, given);
+            if (e.empty() && given.is_object()) e = unknown_argument(name, schema.value("properties", json::object()), given);
+            if (e.empty()) e = argcheck::check(schema, given);
             if (!e.empty()) {
                 out(local_result(msg, tool_error("invalid_params", e)));
                 return;
@@ -3317,6 +3746,21 @@ void handle_bridge_tool(const json &msg) {
         probe_module_version();
     } else if (name == kCloseName) {
         res = close_tool(args);
+    } else if (name == kJobsWaitName) {
+        // Cancellable: the client's notifications/cancelled stops the wait (nothing is forwarded to the game).
+        const std::string key = msg["id"].dump();
+        auto cancel = std::make_shared<Inflight>();
+        cancel->legacy = false;
+        {
+            std::lock_guard<std::mutex> lk(g_cancel_mu);
+            g_cancel[key] = cancel;
+        }
+        res = jobs_wait_tool(args, token, cancel->cancelled);
+        {
+            std::lock_guard<std::mutex> lk(g_cancel_mu);
+            g_cancel.erase(key);
+        }
+        if (res.is_null() || cancel->cancelled) return;
     } else {
         res = select_tool(args);
     }
@@ -3460,6 +3904,13 @@ void handle_request(const json &msg) {
     const bool task_request = method.rfind("tasks/", 0) == 0;  // issue #43: the coordinator relays these to the game that owns the task
     if ((method == "tools/call" || task_request) && !cancel->cancelled && !r.aborted)
         r = ride_out_handover(std::move(r), do_relay, &cancel->cancelled, id, task_request);  // issue #6
+    // A 0.3.10 module does not know instances_list {verbose}: it is for the bridge's own additions too, so ask again without it.
+    if (tool == "instances_list" && !cancel->cancelled && r.reached && r.response.is_object() && r.response.contains("result") &&
+        r.response["result"].value("isError", false) && fwd["params"].contains("arguments") && fwd["params"]["arguments"].is_object() &&
+        fwd["params"]["arguments"].contains("verbose") && r.response["result"].dump(-1, ' ', false, json::error_handler_t::replace).find("verbose") != std::string::npos) {
+        fwd["params"]["arguments"].erase("verbose");
+        r = do_relay();
+    }
 #ifdef _WIN32
     watch.reset();
 #endif
