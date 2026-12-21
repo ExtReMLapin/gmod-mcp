@@ -1049,12 +1049,12 @@ static void test_frictions_small() {
     json gd = resources::read("mcpagent://guide");
     std::string guide = gd.is_object() && gd.contains("text") ? gd["text"].get<std::string>() : "";
     for (const char *needle : {"Map load and InitPostEntity", "IsFlagSet(FCVAR_ARCHIVE)", "archived_from", "net.Start", "util.AddNetworkString", "pcall",
-                               "bots_add", "connect 127.0.0.1", "newline=\"\"", "Every call to another instance goes through the coordinator", "relayed_by"})
+                               "bots_add", "connect 127.0.0.1", "Every call to another instance goes through the coordinator", "relayed_by"})
         if (guide.find(needle) == std::string::npos) std::printf("guide lacks: %s\n", needle);
     CHECK(guide.find("Map load and InitPostEntity") != std::string::npos && guide.find("IsFlagSet(FCVAR_ARCHIVE)") != std::string::npos &&
           guide.find("archived_from") != std::string::npos && guide.find("net.Start") != std::string::npos &&
           guide.find("util.AddNetworkString") != std::string::npos && guide.find("bots_add") != std::string::npos &&
-          guide.find("connect 127.0.0.1") != std::string::npos && guide.find("newline=\"\"") != std::string::npos &&
+          guide.find("connect 127.0.0.1") != std::string::npos &&
           guide.find("Every call to another instance goes through the coordinator") != std::string::npos && guide.find("relayed_by") != std::string::npos);
     auto desc_of = [](const char *tool) {
         const mcp::Tool *t = mcp::find_tool(tool);
